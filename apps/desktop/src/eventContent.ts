@@ -1,5 +1,5 @@
 import { request } from "./api";
-import type { ContentEncoding, Request, Response } from "./protocol";
+import type { ContentEncoding, JsonValue, Request, Response } from "./protocol";
 
 export interface EventContentTarget {
   hostId: string;
@@ -60,6 +60,15 @@ export async function streamEventContent(
   }
 }
 
+/** Parse a completed JSON event stream into its structured `JsonValue` once. */
+export function parseFullJsonContent(content: string): JsonValue {
+  try {
+    return JSON.parse(content) as JsonValue;
+  } catch {
+    throw new Error("事件内容解析失败");
+  }
+}
+
 /**
  * Renders streamed bytes back into the preview shape: `text` payloads display
  * as-is; `json` payloads pretty-print once parsed whole.
@@ -69,9 +78,5 @@ export function reassembleFullContent(
   content: string,
 ): string {
   if (encoding === "text") return content;
-  try {
-    return JSON.stringify(JSON.parse(content), null, 2);
-  } catch {
-    throw new Error("事件内容解析失败");
-  }
+  return JSON.stringify(parseFullJsonContent(content), null, 2);
 }

@@ -106,9 +106,10 @@ import {
 ### Multi-Plane Spatial Hierarchy
 
 1. **`L1` Window Shell & Sidebar (`--color-shell` / `--color-sidebar`)**: Outer
-   ambient shell (`#131313` in default dark, `#EFEFEF` in default light) with
-   optional macOS vibrancy (`backdrop-filter: blur(28px) saturate(150%)`) and a
-   floating `12px` `.sidebar-preview` hover-peek drawer when collapsed.
+   ambient shell (`#0D0D0D` in default dark, `#F8F8F8` in default light — pure
+   achromatic `R = G = B`) with optional macOS vibrancy
+   (`backdrop-filter: blur(28px) saturate(150%)`) and a floating `12px`
+   `.sidebar-preview` hover-peek drawer when collapsed.
 2. **`L2` Clipped Single Stage Island (`StageIsland`, `--color-canvas`)**: Houses
    both the primary conversation canvas and the collapsible right workspace
    inside **one** `12px` rounded container (`--island-inset: 6px`) with
@@ -204,16 +205,59 @@ the subpixel:
   controls (`TextInput`, `SearchInput`, `Select`); parent layout containers
   (`Field`, `FilterBar`, `InputGroup`, `SettingRow`) own all inter-element spacing.
 
-### Typography & Optical Icon Grid
+### Typography & Strict Two-Family Specification
 
 - **5-Step Type Scale**: `11px` (`--text-xs` micro metadata/badges) · `12px`
   (`--text-sm` labels/toolbars/code/descriptions) · `13px` (`--text-md` default UI,
-  lists, tool rows, composer editor) · `14px` (`--text-lg` Markdown prose & user
-  bubbles) · `18px` (`--text-heading` page titles; `15px` `--text-subheading` for
-  modal/pane headers; `20px` `--text-page-title` for welcome hero).
-- **Tabular Numerals**: Apply `font-variant-numeric: tabular-nums` to all counts,
-  durations, slider readouts, token metrics, ordered list markers, line numbers,
-  and `+add / -del` stats.
+  lists, tool rows, composer editor) · `14px` (`--text-lg` / `--text-body` Markdown
+  prose, tables & user bubbles) · `18px` (`--text-heading` page titles; `15px`
+  `--text-subheading` for modal/pane headers; `20px` `--text-page-title` for welcome
+  hero).
+- **Strict Two-Family Font Norm (`fonts.css` + `tokens.css` + `appearance.ts`)**:
+  To prevent visual fragmentation across dense Chinese + English engineering screens,
+  every surface in Continue obeys a strict **Two-Family Rule** (`--font-ui` unified
+  sans-serif + `--font-code` 5-category whitelist), backed by native Apple optical
+  pairings on macOS and offline bundled SIL OFL variable `.woff2` fonts (`Inter Variable`,
+  `JetBrains Mono Variable`, `Newsreader Variable` in `apps/desktop/src/fonts/`):
+  1. **Unified Primary Sans-Serif (`--font-ui`, inherited by `--font-content` via default `contentFont: "inherit"`)**:
+     - Stack: `-apple-system, BlinkMacSystemFont, "SF Pro Text", "Inter Variable", "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei UI", sans-serif` (`--weight-ui: 500`, `--weight-content: 400`).
+     - Covers **95% of the interface**: sidebar navigation, topbars, welcome screen,
+       assistant/SideChat Markdown headings & prose (`14px`, `line-height: 1.75–1.8`),
+       GFM data tables, composer controls, `ModelPicker` (`gemini-4-carbon / 1M`,
+       `跟随 Agent`), `AgentPicker` / `.agent-badge` (`Claude Code`), host labels
+       (`Devbox`), status `<Badge>`s, turn elapsed summaries (`用时 53秒`), phase step
+       counts (`· 71 步`), timestamps (`今天 16:43`), and usage readouts.
+     - **"Dim the Ink, Keep the Weight" (`减色不减骨`)**: Navigation rows (`14px` top
+       actions, `13.5px` section headers and project rows, `13px` session rows) hold
+       full-bodied `500` strokes paired with `1.75–1.85px` icons, expressing hierarchy
+       via ink luminosity (`88%` primary ink vs `--color-text-secondary`) rather than
+       frail `400` hairlines, with polarity-aware smoothing (`antialiased` in dark mode;
+       `auto` in light mode).
+     - **Tabular Numerals Without Font Switching**: Align counts, timestamps, durations,
+       slider values, and table metrics via `font-variant-numeric: tabular-nums` on
+       `--font-ui` — **never** switch UI labels or Chinese text to `--font-code` merely
+       for numeric alignment, and never default `--font-content` to serif (`Newsreader` /
+       `Songti SC` remains strictly user opt-in via `AppearanceSettings`).
+  2. **Monospace 5-Category Whitelist (`--font-code` = `ui-monospace, "SF Mono", "JetBrains Mono Variable", ..., "PingFang SC", monospace`)**:
+     `--font-code` is permitted **only** in five genuine code/technical contexts:
+     - ① **Code & Preformatted Blocks**: Inline `<code>`, `<pre>`, `.code-view`, and
+       `.composer-md-codeblock`.
+     - ② **Terminal & Raw Execution Output**: `.activity-terminal-prompt`,
+       `.activity-output pre`, `.turn-error-well pre`, `.ssh-setup pre`, and xterm.
+     - ③ **Code Diffs & Line Stats**: `.activity-diff-lines`, `.review-diff`, and
+       `<DiffStat>` (`+add -del`).
+     - ④ **Filesystem Paths, Technical IDs & ENV/Hex Inputs**: File/folder references
+       (`@file` chips, `TurnChangesCard` / `GitReview` / `WorkspaceFiles` / `Skills`
+       paths, commit SHAs, raw model/server IDs), `.ui-textarea--mono` (`ENV`), and
+       `#RRGGBB` `<ColorField>` inputs.
+     - ⑤ **Keyboard Keycaps**: `<Kbd>` (`.ui-kbd`, `.new-task span` `⌘N`, `Tab` hint).
+     - Explicit `"PingFang SC"` fallback before `monospace` prevents CJK glyphs inside
+       code blocks from degrading to `STHeiti`, and `font-variant-ligatures: none` on
+       `code`/`pre`/diffs keeps `--flag` and `---` unambiguous.
+  3. **Terminal ANSI SGR Sanitization (`ansi.tsx`)**: `FullToolOutput` and
+     `TurnErrorRow` parse SGR ANSI color/weight sequences into theme-aware `.ansi-*`
+     spans while stripping non-SGR CSI/OSC/control bytes (`0x1B`) so CLI tools never
+     leak missing-glyph tofu boxes.
 - **Markdown GFM Table Readability (`.markdown-table-wrap` + `MessageContent.tsx`)**:
   - **Framed `10px` Scroll Container**: Wrap Markdown `<table>` inside
     `.markdown-table-wrap` (`border-radius: var(--radius-card); border: 1px solid
@@ -277,31 +321,71 @@ To keep every page visually calm, dense, and cohesive:
 
 ## 5. Perceptual OKLCH Palette, Optical Surfaces & Signals
 
-- **OKLCH Derivation (`appearance.ts`)**:
-  - Built-in presets: Dark (`Latte` `#181818`, `Material` `#1E272C`, `Graphite`
-    `#202024`) and Light (`Latte` `#FFFFFF`, `Paper` `#FAF7F2`, `Mint` `#F4F8F6`).
-  - Interpolates surfaces in OKLab/OKLCH perceptual lightness while serializing
-    `--color-*` tokens to `#RRGGBB` / `#RRGGBBAA` for `Appearance` JSON
-    `version: 1` compatibility, enforcing WCAG AA `>= 4.5:1` (`4.75:1` muted,
-    `7.0:1` secondary) across all seven surface planes (`canvas`, `sidebar`,
-    `surface`, `card`, `elevated`, `input`, `composer`).
+- **OKLCH Derivation, Pure Achromatic Base & Glacier Slate Blue Point Accent (`appearance.ts`)**:
+  - **Built-in Presets**:
+    - Dark: `Latte` (deep obsidian `#121212` canvas / `#0D0D0D` shell, `#F2F2F2`
+      chalk ink, `#7CA6F2` Glacier Slate Blue point accent — cleanly decoupled
+      from semantic warning amber `#E8B658`), `Material` (`#1E272C`), `Graphite`
+      (`#202024`) with damped surface/border chroma so tinted dark themes stay
+      crisp rather than muddy.
+    - Light: `Latte` (pure paper `#FFFFFF` canvas / `#F8F8F8` shell, `#0F0F0F`
+      jet ink, `#2B5CD9` deep slate-blue point accent), `Paper` (`#FAF7F2`),
+      `Mint` (`#F4F8F6`).
+    - **Legacy Default Migration**: `readAppearance()` seamlessly upgrades
+      untouched legacy `Latte` color triples in `localStorage` to the current
+      `Latte` preset while preserving custom palettes, contrast, vibrancy, and
+      font preferences.
+  - **4-Step Editorial Luminosity Ladder**: Interpolates in OKLab/OKLCH while
+    preserving clear figure-ground contrast (`> 6.5:1` contrast drop between
+    primary and secondary ink) and WCAG AA `>= 4.5:1` legibility for all
+    primary, secondary, and muted UI text across all seven surface planes
+    (`canvas`, `sidebar`, `surface`, `card`, `elevated`, `input`, `composer`):
+    1. `--color-text`: High-polarity primary ink (`#F2F2F2` `16.7:1` dark /
+       `#0F0F0F` `19.2:1` light).
+    2. `--color-text-secondary`: Calm reading support (`>= 6.2:1` across all
+       surfaces; `#B5B5B5` `~9.7:1` dark / `#4E4E4E` `~8.3:1` light).
+    3. `--color-text-muted`: Quiet metadata, timestamps, step counts, and
+       placeholders (`>= 4.65:1` across all surfaces; `#878787` `~5.4:1` dark /
+       `#6E6E6E` `~5.1:1` light), meeting WCAG AA `>= 4.5:1` without crowding
+       headings or code.
+    4. `--color-text-faint`: Non-textual decorative chrome (`$` prompt sigils,
+       `/` separators, resting chevrons, diff line-number gutters; `>= 2.55:1`).
+  - **Surgical Point Anchors & Calm Neutral Composer Focus**: `--color-primary` is
+    reserved for quiet semantic anchors — Markdown hyperlinks, Composer
+    `caret-color`, active sidebar session/nav capsule (`2.5px × 14px`), selected
+    project folder icon, `TurnNavigator` `aria-current="location"` bar,
+    `BrandLogo` working pupil glint, and the Welcome empty-state ambient
+    spotlight. Because `Composer` stays focused throughout most sessions,
+    `:focus-within` (`--shadow-composer-focus`) steps cleanly along the neutral
+    graphite border ramp (`1px` crisp neutral hairline + subtle elevation, zero
+    colored outer glow) so focused input never collides visually with elevated
+    permission warnings (`--color-warning`).
+  - **Light-Mode White-on-White & Ink Polarity**: In light themes, `StageIsland`,
+    `Card`, `CardList`, `Disclosure`, `Composer`, and form controls
+    (`--color-control-bg`) remain crisp canvas white (`#FFFFFF` in default light)
+    separated purely by `1px` `--color-border-subtle` / `--color-border`
+    hairlines (`#F0F0F0` / `#E6E6E6`) and pure achromatic diffusion shadows,
+    paired with solid `#0F0F0F` primary commit CTAs (`--color-action`).
   - **Placeholder Contrast Invariant**: `--color-placeholder` equals the contrast-
     verified `--color-text-muted` token directly (`opacity: 1`), never diluted
     with background `color-mix`, so empty composer and search prompts remain
-    legible (`>= 4.75:1`) in Material and custom dark themes.
+    calmly legible (`>= 3.65:1`) in Material and custom dark themes.
 - **Three Optical Surface Tiers & Cohesive 4-Step Border Ramp**:
   All container rings, control borders, popover frames, and focus rings derive from
   one OKLCH-interpolated, `contrast`-scaled ramp (`--color-border-subtle` ->
   `--color-border` -> `--color-border-strong` -> `--color-focus-ring`) — never
   disconnected `rgba(255, 255, 255, ...)` outer rings that vanish over dark
   backdrops or stark `#FFFFFF` focus outlines:
-  1. `Well` (`--color-well` + `--shadow-well`): `8px` recessed `1px` inner
-     hairline (`inset 0 0 0 1px var(--color-border)`) for inputs, selects, subtle
-     buttons, code blocks, and `Segmented` tracks; focuses in-place via `1px`
-     `--focus-ring-inset` (`inset 0 0 0 1px var(--color-focus-ring)`) without
-     outer geometry expansion.
-  2. `Card` (`--color-card` + `--shadow-card`): `10px` grouped surface with `1px`
-     `--color-border-subtle` (dark) / `--color-border` (light) perimeter ring.
+  1. `Well` & Form Controls (`--color-well` / `--color-control-bg` + `--shadow-well`):
+     `8px` `1px` inner hairline (`inset 0 0 0 1px var(--color-border)`) — crisp
+     canvas-white fill in light mode (`--color-control-bg`) for inputs, selects,
+     and color fields, and subtle recessed track fill (`--color-well`) for
+     `Segmented` tracks; focuses in-place via `1px` `--focus-ring-inset` without
+     outer geometry expansion. Code and terminal output wells use `--color-input`
+     (`#131313` deep obsidian in dark / `#F8F8F8` soft paper-zinc in light).
+  2. `Card` (`--color-card` + `--shadow-card`): `10px` grouped surface (`#FFFFFF`
+     white-on-white + `1px` `--color-border` in light; `#1C1C1C` + `1px`
+     `--color-border-subtle` + `3%` top specular inner rim in dark).
   3. `Elevated` (`--color-elevated` + `--shadow-elevated` / `--shadow-popover`):
      `8px`/`10px` raised surface with opaque `1px` `--color-border` /
      `--color-border-strong` perimeter. Menu and listbox rows (`MenuRow`,
@@ -425,7 +509,7 @@ var(--color-border)`) `.activity-well` containers:
 - **`TurnNavigator` (`TURN_PAGE_SIZE = 12`)**:
   - Anchored along the left conversation gutter (`width: 28px`), rendering up to
     **12** compact horizontal turn bars (`6px` resting, `16px` hover, `24px` solid
-    `--color-text` for `aria-current="location"`).
+    `--color-primary` for `aria-current="location"`).
   - When a session exceeds 12 turns (or `hasEarlierHistory` on host), renders `^`
     (`上一页对话轮次`) and `v` (`下一页对话轮次`) pagination buttons that page the
     12-bar preview window (fetching earlier turns on demand with `LoaderCircle`)

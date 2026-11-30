@@ -37,7 +37,7 @@
   align-items: center;
   gap: 8px;
   border: 0;
-  background: var(--color-well);
+  background: var(--color-control-bg, var(--color-well));
   box-shadow: var(--shadow-well);
   border-radius: var(--radius-control);
   padding: 0 11px;
@@ -57,7 +57,7 @@
   font-size: var(--text-sm);
 }
 .skills-host {
-  background: var(--color-well);
+  background: var(--color-control-bg, var(--color-well));
   box-shadow: var(--shadow-well);
   border-radius: var(--radius-control);
   padding-left: 10px;
@@ -91,8 +91,10 @@
   margin: 0 0 16px;
 }
 .skills-installed h3 small {
-  color: var(--color-text-muted);
   font-size: var(--text-sm);
+  font-weight: 400;
+  font-variant-numeric: tabular-nums;
+  color: var(--color-text-muted);
   margin-left: 8px;
 }
 .skills-grid {
@@ -110,7 +112,7 @@
   border: 0;
   border-radius: var(--radius-card);
   padding: 10px 12px;
-  background: var(--color-surface);
+  background: var(--color-card);
   box-shadow: var(--shadow-card);
   cursor: pointer;
   transition: background var(--duration-fast) ease;
@@ -151,8 +153,8 @@
   white-space: nowrap;
 }
 .skills-state {
-  color: var(--color-text-muted);
   font-size: var(--text-xs);
+  color: var(--color-text-muted);
   flex-shrink: 0;
 }
 .skills-expand {
@@ -225,7 +227,9 @@
   margin-bottom: 12px;
 }
 .skill-detail-path {
+  font-family: var(--font-code);
   font-size: var(--text-xs);
+  letter-spacing: var(--tracking-mono);
   color: var(--color-text-muted);
   overflow-wrap: anywhere;
   margin: 0 0 16px;
@@ -336,8 +340,21 @@
   padding: 32px var(--content-gutter) 64px;
 }
 .sidebar-skills[aria-current="page"] {
-  background: var(--color-selected);
+  position: relative;
+  background: var(--color-row-selected);
   color: var(--color-text);
+  font-weight: max(500, var(--weight-ui));
+}
+.sidebar-skills[aria-current="page"]::before {
+  content: "";
+  position: absolute;
+  left: 2px;
+  top: 50%;
+  transform: translateY(-50%);
+  width: 2.5px;
+  height: 14px;
+  border-radius: var(--radius-pill);
+  background: var(--color-primary);
 }
 
 .skill-import-drop {

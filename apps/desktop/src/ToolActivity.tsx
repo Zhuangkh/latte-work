@@ -21,7 +21,8 @@ import {
   toolLabel,
   type ToolActivity,
 } from "./activity";
-import { reassembleFullContent, streamEventContent } from "./eventContent";
+import { renderAnsiJson, renderAnsiOutput, renderAnsiText } from "./ansi";
+import { parseFullJsonContent, streamEventContent } from "./eventContent";
 import type { ContentEncoding, JsonValue } from "./protocol";
 import { Badge, Button, DiffStat } from "./ui";
 
@@ -39,6 +40,7 @@ function formatBytes(size: number): string {
 interface ToolStream {
   encoding: ContentEncoding;
   text: string;
+  parsedJson?: JsonValue;
   received: number;
   total: number;
   done: boolean;
@@ -171,9 +173,14 @@ export function FullToolOutput({
             done: false,
           }),
       );
+      const parsedJson =
+        outcome.encoding === "json"
+          ? parseFullJsonContent(outcome.content)
+          : undefined;
       setStream({
         encoding: outcome.encoding,
         text: outcome.content,
+        parsedJson,
         received: load.size,
         total: load.size,
         done: true,
@@ -203,18 +210,18 @@ export function FullToolOutput({
           )}
           {stream.encoding === "text" || stream.done ? (
             <pre>
-              {stream.done
-                ? stream.encoding === "text"
-                  ? stream.text
-                  : reassembleFullContent("json", stream.text)
-                : stream.text}
+              {stream.done &&
+              stream.encoding === "json" &&
+              stream.parsedJson !== undefined
+                ? renderAnsiJson(stream.parsedJson)
+                : renderAnsiText(stream.text)}
             </pre>
           ) : (
             <p>结构化内容接收中…</p>
           )}
         </>
       ) : output !== undefined ? (
-        <pre>{outputText(output)}</pre>
+        <pre>{renderAnsiOutput(output)}</pre>
       ) : (
         <p className="activity-empty-note">
           {pending ? "等待工具返回结果…" : "未收到工具结果。"}
@@ -687,9 +694,15 @@ export function ToolDetailBody({
         {(primaryTarget || meta) && (
           <div className="activity-well-header">
             {primaryTarget && (
-              <span className="activity-well-path">{primaryTarget}</span>
+              <span className="activity-well-path" title={primaryTarget}>
+                {primaryTarget}
+              </span>
             )}
-            {meta && <span className="activity-well-meta">{meta}</span>}
+            {meta && (
+              <span className="activity-well-meta" title={meta}>
+                {meta}
+              </span>
+            )}
           </div>
         )}
         {!inputOnly && (

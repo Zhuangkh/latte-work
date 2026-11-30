@@ -337,7 +337,7 @@ button.annotation-marker:hover:not(:disabled) {
   padding: 4px 4px 4px 10px;
   border: 0;
   border-radius: var(--radius-control);
-  background: var(--color-input);
+  background: var(--color-control-bg, var(--color-input));
   box-shadow: var(--shadow-well);
 }
 .annotation-inline-editor textarea {

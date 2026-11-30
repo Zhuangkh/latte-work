@@ -1,14 +1,20 @@
 /* Continue UI foundations. See DESIGN.md and src/ui/ before adding tokens. */
+@import "./fonts.css";
+
 :root {
   --font-ui:
-    -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", "PingFang SC",
+    -apple-system, BlinkMacSystemFont, "SF Pro Text", "Inter Variable",
+    "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei UI",
     sans-serif;
   --font-content: var(--font-ui);
-  --font-code: ui-monospace, "SFMono-Regular", Menlo, Consolas, monospace;
-  --weight-ui: 400;
+  --font-code:
+    ui-monospace, "SF Mono", "SFMono-Regular", "JetBrains Mono Variable", Menlo,
+    Consolas, "PingFang SC", "Hiragino Sans GB", monospace;
+  --weight-ui: 500;
   --weight-content: 400;
   --weight-content-emphasis: 500;
   --weight-code: 400;
+  --tracking-mono: -0.01em;
 
   /* 5-Step Typography Scale + Compatibility Aliases */
   --text-xs: 11px;
@@ -58,45 +64,48 @@
   --icon-hit-size: var(--control-height-sm);
   --icon-size: 15.5px;
 
-  /* Soft Obsidian Neutral Defaults (Overridden dynamically by appearance.ts) */
-  --color-shell: #131313;
-  --color-canvas: #181818;
-  --color-sidebar: #131313;
-  --color-surface: #1f1f1f;
-  --color-card: #1f1f1f;
-  --color-elevated: #232323;
-  --color-well: #f2f2f20c;
-  --color-input: #1c1c1c;
-  --color-composer: #202020;
+  /* Pure Achromatic Obsidian/Paper + Glacier Slate Blue Defaults (Overridden dynamically by appearance.ts) */
+  --color-shell: #0d0d0d;
+  --color-canvas: #121212;
+  --color-sidebar: #0d0d0d;
+  --color-surface: #181818;
+  --color-card: #181818;
+  --color-elevated: #1c1c1c;
+  --color-well: #f2f2f20b;
+  --color-control-bg: #f2f2f20a;
+  --color-input: #0f0f0f;
+  --color-composer: #191919;
   --color-text: #f2f2f2;
-  --color-text-secondary: #c8c8c8;
-  --color-text-muted: #a1a1a1;
-  --color-placeholder: #a1a1a1;
-  --color-border-subtle: #262626;
-  --color-border: #2f2f2f;
-  --color-border-strong: #383838;
-  --color-hover: #f2f2f20d;
+  --color-text-secondary: #b5b5b5;
+  --color-text-muted: #878787;
+  --color-text-faint: #606060;
+  --color-placeholder: #878787;
+  --color-border-subtle: #1f1f1f;
+  --color-border: #272727;
+  --color-border-strong: #303030;
+  --color-hover: #f2f2f20c;
   --color-row-selected: #f2f2f214;
-  --color-selected: #f2f2f21a;
-  --color-focus-background: #f2f2f21f;
-  --color-focus-ring: #4f4f4f;
-  --color-primary: #f2f2f2;
-  --color-primary-hover: #ffffff;
+  --color-selected: #f2f2f21b;
+  --color-focus-background: #f2f2f220;
+  --color-focus-ring: #454545;
+  --color-primary: #7ca6f2;
+  --color-primary-hover: #8bb0f4;
   --color-on-primary: #121212;
-  --color-action: #dfdfdf;
+  --color-brand: #7ca6f2;
+  --color-brand-soft: #7ca6f224;
+  --color-action: #e7e7e7;
   --color-action-hover: #f2f2f2;
   --color-on-action: #141414;
-  --color-btn-bg: #222222;
-  --color-btn-hover: #292929;
-  --color-btn-elevated: #282828;
-  --color-btn-elevated-hover: #303030;
+  --color-btn-bg: #1b1b1b;
+  --color-btn-hover: #212121;
+  --color-btn-elevated: #202020;
+  --color-btn-elevated-hover: #272727;
   --color-btn-rim: #ffffff12;
-  --color-disabled-bg: #222222;
-  --color-disabled-text: #787878;
-  --color-stop: #3a3a3a;
-  --color-stop-hover: #484848;
+  --color-disabled-bg: #1c1c1c;
+  --color-disabled-text: #878787;
+  --color-stop: #343434;
+  --color-stop-hover: #444444;
   --color-on-stop: #f2f2f2;
-  --color-brand: #f2f2f2;
   --color-code-keyword: #cda4d7;
   --color-code-string: #c4c998;
   --color-code-number: #a7c6be;
@@ -110,23 +119,33 @@
   --color-danger-text: #ff9497;
   --color-unread: #6ea4ff;
   --color-backdrop: #0000008c;
-  --color-selection: #f2f2f23d;
+  --color-selection: #7ca6f238;
 
   /* 3-Tier Optical Shadows — Bound to theme border tokens for uniform contrast */
   --shadow-island:
-    0 0 0 1px var(--color-border-subtle), 0 4px 16px -4px rgba(0, 0, 0, 0.24);
+    0 0 0 1px var(--color-border-subtle), 0 6px 20px -6px rgba(0, 0, 0, 0.3);
   --shadow-well: inset 0 0 0 1px var(--color-border);
-  --shadow-card: 0 0 0 1px var(--color-border-subtle);
+  --shadow-card:
+    0 0 0 1px var(--color-border-subtle),
+    inset 0 1px 0 rgba(255, 255, 255, 0.03);
   --shadow-elevated:
-    0 0 0 1px var(--color-border), 0 2px 6px rgba(0, 0, 0, 0.18);
+    0 0 0 1px var(--color-border), 0 4px 12px -2px rgba(0, 0, 0, 0.24);
   --shadow-composer:
-    0 0 0 1px var(--color-border), 0 2px 8px rgba(0, 0, 0, 0.16);
+    0 0 0 1px var(--color-border), inset 0 1px 0 rgba(255, 255, 255, 0.035),
+    0 6px 20px -6px rgba(0, 0, 0, 0.24);
   --shadow-composer-focus:
-    0 0 0 1px var(--color-focus-ring), 0 2px 8px rgba(0, 0, 0, 0.18);
+    0 0 0 1px
+      color-mix(
+        in srgb,
+        var(--color-border-strong) 65%,
+        var(--color-focus-ring)
+      ),
+    inset 0 1px 0 rgba(255, 255, 255, 0.045),
+    0 10px 28px -6px rgba(0, 0, 0, 0.36);
   --shadow-dialog:
-    0 16px 40px -8px rgba(0, 0, 0, 0.42), 0 0 0 1px var(--color-border);
+    0 20px 48px -12px rgba(0, 0, 0, 0.5), 0 0 0 1px var(--color-border);
   --shadow-popover:
-    0 12px 28px -6px rgba(0, 0, 0, 0.36), 0 0 0 1px var(--color-border-strong);
+    0 12px 32px -8px rgba(0, 0, 0, 0.42), 0 0 0 1px var(--color-border-strong);
   --focus-ring: 0 0 0 1px var(--color-focus-ring);
   --focus-ring-inset: inset 0 0 0 1px var(--color-focus-ring);
 

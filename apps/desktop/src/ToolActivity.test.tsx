@@ -14,6 +14,7 @@ import type { ContentEncoding } from "./protocol";
 const streamEventContent = vi.fn();
 vi.mock("./eventContent", () => ({
   streamEventContent: (...args: unknown[]) => streamEventContent(...args),
+  parseFullJsonContent: (content: string) => JSON.parse(content),
   reassembleFullContent: (encoding: ContentEncoding, content: string) =>
     encoding === "text"
       ? content
@@ -521,5 +522,61 @@ describe("ToolRow and ToolGroup semantic presentation", () => {
     expect(
       allFailedSummary.querySelector(".activity-status.failure")?.textContent,
     ).toBe("失败");
+  });
+
+  it("renders ANSI SGR styling inside structured JSON tool outputs and streamed JSON without leaking \\u001b escapes", async () => {
+    const structuredTool: ToolActivity = {
+      key: 99,
+      type: "tool",
+      name: "McpExec",
+      input: { cmd: "doas" },
+      output: {
+        stdout: "\x1b[32;1mInfo:\x1b[0m ok",
+        stderr: "\x1b[31mFailed\x1b[0m",
+        exitCode: 1,
+      },
+      load: { seq: 99, size: 128 },
+      status: "failed",
+    };
+    const { container } = render(
+      <ToolRow
+        tool={structuredTool}
+        loadContext={{ hostId: "h", sessionId: "s" }}
+      />,
+    );
+    const pres = container.querySelectorAll(".activity-well pre");
+    const pre = pres[pres.length - 1]!;
+    expect(pre.textContent).not.toContain("\\u001b");
+    expect(pre.textContent).not.toContain("\x1b");
+    expect(pre.textContent).toContain('"stdout": "Info: ok"');
+    expect(pre.querySelector(".ansi-bold.ansi-fg-green")?.textContent).toBe(
+      "Info:",
+    );
+    expect(pre.querySelector(".ansi-fg-red")?.textContent).toBe("Failed");
+
+    streamEventContent.mockImplementation(async (_target, onChunk) => {
+      const fullJson = JSON.stringify({
+        stdout: "\x1b[33mStreamed:\x1b[0m complete",
+      });
+      onChunk({
+        encoding: "json",
+        accumulated: fullJson,
+        received: fullJson.length,
+        total: fullJson.length,
+      });
+      return { encoding: "json", content: fullJson };
+    });
+    fireEvent.click(screen.getByText(/加载完整内容/));
+    await waitFor(() => {
+      const updatedPres = container.querySelectorAll(".activity-well pre");
+      const streamedPre = updatedPres[updatedPres.length - 1]!;
+      expect(streamedPre.querySelector(".ansi-fg-yellow")?.textContent).toBe(
+        "Streamed:",
+      );
+      expect(streamedPre.textContent).not.toContain("\\u001b");
+      expect(streamedPre.textContent).toContain(
+        '"stdout": "Streamed: complete"',
+      );
+    });
   });
 });

@@ -5,6 +5,7 @@ import { ApprovalCard } from "./ApprovalCard";
 const streamEventContent = vi.fn();
 vi.mock("./eventContent", () => ({
   streamEventContent: (...args: unknown[]) => streamEventContent(...args),
+  parseFullJsonContent: (content: string) => JSON.parse(content),
   reassembleFullContent: (encoding: string, content: string) =>
     encoding === "text" ? content : content,
 }));
