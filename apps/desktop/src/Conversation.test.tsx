@@ -2744,3 +2744,121 @@ it("quotes selected reply text and falls back to the full reply for an unrelated
   expect(openSideChat).toHaveBeenLastCalledWith("需要锁来防止并发写入。");
   expect(p.send).not.toHaveBeenCalled();
 });
+
+it("keeps a queued retry timeout alert when earlier history backfills an older receipt", async () => {
+  const p = props();
+  let rejectDispatch!: (cause: Error) => void;
+  let entries = [
+    {
+      request_id: "q",
+      text: "Retry queued prompt",
+      model: null,
+      effort: null,
+      permission_mode: null,
+      revision: 4,
+      created_at: 1,
+    },
+  ];
+  mocks.request.mockImplementation(async (_, command) => {
+    if (command.method === "message_queue") {
+      return {
+        kind: "message_queue",
+        entries,
+        paused: true,
+        reason: "消息未被 Agent 接收，已退回队列：steering rejected",
+      };
+    }
+    if (command.method === "dispatch_queued_message") {
+      return new Promise((_, reject) => {
+        rejectDispatch = reject;
+      });
+    }
+    return { kind: "ok" };
+  });
+  const latestPage: Event[] = [
+    {
+      seq: 50,
+      at: 50,
+      session_id: "main",
+      event: {
+        kind: "notice",
+        text: "消息未被 Agent 接收，已退回队列：steering rejected",
+      },
+    },
+  ];
+  const view = renderWithStatus(
+    <Conversation
+      {...p}
+      session={{ ...session("main"), agent: "traex", status: "running" }}
+      events={latestPage}
+      hasEarlierHistory
+    />,
+  );
+  fireEvent.click(
+    await screen.findByRole("button", {
+      name: "发送排队消息：Retry queued prompt",
+    }),
+  );
+  await act(async () =>
+    rejectDispatch(new Error("队列操作结果待确认，请刷新后核对")),
+  );
+  const queueRegion = screen.getByRole("region", { name: "待发送消息" });
+  expect(within(queueRegion).getByRole("alert").textContent).toContain(
+    "队列操作结果待确认，请刷新后核对",
+  );
+
+  // Simulate loadEarlierHistory prepending the earlier attempt's receipt (seq=10).
+  const withBackfilledReceipt: Event[] = [
+    {
+      seq: 10,
+      at: 10,
+      session_id: "main",
+      event: {
+        kind: "queued_message_sent",
+        request_id: "q",
+        text: "Retry queued prompt",
+      },
+    },
+    ...latestPage,
+  ];
+  view.rerender(
+    <Conversation
+      {...p}
+      session={{ ...session("main"), agent: "traex", status: "running" }}
+      events={withBackfilledReceipt}
+      hasEarlierHistory={false}
+    />,
+  );
+  await act(async () => {
+    await Promise.resolve();
+  });
+  expect(within(queueRegion).getByRole("alert").textContent).toContain(
+    "队列操作结果待确认，请刷新后核对",
+  );
+
+  // Only a genuinely newer receipt (>50) after the entry leaves revision=4 clears it.
+  entries = [];
+  view.rerender(
+    <Conversation
+      {...p}
+      session={{ ...session("main"), agent: "traex", status: "running" }}
+      events={[
+        ...withBackfilledReceipt,
+        {
+          seq: 55,
+          at: 55,
+          session_id: "main",
+          event: {
+            kind: "queued_message_sent",
+            request_id: "q",
+            text: "Retry queued prompt",
+          },
+        },
+      ]}
+      hasEarlierHistory={false}
+    />,
+  );
+  await waitFor(() =>
+    expect(screen.queryByRole("region", { name: "待发送消息" })).toBeNull(),
+  );
+});
