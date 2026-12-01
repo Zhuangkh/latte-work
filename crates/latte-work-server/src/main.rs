@@ -1,6 +1,7 @@
 //! A single host daemon; `connect` is a disposable local/SSH byte bridge.
 mod admission;
 mod agent_environment;
+mod agent_workdir;
 mod agents;
 mod attachments;
 mod files;
@@ -42,6 +43,8 @@ use tokio::{
 };
 use tokio_util::codec::{FramedRead, LinesCodec};
 
+use agents::CommandSkillCache;
+
 #[derive(Clone)]
 struct Service {
     attachments: Arc<Mutex<attachments::Attachments>>,
@@ -52,6 +55,7 @@ struct Service {
     database: Database,
     runs: Runs,
     title_refresh: Arc<Mutex<runtime::TitleRefreshCache>>,
+    command_skill_paths: Arc<Mutex<CommandSkillCache>>,
     command_probes: Arc<tokio::sync::Semaphore>,
     file_admission: Arc<tokio::sync::RwLock<()>>,
     agents: Vec<(String, AgentInfo)>,
@@ -264,6 +268,7 @@ async fn serve(dir: &Path) -> Result<()> {
         database,
         runs: Arc::new(Mutex::new(HashMap::new())),
         title_refresh: Arc::new(Mutex::new(runtime::TitleRefreshCache::default())),
+        command_skill_paths: Arc::new(Mutex::new(CommandSkillCache::default())),
         command_probes: Arc::new(tokio::sync::Semaphore::new(2)),
         file_admission: Arc::new(tokio::sync::RwLock::new(())),
         agents,
@@ -642,9 +647,19 @@ async fn dispatch_admitted(
                 .lock()
                 .map_err(|_| anyhow::anyhow!("Provider 配置锁异常"))?
                 .turn_config(&agent, None, provider)?;
-            Response::AgentCommands {
-                commands: runtime::commands(binary, &agent, &project.path, &config).await?,
+            let (commands, skill_paths) =
+                runtime::commands(binary, &agent, &project.path, &config).await?;
+            if let Some(paths) = skill_paths {
+                agents::cache_command_skill_paths(
+                    &s.command_skill_paths,
+                    &agent,
+                    &project.path,
+                    &config.environment,
+                    paths,
+                )
+                .await;
             }
+            Response::AgentCommands { commands }
         }
         Request::Models {
             agent,
@@ -823,8 +838,17 @@ async fn dispatch_admitted(
             terminal_id,
             cols,
             rows,
+            session_id,
+            repo_path,
         } => {
             let project = db(&s.database, |d| d.project(&project_id))?;
+            let preferred_cwd = agent_workdir::resolve_terminal_cwd(
+                s,
+                &project,
+                session_id.as_deref(),
+                repo_path.as_deref(),
+            )
+            .await;
             let terminals = s.terminals.clone();
             tokio::task::spawn_blocking(move || {
                 terminals
@@ -833,6 +857,7 @@ async fn dispatch_admitted(
                     .create(
                         project_id,
                         Path::new(&project.path),
+                        preferred_cwd.as_deref(),
                         terminal_id,
                         cols,
                         rows,
@@ -1869,8 +1894,15 @@ async fn dispatch_admitted(
             if project_id.is_some() {
                 bail!("技能管理仅支持当前主机的全局技能，不支持项目级管理");
             }
+            let is_skill_mutation = matches!(
+                &action,
+                Request::SetSkillState { .. }
+                    | Request::InstallSkill { .. }
+                    | Request::ImportSkillFiles { .. }
+            );
             let manager = s.skills.clone();
-            s.skill_worker
+            let res = s
+                .skill_worker
                 .run(move |budget| {
                     let manager = manager.with_budget(budget);
                     match action {
@@ -1903,13 +1935,52 @@ async fn dispatch_admitted(
                         }
                     }
                 })
-                .await?
+                .await?;
+            if is_skill_mutation
+                && matches!(res, Response::Skills { .. })
+                && let Ok(mut cache) = s.command_skill_paths.lock()
+            {
+                cache.clear();
+            }
+            res
         }
-        Request::SkillInfo { session_id, name } => {
+        Request::SkillInfo {
+            provider,
+            session_id,
+            name,
+        } => {
             let session = db(&s.database, |d| d.session(&session_id))?;
             let project = db(&s.database, |d| d.project(&session.project_id))?;
+            let environment = match provider {
+                Some(latte_work_protocol::TurnProvider::Configured { environment, .. }) => {
+                    latte_work_config::validate_agent_environment(&environment)?;
+                    environment
+                }
+                Some(
+                    latte_work_protocol::TurnProvider::Cli
+                    | latte_work_protocol::TurnProvider::Snapshot(_),
+                ) => latte_work_protocol::AgentEnvironment::default(),
+                None => runtime::session_environment(&s.runs, &session_id)
+                    .await
+                    .unwrap_or_default(),
+            };
+            let is_app_server_agent = matches!(session.agent.as_str(), "codex" | "traex");
+            let session_skill_path = if is_app_server_agent {
+                runtime::session_skill_path(&s.runs, &session_id, &name).await
+            } else {
+                None
+            };
+            let command_skill_cache = is_app_server_agent.then(|| s.command_skill_paths.clone());
             Response::SkillInfo {
-                skill: agents::skill_info(&session.agent, project.path.into(), name).await?,
+                skill: agents::skill_info(
+                    &session.agent,
+                    project.path.into(),
+                    name,
+                    environment,
+                    session_skill_path,
+                    command_skill_cache,
+                )
+                .await?,
             }
         }
         Request::Sources { session_id } => {
@@ -2119,10 +2190,16 @@ async fn dispatch_admitted(
                         scope,
                         base,
                         head,
+                        repo_path,
                     } => {
                         let project = db(&s.database, |d| d.project(&project_id))?;
-                        git_review::image_chunk(
+                        let repo_root = git_review::resolve_repository(
                             Path::new(&project.path),
+                            repo_path.as_deref(),
+                        )
+                        .await?;
+                        git_review::image_chunk(
+                            &repo_root,
                             scope,
                             base.as_deref(),
                             head.as_deref(),
@@ -2154,7 +2231,11 @@ async fn dispatch_admitted(
                 files::resolve(Path::new(&p.path), &path)?
             };
             let target = tokio::fs::canonicalize(&requested).await?;
+            let canonical_project = tokio::fs::canonicalize(&p.path).await.ok();
             let mut allowed = target.starts_with(&p.path)
+                || canonical_project
+                    .as_ref()
+                    .is_some_and(|root| target.starts_with(root))
                 || db(&s.database, |d| d.reference_allowed(&project_id, &target))?;
             allowed |= s
                 .attachments
@@ -2234,20 +2315,36 @@ async fn dispatch_admitted(
             let (entries, truncated) = files::changes(Path::new(&p.path)).await?;
             Response::Changes { entries, truncated }
         }
-        Request::GitInfo { project_id } => {
+        Request::GitRepositories { project_id } => {
+            let p = db(&s.database, |d| d.project(&project_id))?;
+            let (repositories, truncated) =
+                git_review::discover_repositories(Path::new(&p.path)).await?;
+            Response::GitRepositories {
+                repositories,
+                truncated,
+            }
+        }
+        Request::GitInfo {
+            project_id,
+            repo_path,
+        } => {
             let p = db(&s.database, |d| d.project(&project_id))?;
             Response::GitInfo {
-                info: git_review::info(Path::new(&p.path)).await?,
+                info: git_review::info_for_project(Path::new(&p.path), repo_path.as_deref())
+                    .await?,
             }
         }
         Request::GitCommits {
             project_id,
             head,
             offset,
+            repo_path,
         } => {
             let p = db(&s.database, |d| d.project(&project_id))?;
+            let repo_root =
+                git_review::resolve_repository(Path::new(&p.path), repo_path.as_deref()).await?;
             let (head, commits, has_more) =
-                git_review::commits(Path::new(&p.path), head.as_deref(), offset).await?;
+                git_review::commits(&repo_root, head.as_deref(), offset).await?;
             Response::GitCommits {
                 head,
                 commits,
@@ -2258,10 +2355,13 @@ async fn dispatch_admitted(
             project_id,
             scope,
             base,
+            repo_path,
         } => {
             let p = db(&s.database, |d| d.project(&project_id))?;
+            let repo_root =
+                git_review::resolve_repository(Path::new(&p.path), repo_path.as_deref()).await?;
             Response::GitReview {
-                review: git_review::review(Path::new(&p.path), scope, base.as_deref()).await?,
+                review: git_review::review(&repo_root, scope, base.as_deref()).await?,
             }
         }
         Request::GitReviewDiff {
@@ -2271,10 +2371,13 @@ async fn dispatch_admitted(
             head,
             path,
             full_context,
+            repo_path,
         } => {
             let p = db(&s.database, |d| d.project(&project_id))?;
+            let repo_root =
+                git_review::resolve_repository(Path::new(&p.path), repo_path.as_deref()).await?;
             let (text, truncated) = git_review::diff(
-                Path::new(&p.path),
+                &repo_root,
                 scope,
                 base.as_deref(),
                 head.as_deref(),
@@ -2344,6 +2447,7 @@ mod send_admission_tests {
             )),
             runs: Arc::default(),
             title_refresh: Arc::default(),
+            command_skill_paths: Arc::default(),
             command_probes: Arc::new(tokio::sync::Semaphore::new(2)),
             file_admission: Arc::new(tokio::sync::RwLock::new(())),
             agents: vec![(
@@ -2987,6 +3091,7 @@ mod skill_admission_tests {
             )),
             runs: Arc::new(Mutex::new(HashMap::new())),
             title_refresh: Arc::new(Mutex::new(runtime::TitleRefreshCache::default())),
+            command_skill_paths: Arc::new(Mutex::new(CommandSkillCache::default())),
             command_probes: Arc::new(tokio::sync::Semaphore::new(2)),
             file_admission: Arc::new(tokio::sync::RwLock::new(())),
             agents: vec![(
@@ -3049,6 +3154,7 @@ mod skill_admission_tests {
             )),
             runs: Arc::new(Mutex::new(HashMap::new())),
             title_refresh: Arc::new(Mutex::new(runtime::TitleRefreshCache::default())),
+            command_skill_paths: Arc::new(Mutex::new(CommandSkillCache::default())),
             command_probes: Arc::new(tokio::sync::Semaphore::new(2)),
             file_admission: Arc::new(tokio::sync::RwLock::new(())),
             agents: vec![(

@@ -7,6 +7,8 @@ mod claude_sessions;
 pub(crate) mod claude_skills;
 pub(crate) mod codex;
 pub(crate) mod codex_jobs;
+mod codex_skills;
+pub use codex_skills::{CommandSkillCache, NativeSkillEntry};
 pub(crate) mod codex_title;
 mod opencode;
 mod titles;
@@ -42,6 +44,7 @@ impl ToolImages {
         }
     }
 }
+pub(crate) use cursor::commands as cursor_commands;
 pub(crate) use opencode::commands as opencode_commands;
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn opencode_child_history(
@@ -326,15 +329,120 @@ pub fn provider_model_variants(
     }
 }
 
+fn codex_skill_info(
+    project: &std::path::Path,
+    name: &str,
+    environment: &latte_work_protocol::AgentEnvironment,
+) -> Result<Option<latte_work_protocol::SkillInfo>> {
+    codex_skills::find(project, name, environment)
+}
+
+pub(crate) fn traex_skill_info(
+    project: &std::path::Path,
+    name: &str,
+    environment: &latte_work_protocol::AgentEnvironment,
+) -> Result<Option<latte_work_protocol::SkillInfo>> {
+    if !codex_skills::is_valid_lookup_name(name) {
+        bail!("Skill 名称无效");
+    }
+    let home = crate::agent_environment::configured_variable("HOME", environment)
+        .filter(|v| !v.is_empty())
+        .map(std::path::PathBuf::from);
+    let codex_home = crate::agent_environment::configured_variable("CODEX_HOME", environment)
+        .filter(|v| !v.is_empty())
+        .map(std::path::PathBuf::from);
+    let state = codex_skills::load_effective_config_state("traex", project, environment);
+    let mut repo_roots = Vec::new();
+    for parent in project.ancestors().take(32) {
+        repo_roots
+            .extend([".trae/skills", ".traex/skills", ".agents/skills"].map(|r| parent.join(r)));
+        if parent.join(".git").exists() {
+            break;
+        }
+    }
+    for root in &repo_roots {
+        if let Some(found) =
+            codex_skills::find_enabled_in_roots(&[(root.clone(), false)], name, &state.rules)?
+        {
+            return Ok(Some(found));
+        }
+    }
+    if name.contains(':') {
+        let parts: Vec<_> = name.split(':').collect();
+        let can_check_index = parts.len() == 2 && parts.iter().all(|p| crate::skills::component(p));
+        let traex_dirs = codex_skills::traex_home_dirs(environment, home.as_deref());
+        for dir in &traex_dirs {
+            if can_check_index && let Some(found) = claude_skills::find_in(project, dir, name)? {
+                return Ok(Some(found));
+            }
+            if let Some(found) = codex_skills::find_traex_plugin_in_home(dir, name, &state)? {
+                return Ok(Some(found));
+            }
+        }
+    }
+    let mut user_roots = Vec::new();
+    for dir in codex_skills::traex_home_dirs(environment, home.as_deref()) {
+        user_roots.push(dir.join("skills"));
+    }
+    if let Some(codex_home) = codex_home {
+        user_roots.push(codex_home.join("skills"));
+    }
+    if let Some(home) = home {
+        user_roots.push(home.join(".agents/skills"));
+    }
+    for root in &user_roots {
+        if let Some(found) =
+            codex_skills::find_enabled_in_roots(&[(root.clone(), false)], name, &state.rules)?
+        {
+            return Ok(Some(found));
+        }
+    }
+    Ok(None)
+}
+
+pub async fn cache_command_skill_paths(
+    cache: &std::sync::Arc<std::sync::Mutex<CommandSkillCache>>,
+    agent: &str,
+    project_path: &str,
+    environment: &latte_work_protocol::AgentEnvironment,
+    paths: std::collections::HashMap<String, NativeSkillEntry>,
+) {
+    let cache = cache.clone();
+    let agent = agent.to_owned();
+    let project = std::path::PathBuf::from(project_path);
+    let env = environment.clone();
+    let _ = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        tokio::task::spawn_blocking(move || {
+            CommandSkillCache::record_blocking(&cache, &agent, &project, &env, paths);
+        }),
+    )
+    .await;
+}
+
 /// Inspect known native skill locations. This never starts an Agent or grants file access.
 pub async fn skill_info(
     agent: &str,
     project: std::path::PathBuf,
     name: String,
+    environment: latte_work_protocol::AgentEnvironment,
+    session_skill_path: Option<NativeSkillEntry>,
+    command_skill_cache: Option<std::sync::Arc<std::sync::Mutex<CommandSkillCache>>>,
 ) -> Result<Option<latte_work_protocol::SkillInfo>> {
-    if !matches!(agent, "claude" | "opencode") {
-        bail!("此 Agent 尚不支持 Skill 信息");
-    }
+    type SkillFinder = fn(
+        &std::path::Path,
+        &str,
+        &latte_work_protocol::AgentEnvironment,
+    ) -> Result<Option<latte_work_protocol::SkillInfo>>;
+    let find: SkillFinder = match agent {
+        "claude" => claude_skills::find_with_env,
+        "opencode" => opencode::skill_info,
+        "codex" => codex_skill_info,
+        "traex" => traex_skill_info,
+        "cursor" => cursor::skill_info,
+        _ => bail!("此 Agent 尚不支持 Skill 信息"),
+    };
+    let agent_id = agent.to_owned();
     static READS: std::sync::OnceLock<std::sync::Arc<tokio::sync::Semaphore>> =
         std::sync::OnceLock::new();
     let permit = READS
@@ -342,16 +450,42 @@ pub async fn skill_info(
         .clone()
         .try_acquire_owned()
         .map_err(|_| anyhow::anyhow!("Skill 信息正在读取，请稍后重试"))?;
-    let find = if agent == "opencode" {
-        opencode::skill_info
-    } else {
-        claude_skills::find
-    };
     tokio::time::timeout(
         std::time::Duration::from_secs(3),
         tokio::task::spawn_blocking(move || {
             let _permit = permit;
-            find(&project, &name)
+            if let Some(entry) = session_skill_path
+                && let Some(found) = codex_skills::inspect_verified_native_path(
+                    &agent_id,
+                    &project,
+                    &environment,
+                    &entry,
+                    &name,
+                    None,
+                )
+            {
+                return Ok(Some(found));
+            }
+            if let Some(cache) = command_skill_cache
+                && let Some(cached) = CommandSkillCache::lookup_blocking(
+                    &cache,
+                    &agent_id,
+                    &project,
+                    &environment,
+                    &name,
+                )
+                && let Some(found) = codex_skills::inspect_verified_native_path(
+                    &agent_id,
+                    &project,
+                    &environment,
+                    &cached.entry,
+                    &name,
+                    cached.stamp,
+                )
+            {
+                return Ok(Some(found));
+            }
+            find(&project, &name, &environment)
         }),
     )
     .await

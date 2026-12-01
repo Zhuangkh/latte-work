@@ -1123,7 +1123,9 @@ it("blocks native slash commands with annotations and leaves context intact", as
   fireEvent.click(screen.getByRole("button", { name: "发送任务" }));
   await screen.findByText("请先移除注释，再使用 Agent 原生命令。");
   expect(p.send).not.toHaveBeenCalled();
-  expect(input().value).toBe("/compact");
+  expect(
+    input().querySelector('[data-command-name="compact"]')?.textContent,
+  ).toBe("compact");
 });
 
 it("keeps the reading anchor when older history is prepended without concealing the current transcript", async () => {
@@ -2861,4 +2863,41 @@ it("keeps a queued retry timeout alert when earlier history backfills an older r
   await waitFor(() =>
     expect(screen.queryByRole("region", { name: "待发送消息" })).toBeNull(),
   );
+});
+
+it("displays, removes, guards slash commands, and submits side-chat quotes added to the main conversation", async () => {
+  const p = props();
+  const currentSession = session("main");
+  const draftKey = JSON.stringify(["local", "main"]);
+  p.drafts.update(draftKey, {
+    quotes: ["第一段侧聊结论", "第二段多余片段"],
+  });
+  render(<Conversation {...p} session={currentSession} />);
+
+  expect(screen.getByLabelText("引用的文本片段")).toBeTruthy();
+  expect(screen.getByText("第一段侧聊结论")).toBeTruthy();
+  fireEvent.click(screen.getByRole("button", { name: "移除文本片段 2" }));
+  expect(screen.queryByText("第二段多余片段")).toBeNull();
+
+  // Guard native slash commands while quoted snippets are attached.
+  fireEvent.change(input(), { target: { value: "/compact" } });
+  fireEvent.click(screen.getByRole("button", { name: "发送任务" }));
+  expect(
+    await screen.findByText("请先移除引用的文本片段，再使用 Agent 原生命令。"),
+  ).toBeTruthy();
+  expect(p.send).not.toHaveBeenCalled();
+
+  // Submitting with empty prose uses the main-conversation quote prompt and clears quotes.
+  fireEvent.keyDown(input(), { key: "Backspace" });
+  expect(input().value).toBe("");
+  fireEvent.click(screen.getByRole("button", { name: "发送任务" }));
+  await waitFor(() =>
+    expect(p.send).toHaveBeenCalledWith(
+      "> 第一段侧聊结论\n\n请结合以上侧边聊天内容继续。",
+      null,
+      null,
+      null,
+    ),
+  );
+  await waitFor(() => expect(p.drafts.get(draftKey).quotes).toBeUndefined());
 });

@@ -1055,3 +1055,798 @@ async fn custom_agent_environment_reaches_all_adapters_and_reconfigures_without_
         }
     }
 }
+
+#[tokio::test]
+async fn custom_agent_environment_resolves_agent_commands_and_skill_info_for_cold_and_open_sessions()
+ {
+    let fake_home = tempfile::tempdir().unwrap();
+    let fake_xdg = fake_home.path().join(".config");
+    let empty = std::ffi::OsStr::new("");
+    let host = Host::start_with_environment(&[
+        ("HOME", fake_home.path().as_os_str()),
+        ("XDG_CONFIG_HOME", fake_xdg.as_os_str()),
+        ("CODEX_HOME", empty),
+        ("OPENCODE_CONFIG_DIR", empty),
+        ("CURSOR_CONFIG_DIR", empty),
+        ("TRAEX_HOME", empty),
+    ])
+    .await;
+    let app = tempfile::tempdir().unwrap();
+    let app_path = app.path();
+    let target = Mutex::new(host.client().await);
+    let mut observer = host.client().await;
+    let project_dir = tempfile::tempdir().unwrap();
+    let Response::Project { project } = ask(
+        &mut observer,
+        Request::AddProject {
+            path: project_dir.path().to_string_lossy().into_owned(),
+            name: None,
+        },
+    )
+    .await
+    else {
+        panic!("project")
+    };
+
+    let write_skill = |dir: &std::path::Path, name: &str, desc: &str| {
+        std::fs::create_dir_all(dir).unwrap();
+        std::fs::write(
+            dir.join("SKILL.md"),
+            format!("---\nname: {name}\ndescription: {desc}\n---\nbody\n"),
+        )
+        .unwrap();
+    };
+    // Seed a default copy of `dual-demo` in each agent's unconfigured default root so
+    // configured overrides prove they replace (not duplicate) the default home root.
+    for default_skill_dir in [
+        fake_home.path().join(".codex/skills/dual-demo"),
+        host.directory.path().join("claude-config/skills/dual-demo"),
+        fake_home.path().join(".config/opencode/skills/dual-demo"),
+        fake_home.path().join(".cursor/skills/dual-demo"),
+        fake_home.path().join(".traex/skills/dual-demo"),
+    ] {
+        write_skill(&default_skill_dir, "dual-demo", "default home copy");
+    }
+
+    for (agent, env_key, rel_skill_dir, expected_desc) in [
+        (
+            "codex",
+            "CODEX_HOME",
+            "skills/configured-demo",
+            "expected codex instance file",
+        ),
+        (
+            "claude",
+            "CLAUDE_CONFIG_DIR",
+            "skills/configured-demo",
+            "expected claude instance file",
+        ),
+        (
+            "opencode",
+            "OPENCODE_CONFIG_DIR",
+            "skills/configured-demo",
+            "expected opencode instance file",
+        ),
+        (
+            "cursor",
+            "CURSOR_CONFIG_DIR",
+            "skills/configured-demo",
+            "expected cursor instance file",
+        ),
+        (
+            "traex",
+            "TRAEX_HOME",
+            "skills/configured-demo",
+            "expected traex instance file",
+        ),
+    ] {
+        let instance_dir = tempfile::tempdir().unwrap();
+        let skill_dir = instance_dir.path().join(rel_skill_dir);
+        write_skill(&skill_dir, "configured-demo", expected_desc);
+        let custom_dual_desc = format!("custom {agent} override copy");
+        write_skill(
+            &instance_dir.path().join("skills/dual-demo"),
+            "dual-demo",
+            &custom_dual_desc,
+        );
+
+        let env = AgentEnvironment(BTreeMap::from([(
+            env_key.into(),
+            instance_dir.path().to_string_lossy().into_owned(),
+        )]));
+        ProviderStore::open(app_path, None)
+            .unwrap()
+            .save_environment("target", agent, env)
+            .unwrap();
+        let resolve = |agent: String| async move {
+            ProviderStore::open(app_path, None)?.launch_for_host("target", &agent)
+        };
+
+        // 1. Desktop-style `AgentCommands` attaches configured environment for every agent.
+        let catalog = request_with_app_agent_config(
+            &target,
+            Request::AgentCommands {
+                agent: agent.into(),
+                project_id: project.id.clone(),
+                provider: None,
+            },
+            resolve,
+        )
+        .await
+        .unwrap();
+        match catalog {
+            Response::AgentCommands { commands } => {
+                for expected_slug in ["configured-demo", "dual-demo"] {
+                    assert!(
+                        commands.iter().any(|c| {
+                            c.name == expected_slug
+                                && c.kind == Some(latte_work_protocol::AgentCommandKind::Skill)
+                        }),
+                        "{agent} missing {expected_slug} in commands: {commands:?}"
+                    );
+                }
+            }
+            other => panic!("expected {agent} commands, got {other:?}"),
+        }
+
+        let Response::Session { session } = ask(
+            &mut observer,
+            Request::CreateSession {
+                project_id: project.id.clone(),
+                agent: agent.into(),
+            },
+        )
+        .await
+        else {
+            panic!("session")
+        };
+
+        // 2. Cold session without `provider` sees default host environment (`None` for
+        //    `configured-demo`, `"default home copy"` for `dual-demo`), while
+        //    `request_with_app_agent_config` attaches the configured override without ambiguity.
+        assert!(matches!(
+            ask(
+                &mut observer,
+                Request::SkillInfo {
+                    provider: None,
+                    session_id: session.id.clone(),
+                    name: "configured-demo".into(),
+                },
+            )
+            .await,
+            Response::SkillInfo { skill: None }
+        ));
+        assert!(matches!(
+            ask(
+                &mut observer,
+                Request::SkillInfo {
+                    provider: None,
+                    session_id: session.id.clone(),
+                    name: "dual-demo".into(),
+                },
+            )
+            .await,
+            Response::SkillInfo { skill: Some(info) } if info.description == "default home copy"
+        ));
+        for (slug, desc) in [
+            ("configured-demo", expected_desc),
+            ("dual-demo", custom_dual_desc.as_str()),
+        ] {
+            let cold_info = request_with_app_agent_config(
+                &target,
+                Request::SkillInfo {
+                    provider: None,
+                    session_id: session.id.clone(),
+                    name: slug.into(),
+                },
+                resolve,
+            )
+            .await
+            .unwrap();
+            assert!(
+                matches!(
+                    &cold_info,
+                    Response::SkillInfo { skill: Some(info) } if info.description == desc
+                ),
+                "{agent} cold SkillInfo({slug}) mismatch: {cold_info:?}"
+            );
+        }
+
+        // 3. Once the session is opened with the configured environment, direct RPC `SkillInfo`
+        //    with `provider: None` also uses the active session's environment.
+        if matches!(agent, "codex" | "claude" | "traex") {
+            assert!(matches!(
+                request_with_app_agent_config(
+                    &target,
+                    Request::OpenAgentSession {
+                        session_id: session.id.clone(),
+                        provider: None,
+                    },
+                    resolve,
+                )
+                .await
+                .unwrap(),
+                Response::Ok
+            ));
+            for (slug, desc) in [
+                ("configured-demo", expected_desc),
+                ("dual-demo", custom_dual_desc.as_str()),
+            ] {
+                let open_info = ask(
+                    &mut observer,
+                    Request::SkillInfo {
+                        provider: None,
+                        session_id: session.id.clone(),
+                        name: slug.into(),
+                    },
+                )
+                .await;
+                assert!(
+                    matches!(
+                        &open_info,
+                        Response::SkillInfo { skill: Some(info) } if info.description == desc
+                    ),
+                    "{agent} open-session SkillInfo({slug}) mismatch: {open_info:?}"
+                );
+            }
+            if agent == "codex" {
+                // Disabling a same-named project copy in Codex `config.toml` must keep
+                // `AgentCommands` and `SkillInfo` aligned on the enabled user copy.
+                let proj_dup_dir = project_dir.path().join(".codex/skills/dual-demo");
+                write_skill(&proj_dup_dir, "dual-demo", "disabled project copy");
+                std::fs::write(
+                    instance_dir.path().join("config.toml"),
+                    format!(
+                        "[[skills.config]]\npath = \"{}\"\nenabled = false\n",
+                        proj_dup_dir.join("SKILL.md").display()
+                    ),
+                )
+                .unwrap();
+                let Response::AgentCommands { commands } = request_with_app_agent_config(
+                    &target,
+                    Request::AgentCommands {
+                        agent: "codex".into(),
+                        project_id: project.id.clone(),
+                        provider: None,
+                    },
+                    resolve,
+                )
+                .await
+                .unwrap() else {
+                    panic!("expected codex commands")
+                };
+                assert!(commands.iter().any(|c| c.name == "dual-demo"));
+                let disabled_check = ask(
+                    &mut observer,
+                    Request::SkillInfo {
+                        provider: None,
+                        session_id: session.id.clone(),
+                        name: "dual-demo".into(),
+                    },
+                )
+                .await;
+                assert!(
+                    matches!(
+                        &disabled_check,
+                        Response::SkillInfo { skill: Some(info) } if info.description == custom_dual_desc
+                    ),
+                    "expected enabled user copy when project copy is disabled, got {disabled_check:?}"
+                );
+                let _ = std::fs::remove_dir_all(&proj_dup_dir);
+
+                // Cold-session `SkillInfo` must return the exact same directory selected by
+                // `AgentCommands` for both `&id001 anchored` (project wins) and `space-title`
+                // declaring `name: Release Tools` (user wins).
+                let repo_anchored = project_dir.path().join(".codex/skills/anchored");
+                let user_anchored = instance_dir.path().join("skills/anchored");
+                std::fs::create_dir_all(&repo_anchored).unwrap();
+                std::fs::create_dir_all(&user_anchored).unwrap();
+                std::fs::write(
+                    repo_anchored.join("SKILL.md"),
+                    "---\nname: &id001 anchored\ndescription: repo anchored\n---\nbody\n",
+                )
+                .unwrap();
+                std::fs::write(
+                    user_anchored.join("SKILL.md"),
+                    "---\nname: anchored\ndescription: user anchored\n---\nbody\n",
+                )
+                .unwrap();
+
+                let repo_space_title = project_dir.path().join(".codex/skills/space-title");
+                let user_space_title = instance_dir.path().join("skills/space-title");
+                std::fs::create_dir_all(&repo_space_title).unwrap();
+                std::fs::create_dir_all(&user_space_title).unwrap();
+                std::fs::write(
+                    repo_space_title.join("SKILL.md"),
+                    "---\nname: Release Tools\ndescription: repo release tools\n---\nbody\n",
+                )
+                .unwrap();
+                std::fs::write(
+                    user_space_title.join("SKILL.md"),
+                    "---\nname: space-title\ndescription: user space title\n---\nbody\n",
+                )
+                .unwrap();
+
+                let Response::Session {
+                    session: cold_codex,
+                } = ask(
+                    &mut observer,
+                    Request::CreateSession {
+                        project_id: project.id.clone(),
+                        agent: "codex".into(),
+                    },
+                )
+                .await
+                else {
+                    panic!("cold codex session")
+                };
+                let Response::AgentCommands { commands } = request_with_app_agent_config(
+                    &target,
+                    Request::AgentCommands {
+                        agent: "codex".into(),
+                        project_id: project.id.clone(),
+                        provider: None,
+                    },
+                    resolve,
+                )
+                .await
+                .unwrap() else {
+                    panic!("expected codex commands")
+                };
+                assert!(commands.iter().any(|c| c.name == "anchored"));
+                assert!(commands.iter().any(|c| c.name == "space-title"));
+
+                for (skill_name, expected_dir) in [
+                    ("anchored", repo_anchored.canonicalize().unwrap()),
+                    ("space-title", user_space_title.canonicalize().unwrap()),
+                ] {
+                    let Response::SkillInfo { skill: Some(info) } = request_with_app_agent_config(
+                        &target,
+                        Request::SkillInfo {
+                            provider: None,
+                            session_id: cold_codex.id.clone(),
+                            name: skill_name.into(),
+                        },
+                        resolve,
+                    )
+                    .await
+                    .unwrap() else {
+                        panic!("expected SkillInfo({skill_name})")
+                    };
+                    assert_eq!(
+                        std::path::PathBuf::from(&info.directory),
+                        expected_dir,
+                        "cold SkillInfo({skill_name}) directory mismatch"
+                    );
+                }
+                let _ = std::fs::remove_dir_all(&repo_anchored);
+                let _ = std::fs::remove_dir_all(&repo_space_title);
+
+                // P2 & P3 regressions:
+                // 1) Read-only `Skills` (opening global skills settings) must NOT evict cached
+                //    `AgentCommands` paths (tested with `"name": quoted-key`).
+                // 2) Renaming a project skill across a branch switch (from `team-check` to
+                //    `lint-check` at the same path) must revalidate and return the user copy of
+                //    `team-check` without requiring a fresh `AgentCommands` probe.
+                let repo_quoted = project_dir.path().join(".codex/skills/quoted-dir");
+                let user_quoted = instance_dir.path().join("skills/quoted-key");
+                std::fs::create_dir_all(&repo_quoted).unwrap();
+                std::fs::create_dir_all(&user_quoted).unwrap();
+                std::fs::write(
+                    repo_quoted.join("SKILL.md"),
+                    "---\n\"name\": quoted-key\ndescription: repo quoted key\n---\nbody\n",
+                )
+                .unwrap();
+                std::fs::write(
+                    user_quoted.join("SKILL.md"),
+                    "---\nname: quoted-key\ndescription: user quoted key\n---\nbody\n",
+                )
+                .unwrap();
+
+                let repo_branch_skill =
+                    project_dir.path().join(".codex/skills/shared-branch-skill");
+                let user_team_check = instance_dir.path().join("skills/team-check");
+                std::fs::create_dir_all(&repo_branch_skill).unwrap();
+                std::fs::create_dir_all(&user_team_check).unwrap();
+                std::fs::write(
+                    repo_branch_skill.join("SKILL.md"),
+                    "---\nname: team-check\ndescription: repo team-check on branch A\n---\nbody\n",
+                )
+                .unwrap();
+                std::fs::write(
+                    user_team_check.join("SKILL.md"),
+                    "---\nname: team-check\ndescription: user team-check\n---\nbody\n",
+                )
+                .unwrap();
+
+                let Response::AgentCommands { commands } = request_with_app_agent_config(
+                    &target,
+                    Request::AgentCommands {
+                        agent: "codex".into(),
+                        project_id: project.id.clone(),
+                        provider: None,
+                    },
+                    resolve,
+                )
+                .await
+                .unwrap() else {
+                    panic!("expected codex commands")
+                };
+                assert!(commands.iter().any(|c| c.name == "quoted-key"));
+                assert!(commands.iter().any(|c| c.name == "team-check"));
+
+                // Read-only `Request::Skills` must keep the cached path intact.
+                assert!(matches!(
+                    ask(&mut observer, Request::Skills { project_id: None }).await,
+                    Response::Skills { .. }
+                ));
+                let Response::SkillInfo {
+                    skill: Some(quoted_after_skills),
+                } = request_with_app_agent_config(
+                    &target,
+                    Request::SkillInfo {
+                        provider: None,
+                        session_id: cold_codex.id.clone(),
+                        name: "quoted-key".into(),
+                    },
+                    resolve,
+                )
+                .await
+                .unwrap()
+                else {
+                    panic!("expected SkillInfo(quoted-key)")
+                };
+                assert_eq!(
+                    std::path::PathBuf::from(&quoted_after_skills.directory),
+                    repo_quoted.canonicalize().unwrap()
+                );
+
+                // Simulate branch switch renaming the project skill at the same path to `lint-check`.
+                std::fs::write(
+                    repo_branch_skill.join("SKILL.md"),
+                    "---\nname: lint-check\ndescription: repo lint-check on branch B\n---\nbody\n",
+                )
+                .unwrap();
+                let Response::SkillInfo {
+                    skill: Some(team_after_switch),
+                } = request_with_app_agent_config(
+                    &target,
+                    Request::SkillInfo {
+                        provider: None,
+                        session_id: cold_codex.id.clone(),
+                        name: "team-check".into(),
+                    },
+                    resolve,
+                )
+                .await
+                .unwrap()
+                else {
+                    panic!("expected SkillInfo(team-check) after branch switch")
+                };
+                assert_eq!(
+                    std::path::PathBuf::from(&team_after_switch.directory),
+                    user_team_check.canonicalize().unwrap()
+                );
+
+                let _ = std::fs::remove_dir_all(&repo_quoted);
+                let _ = std::fs::remove_dir_all(&repo_branch_skill);
+            }
+            if matches!(agent, "codex" | "traex") {
+                // Plugin-provided skills (`<plugin>:<skill>`) whose `SKILL.md` declares only
+                // the unprefixed `name: format-doc` must resolve both BEFORE and AFTER
+                // refreshing `AgentCommands`, while honoring:
+                // - Codex project-trust `[plugins]` overrides (global off + trusted project on,
+                //   and global on + trusted project off)
+                // - TraeX multi-marketplace enablement (`@local` disabled, `@team-market` enabled)
+                let (plugin_format_dir, expected_desc) = if agent == "traex" {
+                    for (mp_name, desc) in [
+                        ("local", "Disabled local plugin copy"),
+                        ("team-market", "Format doc via team-market plugin"),
+                    ] {
+                        let root = instance_dir
+                            .path()
+                            .join("plugins/cache")
+                            .join(mp_name)
+                            .join("doc-tools/0.1.0");
+                        std::fs::create_dir_all(root.join(".codex-plugin")).unwrap();
+                        std::fs::write(
+                            root.join(".codex-plugin/plugin.json"),
+                            r#"{"name":"doc-tools","version":"0.1.0","skills":"./skills/"}"#,
+                        )
+                        .unwrap();
+                        write_skill(&root.join("skills/format-doc"), "format-doc", desc);
+                    }
+                    std::fs::write(
+                        instance_dir.path().join("traecli.toml"),
+                        "[plugins.\"doc-tools@local\"]\nenabled = false\n[plugins.\"doc-tools@team-market\"]\nenabled = true\n",
+                    )
+                    .unwrap();
+                    // Coexisting legacy `config.toml` with opposite plugin toggles must NOT
+                    // override `traecli.toml`.
+                    std::fs::write(
+                        instance_dir.path().join("config.toml"),
+                        "[plugins.\"doc-tools@local\"]\nenabled = true\n[plugins.\"doc-tools@team-market\"]\nenabled = false\n",
+                    )
+                    .unwrap();
+                    (
+                        instance_dir
+                            .path()
+                            .join("plugins/cache/team-market/doc-tools/0.1.0/skills/format-doc"),
+                        "Format doc via team-market plugin",
+                    )
+                } else {
+                    let plugin_root = instance_dir
+                        .path()
+                        .join("plugins/cache/local-mp/doc-tools/0.1.0");
+                    let dir = plugin_root.join("skills/format-doc");
+                    std::fs::create_dir_all(plugin_root.join(".codex-plugin")).unwrap();
+                    std::fs::write(
+                        plugin_root.join(".codex-plugin/plugin.json"),
+                        r#"{"name":"doc-tools","version":"0.1.0","skills":"./skills/"}"#,
+                    )
+                    .unwrap();
+                    write_skill(&dir, "format-doc", "Format doc via plugin");
+                    let existing_cfg =
+                        std::fs::read_to_string(instance_dir.path().join("config.toml"))
+                            .unwrap_or_default();
+                    let canon_proj = project_dir.path().canonicalize().unwrap();
+                    // Global disabled, trusted project explicitly enables `doc-tools@local-mp`:
+                    std::fs::write(
+                        instance_dir.path().join("config.toml"),
+                        format!(
+                            "{existing_cfg}\n[plugins.\"doc-tools@local-mp\"]\nenabled = false\n[projects.\"{}\"]\ntrust_level = \"trusted\"\n",
+                            canon_proj.display()
+                        ),
+                    )
+                    .unwrap();
+                    std::fs::create_dir_all(project_dir.path().join(".codex")).unwrap();
+                    std::fs::write(
+                        project_dir.path().join(".codex/config.toml"),
+                        "[plugins.\"doc-tools@local-mp\"]\nenabled = true\n",
+                    )
+                    .unwrap();
+                    (dir, "Format doc via plugin")
+                };
+
+                let Response::Session {
+                    session: plugin_session,
+                } = ask(
+                    &mut observer,
+                    Request::CreateSession {
+                        project_id: project.id.clone(),
+                        agent: agent.into(),
+                    },
+                )
+                .await
+                else {
+                    panic!("plugin {agent} session")
+                };
+
+                // Cold lookup BEFORE `AgentCommands` caches `skills/list`:
+                let Response::SkillInfo {
+                    skill: Some(cold_plugin_info),
+                } = request_with_app_agent_config(
+                    &target,
+                    Request::SkillInfo {
+                        provider: None,
+                        session_id: plugin_session.id.clone(),
+                        name: "doc-tools:format-doc".into(),
+                    },
+                    resolve,
+                )
+                .await
+                .unwrap()
+                else {
+                    panic!("expected cold SkillInfo(doc-tools:format-doc) for {agent}")
+                };
+                assert_eq!(cold_plugin_info.name, "format-doc");
+                assert_eq!(cold_plugin_info.description, expected_desc);
+                assert_eq!(
+                    std::path::PathBuf::from(&cold_plugin_info.directory),
+                    plugin_format_dir.canonicalize().unwrap()
+                );
+
+                // Refresh `AgentCommands` so `CommandSkillCache` records the plugin path:
+                let Response::AgentCommands { commands } = request_with_app_agent_config(
+                    &target,
+                    Request::AgentCommands {
+                        agent: agent.into(),
+                        project_id: project.id.clone(),
+                        provider: None,
+                    },
+                    resolve,
+                )
+                .await
+                .unwrap() else {
+                    panic!("expected {agent} commands with plugin skill")
+                };
+                assert!(
+                    commands.iter().any(|c| c.name == "doc-tools:format-doc"),
+                    "expected doc-tools:format-doc in {agent} commands: {commands:?}"
+                );
+
+                // Lookup AFTER `AgentCommands` (validating cached `SKILL.md` path):
+                let Response::SkillInfo {
+                    skill: Some(cached_plugin_info),
+                } = request_with_app_agent_config(
+                    &target,
+                    Request::SkillInfo {
+                        provider: None,
+                        session_id: plugin_session.id.clone(),
+                        name: "doc-tools:format-doc".into(),
+                    },
+                    resolve,
+                )
+                .await
+                .unwrap()
+                else {
+                    panic!("expected cached SkillInfo(doc-tools:format-doc) for {agent}")
+                };
+                assert_eq!(cached_plugin_info.name, "format-doc");
+                assert_eq!(cached_plugin_info.description, expected_desc);
+                assert_eq!(
+                    std::path::PathBuf::from(&cached_plugin_info.directory),
+                    plugin_format_dir.canonicalize().unwrap()
+                );
+
+                // Open-session lookup with `provider: None`:
+                let Response::SkillInfo {
+                    skill: Some(open_plugin_info),
+                } = ask(
+                    &mut observer,
+                    Request::SkillInfo {
+                        provider: None,
+                        session_id: session.id.clone(),
+                        name: "doc-tools:format-doc".into(),
+                    },
+                )
+                .await
+                else {
+                    panic!("expected open-session SkillInfo(doc-tools:format-doc) for {agent}")
+                };
+                assert_eq!(
+                    std::path::PathBuf::from(&open_plugin_info.directory),
+                    plugin_format_dir.canonicalize().unwrap()
+                );
+
+                if agent == "codex" {
+                    // Flip to global enabled + trusted project disabled: both `AgentCommands`
+                    // and `SkillInfo` must now treat the plugin skill as disabled (`None`).
+                    let canon_proj = project_dir.path().canonicalize().unwrap();
+                    std::fs::write(
+                        instance_dir.path().join("config.toml"),
+                        format!(
+                            "[plugins.\"doc-tools@local-mp\"]\nenabled = true\n[projects.\"{}\"]\ntrust_level = \"trusted\"\n",
+                            canon_proj.display()
+                        ),
+                    )
+                    .unwrap();
+                    std::fs::write(
+                        project_dir.path().join(".codex/config.toml"),
+                        "[plugins.\"doc-tools@local-mp\"]\nenabled = false\n",
+                    )
+                    .unwrap();
+                    let Response::SkillInfo {
+                        skill: disabled_by_proj,
+                    } = request_with_app_agent_config(
+                        &target,
+                        Request::SkillInfo {
+                            provider: None,
+                            session_id: plugin_session.id.clone(),
+                            name: "doc-tools:format-doc".into(),
+                        },
+                        resolve,
+                    )
+                    .await
+                    .unwrap()
+                    else {
+                        panic!("expected SkillInfo response")
+                    };
+                    assert!(
+                        disabled_by_proj.is_none(),
+                        "trusted project disabling plugin must return None, got {disabled_by_proj:?}"
+                    );
+                    let Response::AgentCommands {
+                        commands: after_proj_disable,
+                    } = request_with_app_agent_config(
+                        &target,
+                        Request::AgentCommands {
+                            agent: "codex".into(),
+                            project_id: project.id.clone(),
+                            provider: None,
+                        },
+                        resolve,
+                    )
+                    .await
+                    .unwrap()
+                    else {
+                        panic!("expected codex commands")
+                    };
+                    assert!(
+                        !after_proj_disable
+                            .iter()
+                            .any(|c| c.name == "doc-tools:format-doc")
+                    );
+                    let _ = std::fs::remove_file(project_dir.path().join(".codex/config.toml"));
+
+                    // A `[plugins."doc-tools@local-mp"]` table that omits `enabled` defaults to
+                    // `enabled = true` both before and after refreshing `AgentCommands`.
+                    std::fs::write(
+                        instance_dir.path().join("config.toml"),
+                        "[plugins.\"doc-tools@local-mp\"]\n",
+                    )
+                    .unwrap();
+                    let Response::SkillInfo {
+                        skill: Some(default_enabled_cold),
+                    } = request_with_app_agent_config(
+                        &target,
+                        Request::SkillInfo {
+                            provider: None,
+                            session_id: plugin_session.id.clone(),
+                            name: "doc-tools:format-doc".into(),
+                        },
+                        resolve,
+                    )
+                    .await
+                    .unwrap()
+                    else {
+                        panic!("expected cold SkillInfo when plugin table omits enabled")
+                    };
+                    assert_eq!(
+                        std::path::PathBuf::from(&default_enabled_cold.directory),
+                        plugin_format_dir.canonicalize().unwrap()
+                    );
+                    let Response::AgentCommands {
+                        commands: default_enabled_cmds,
+                    } = request_with_app_agent_config(
+                        &target,
+                        Request::AgentCommands {
+                            agent: "codex".into(),
+                            project_id: project.id.clone(),
+                            provider: None,
+                        },
+                        resolve,
+                    )
+                    .await
+                    .unwrap()
+                    else {
+                        panic!("expected codex commands")
+                    };
+                    assert!(
+                        default_enabled_cmds
+                            .iter()
+                            .any(|c| c.name == "doc-tools:format-doc")
+                    );
+                    let Response::SkillInfo {
+                        skill: Some(default_enabled_cached),
+                    } = request_with_app_agent_config(
+                        &target,
+                        Request::SkillInfo {
+                            provider: None,
+                            session_id: plugin_session.id.clone(),
+                            name: "doc-tools:format-doc".into(),
+                        },
+                        resolve,
+                    )
+                    .await
+                    .unwrap()
+                    else {
+                        panic!("expected cached SkillInfo when plugin table omits enabled")
+                    };
+                    assert_eq!(
+                        std::path::PathBuf::from(&default_enabled_cached.directory),
+                        plugin_format_dir.canonicalize().unwrap()
+                    );
+                }
+            }
+            ask(
+                &mut observer,
+                Request::CloseAgentSession {
+                    session_id: session.id,
+                    only_if_idle: None,
+                },
+            )
+            .await;
+        }
+    }
+}

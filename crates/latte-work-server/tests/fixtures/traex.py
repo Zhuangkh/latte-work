@@ -54,6 +54,160 @@ for line in sys.stdin:
         pass
     elif method == 'config/read':
         reply(value, {'config': {'model_provider': 'fixture-native', 'model': 'seed-test', 'developer_instructions': 'FIXTURE_NATIVE_DEVELOPER_INSTRUCTIONS'}})
+    elif method == 'skills/list':
+        cwds = params.get('cwds') or [os.getcwd()]
+        cwd_path = pathlib.Path(cwds[0])
+        skills = [
+            {
+                'name': 'fixture-traex-skill',
+                'description': 'Full Traex skill body description',
+                'shortDescription': 'Traex 技能说明',
+                'interface': {'displayName': 'Traex 技能'},
+                'path': str((cwd_path / '.agents/skills/fixture-traex-skill/SKILL.md').resolve()),
+                'scope': 'repo',
+                'enabled': True,
+            },
+            {
+                'name': 'disabled-traex-skill',
+                'description': 'Disabled skill',
+                'path': str((cwd_path / '.agents/skills/disabled/SKILL.md').resolve()),
+                'scope': 'repo',
+                'enabled': False,
+            },
+        ]
+        skill_roots = [cwd_path / '.traex/skills', cwd_path / '.trae/skills', cwd_path / '.agents/skills', cwd_path / '.codex/skills']
+        traex_home = os.environ.get('TRAEX_HOME')
+        codex_home = os.environ.get('CODEX_HOME')
+        home_dir = os.environ.get('HOME')
+        if traex_home:
+            skill_roots.append(pathlib.Path(traex_home) / 'skills')
+        elif home_dir:
+            for rel in ('.trae/skills', '.traex/skills'):
+                skill_roots.append(pathlib.Path(home_dir) / rel)
+        effective_codex_home = pathlib.Path(codex_home) if codex_home else (pathlib.Path(home_dir) / '.codex' if home_dir else None)
+        if effective_codex_home:
+            skill_roots.append(effective_codex_home / 'skills')
+        if home_dir:
+            skill_roots.append(pathlib.Path(home_dir) / '.agents/skills')
+        disabled_paths = set()
+        if effective_codex_home and (effective_codex_home / 'config.toml').is_file():
+            cur_path, cur_enabled = None, None
+            for raw_line in (effective_codex_home / 'config.toml').read_text().splitlines():
+                stripped = raw_line.split('#', 1)[0].strip()
+                if stripped.startswith('['):
+                    if cur_path is not None and cur_enabled is not None:
+                        if not cur_enabled:
+                            disabled_paths.add(cur_path)
+                        else:
+                            disabled_paths.discard(cur_path)
+                    cur_path, cur_enabled = None, None
+                elif stripped.startswith('path') and '=' in stripped:
+                    val = stripped.split('=', 1)[1].strip().strip('"').strip("'")
+                    cur_path = str(pathlib.Path(val).resolve())
+                elif stripped.startswith('enabled') and '=' in stripped:
+                    val = stripped.split('=', 1)[1].strip()
+                    cur_enabled = (val == 'true')
+            if cur_path is not None and cur_enabled is not None:
+                if not cur_enabled:
+                    disabled_paths.add(cur_path)
+                else:
+                    disabled_paths.discard(cur_path)
+        def parse_skill_name(md_path, default_slug):
+            lines = md_path.read_text(encoding='utf-8').lstrip('\ufeff').splitlines()
+            if not lines or lines[0].strip() != '---':
+                return default_slug
+            for ln in lines[1:]:
+                if ln.strip() == '---':
+                    break
+                if ln.startswith((' ', '\t')) or ':' not in ln:
+                    continue
+                k, rest = ln.split(':', 1)
+                if k.strip().strip('"').strip("'") != 'name':
+                    continue
+                raw = rest.strip()
+                while raw.startswith('&'):
+                    parts = raw.split(None, 1)
+                    raw = parts[1].strip() if len(parts) > 1 else ''
+                if not raw or raw.startswith('#'):
+                    return default_slug
+                if raw.startswith('"') and '"' in raw[1:]:
+                    val = raw[1:raw.index('"', 1)].strip()
+                    return val or default_slug
+                if raw.startswith("'") and "'" in raw[1:]:
+                    val = raw[1:raw.index("'", 1)].strip()
+                    return val or default_slug
+                for idx, ch in enumerate(raw):
+                    if ch == '#' and (idx == 0 or raw[idx - 1] in (' ', '\t')):
+                        raw = raw[:idx].rstrip(' \t')
+                        break
+                return default_slug if raw in ('', '~', 'null', 'Null', 'NULL') else raw
+            return default_slug
+        for skills_root in skill_roots:
+            if skills_root.is_dir():
+                for child in sorted(skills_root.iterdir()):
+                    skill_md = child / 'SKILL.md'
+                    if skill_md.is_file():
+                        resolved_md = str(skill_md.resolve())
+                        is_enabled = resolved_md not in disabled_paths
+                        parsed_name = parse_skill_name(skill_md, child.name)
+                        if any(s['name'] == parsed_name and s['enabled'] for s in skills):
+                            continue
+                        skills.append({
+                            'name': parsed_name,
+                            'description': f'Discovered skill {parsed_name}',
+                            'path': resolved_md,
+                            'scope': 'user' if skills_root.parent != cwd_path else 'repo',
+                            'enabled': is_enabled,
+                        })
+        effective_traex_home = pathlib.Path(traex_home) if traex_home else (pathlib.Path(home_dir) / '.trae' if home_dir else None)
+        traex_plugins = {}
+        if effective_traex_home:
+            cfg_file = effective_traex_home / 'traecli.toml'
+            if cfg_file.is_file():
+                cur_plugin = None
+                for raw_line in cfg_file.read_text().splitlines():
+                    stripped = raw_line.split('#', 1)[0].strip()
+                    if stripped.startswith('['):
+                        header = stripped.strip('[]').strip()
+                        cur_plugin = header[len('plugins.'):].strip().strip('"').strip("'") if header.startswith('plugins.') else None
+                        if cur_plugin is not None:
+                            traex_plugins.setdefault(cur_plugin, True)
+                    elif cur_plugin is not None and stripped.startswith('enabled') and '=' in stripped:
+                        traex_plugins[cur_plugin] = (stripped.split('=', 1)[1].strip() == 'true')
+        if effective_traex_home and (effective_traex_home / 'plugins/cache').is_dir():
+            for mp_dir in sorted((effective_traex_home / 'plugins/cache').iterdir()):
+                if not mp_dir.is_dir() or mp_dir.name.startswith('.'):
+                    continue
+                for plugin_dir in sorted(mp_dir.iterdir()):
+                    if not plugin_dir.is_dir() or plugin_dir.name.startswith('.'):
+                        continue
+                    plugin_id = f'{plugin_dir.name}@{mp_dir.name}'
+                    if traex_plugins and not traex_plugins.get(plugin_id, False):
+                        continue
+                    ver_dirs = sorted(d for d in plugin_dir.iterdir() if d.is_dir() and not d.name.startswith('.'))
+                    if not ver_dirs:
+                        continue
+                    active_dir = ver_dirs[-1]
+                    manifest_file = active_dir / '.codex-plugin/plugin.json'
+                    ns = json.loads(manifest_file.read_text()).get('name', plugin_dir.name) if manifest_file.is_file() else plugin_dir.name
+                    p_skills = active_dir / 'skills'
+                    if p_skills.is_dir():
+                        for child in sorted(p_skills.iterdir()):
+                            skill_md = child / 'SKILL.md'
+                            if skill_md.is_file():
+                                resolved_md = str(skill_md.resolve())
+                                is_enabled = resolved_md not in disabled_paths
+                                full_name = f'{ns}:{parse_skill_name(skill_md, child.name)}'
+                                if any(s['name'] == full_name and s['enabled'] for s in skills):
+                                    continue
+                                skills.append({
+                                    'name': full_name,
+                                    'description': f'Discovered traex plugin skill {full_name}',
+                                    'path': resolved_md,
+                                    'scope': 'user',
+                                    'enabled': is_enabled,
+                                })
+        reply(value, {'data': [{'cwd': str(cwd_path), 'skills': skills, 'errors': []}]})
     elif method == 'model/list':
         reply(value, {'data': [{'id': 'seed-test', 'displayName': 'Seed Test', 'isDefault': True, 'supportedReasoningEfforts': [{'reasoningEffort': 'high'}]},
             {'id': 'gpt-test', 'displayName': 'GPT Test', 'supportedReasoningEfforts': [{'reasoningEffort': 'high'}],
@@ -109,16 +263,47 @@ for line in sys.stdin:
                 while not pathlib.Path('title-release').exists() and time.monotonic() < deadline:
                     time.sleep(.02)
             notify('thread/name/generated', {'turnId': 'unrelated-request', 'name': 'wrong'})
-            notify('thread/name/generated', {'turnId': 'latte-generate-title', 'name': '' if prompt == 'native-auto-title-empty' else '修复附件拖入失败'})
+            generated_name = (
+                ''
+                if prompt == 'native-auto-title-empty'
+                else 'Side generated title'
+                if prompt == 'native-auto-title-side'
+                else '修复附件拖入失败'
+            )
+            notify('thread/name/generated', {'turnId': 'latte-generate-title', 'name': generated_name})
             pathlib.Path('title-response').write_text('sent')
         threading.Thread(target=finish_title, daemon=True).start()
     elif method == 'thread/name/set':
         notify('thread/name/updated', {'threadName': params['name']})
         reply(value, {})
+    elif method == 'thread/compact/start':
+        assert params['threadId'] == thread
+        count += 1
+        turn = 'turn-' + str(count)
+        with pathlib.Path('traex-inputs').open('a') as record:
+            record.write(json.dumps({'prompt': '/compact', 'params': params, 'pid': os.getpid()}) + '\n')
+        notify('turn/started', {'turn': {'id': turn, 'status': 'inProgress'}})
+        reply(value, {})
+        notify('item/completed', {'item': {'id': 'compact-' + turn, 'type': 'contextCompaction'}})
+        notify('thread/compacted', {})
+        complete()
+    elif method == 'review/start':
+        assert params['threadId'] == thread and params.get('delivery') == 'inline'
+        count += 1
+        turn = 'turn-' + str(count)
+        with pathlib.Path('traex-inputs').open('a') as record:
+            record.write(json.dumps({'prompt': '/review', 'params': params, 'pid': os.getpid()}) + '\n')
+        notify('turn/started', {'turn': {'id': turn, 'status': 'inProgress'}})
+        reply(value, {'turn': {'id': turn, 'status': 'inProgress'}, 'reviewThreadId': thread})
+        notify('item/started', {'item': {'id': 'review-' + turn, 'type': 'enteredReviewMode', 'review': 'current changes'}})
+        notify('item/completed', {'item': {'id': 'review-' + turn, 'type': 'exitedReviewMode',
+                                          'review': 'TRAE_REVIEW:' + json.dumps(params['target'], sort_keys=True, ensure_ascii=False)}})
+        complete()
     elif method == 'turn/start':
         count += 1
         turn = 'turn-' + str(count)
-        prompt = params['input'][0]['text']
+        skill_item = params['input'][0] if params['input'][0]['type'] == 'skill' else None
+        prompt = params['input'][1]['text'] if skill_item else params['input'][0]['text']
         title_prompt = prompt
         assert params['threadId'] == thread
         with pathlib.Path('traex-inputs').open('a') as record:
@@ -130,6 +315,11 @@ for line in sys.stdin:
             continue
         notify('turn/started', {'turn': {'id': turn, 'status': 'inProgress'}})
         reply(value, {'turn': {'id': turn, 'status': 'inProgress'}})
+        if skill_item is not None:
+            notify('item/completed', {'item': {'id': 'user-' + turn, 'type': 'userMessage', 'content': params['input']}})
+            text(f"TRAE:SKILL:{skill_item['name']}:{prompt}")
+            complete()
+            continue
         if prompt == 'eof':
             sys.exit(0)
         if prompt in ('approval', 'question'):
@@ -192,7 +382,8 @@ for line in sys.stdin:
             complete()
     elif method == 'turn/steer':
         assert params['threadId'] == thread and params['expectedTurnId'] == turn
-        extra=params['input'][0]['text']
+        skill_item = params['input'][0] if params['input'][0]['type'] == 'skill' else None
+        extra = params['input'][1]['text'] if skill_item else params['input'][0]['text']
         with pathlib.Path('traex-steers').open('a') as record:
             record.write(json.dumps({'prompt':extra,'params':params,'pid':os.getpid()})+'\n')
         if extra == 'reject-steer':
@@ -213,7 +404,11 @@ for line in sys.stdin:
             threading.Thread(target=finish_steer, daemon=True).start()
         else:
             reply(value,{'turnId':turn})
-            if extra != 'hold-steer':
+            if skill_item is not None:
+                notify('item/completed', {'item': {'id': 'user-steer-' + turn, 'type': 'userMessage', 'content': params['input']}})
+                text(f"STEER:SKILL:{skill_item['name']}:{extra}")
+                complete()
+            elif extra != 'hold-steer':
                 text('STEER:'+extra)
                 complete()
     elif method == 'turn/interrupt':
