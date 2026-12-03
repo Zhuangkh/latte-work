@@ -9,7 +9,8 @@ DEVELOPMENT.md before changing build or runtime contracts.
   filesystem, process supervision, internal agent adapters), desktop (Tauri shell).
 - React/TypeScript owns presentation only. Never execute agents from the UI.
 - Local and SSH hosts use the same server protocol. Server has no GUI dependency.
-- Claude stream-json details belong only in server/agents/claude.rs.
+- Native agent wire details belong only in their respective `server/agents/*` adapters
+  (`claude`, `codex`, `traex`, `opencode`, `cursor`); Runtime consumes common actions only.
 - Unsupported agents/capabilities must fail explicitly; never simulate execution.
 - Run in an explicit feature worktree. Preserve unrelated files and local state.
 - No commit, push, release publication or destructive cleanup without authorization.
@@ -26,8 +27,8 @@ DEVELOPMENT.md before changing build or runtime contracts.
 - `make server`: run server in the foreground; `make types`: regenerate TS types.
 - `make clean`: clean this checkout's Rust artifacts only; never remove shared caches.
 - `make cache-info`: print target directory and optional sccache status.
-- Direct cargo/npm commands used by these targets and their focused test variants
-  are supported for diagnosis. `cargo generate-lockfile` bootstraps dependencies.
+- Direct cargo/npm commands used by these targets, `python3 scripts/run-e2e-shard.py`,
+  and their focused test variants are supported for diagnosis. `cargo generate-lockfile` bootstraps dependencies.
 
 ## Quality and safety
 - For UI work, read DESIGN.md first (and docs/design-system.md for workflow invariants),

@@ -304,3 +304,41 @@ and host server from the same source revision so both implement the turn overrid
 UI history reads use a persistent transport independent of slow Agent control and
 CLI metadata. Local and SSH hosts share the same request routing and connection
 lifetime; only bridge creation and network latency differ.
+
+## Queues, side chats, and inline manifests
+
+While a main session is running, follow-up prompts can be admitted into the
+host-persisted `message_queue` (`message_queue.rs`), supporting version-checked
+reordering, take-back editing, immediate delivery (where supported by the native
+protocol), or stop-and-send. Stopping, closing, or daemon recovery pauses the
+queue rather than auto-dispatching remaining entries; continuation requires an
+explicit user action.
+
+`side_chats` fork from a main session's persisted native context upon first send
+without mutating the parent transcript. Active or unconfirmed writable side
+chats fence `UndoTurnChanges` on overlapping parent turns until side-write
+completion is verified or explicitly reconciled.
+
+Inline reply annotations and workspace file references travel as bounded,
+versioned trailing manifests on the user prompt (`sources.rs`), collapsing cleanly
+in presentation projections without inventing extra native wire primitives.
+
+## Host-isolated Skills, Git review, and embedded browser
+
+Each execution host maintains an independent global skill catalog (`skills.rs`,
+`claude_skills.rs`, `codex_skills.rs`) covering built-in platform skills
+(`platform:latte-work-context`) and user skill roots (`~/.claude/skills`,
+`~/.agents/skills`, `~/.codex/skills`), never executing skill bodies on the
+server or mutating global CLI configs. Cross-host skill uploads use lease-marked
+temporary directories (`skill_staging.rs`) that recover abandoned transfers
+without touching unmarked paths or symlinks.
+
+Worktree snapshots (`task_changes.rs`) capture pre-request baselines for
+single-turn diff review and latest-turn undo, even in non-Git folders. Read-only
+Git review (`git_review.rs`, `agent_workdir.rs`) disables external diff/hooks/locks
+and discovers bounded child repositories, initialized submodules, and linked
+worktrees inside umbrella project directories.
+
+The optional right-pane browser (`apps/desktop`) uses an isolated WebKit surface
+with bounded site-data inspection/clearing and localhost favicon guards; it never
+acts as an Agent execution or permission-approval channel.

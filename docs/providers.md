@@ -1,21 +1,19 @@
-# Provider 与 Code Agent
+# Providers and Code Agents
 
-Provider 是 App 独立管理的模型服务配置，包含名称、协议、Base URL、模型 ID 和凭据。
-设置页的「连接与 Agent」和「Provider」是并列分类，切换 Tab 会保留未保存的 Provider 表单。
-Provider 页面没有主机选择，也不会因为保存配置而自动关联 Agent。
-支持保存 Anthropic Messages、OpenAI Chat Completions、OpenAI Responses 三类配置。
+A **Provider** is an App-managed model service configuration containing a display name, wire protocol, Base URL, model catalog, and credentials. In the settings modal, **Connections & Agents** (`连接与 Agent`) and **Models** (`模型`) are sibling categories; switching categories preserves unsaved Provider form drafts in memory. The **Models** page has no host selector, and saving a Provider never automatically rebinds existing Agents. Supported protocols are **Anthropic Messages**, **OpenAI Chat Completions**, and **OpenAI Responses**.
 
-Code Agent 是主机上的执行程序。在「设置 → 连接与 Agent」中选择运行主机，
-为 Agent 关联一个协议兼容的 Provider。当前 Claude Code Adapter 只接受
-Anthropic Messages；OpenCode 和 Traex 接受 Anthropic Messages、OpenAI Chat Completions 和
-OpenAI Responses，直接使用原生协议。
-不会自动把 OpenAI 转换成 Anthropic。前端过滤选项，server 与 Adapter 同时校验。
-未关联 Provider 时沿用 Agent CLI 自己的配置。
+A **Code Agent** is a CLI executable installed on an execution host. In **Settings → Connections & Agents** (`设置 → 连接与 Agent`), select a target host and bind a protocol-compatible Provider to an Agent:
 
-## 自定义 Agent 环境变量
+- **Claude Code**: Accepts **Anthropic Messages** only.
+- **Codex**: Accepts **OpenAI Responses** only.
+- **OpenCode & Traex**: Accept **Anthropic Messages**, **OpenAI Chat Completions**, and **OpenAI Responses** natively.
+- **Cursor Agent**: Uses its own native CLI login and configuration only; App Providers are not supported.
 
-在「设置 → 连接与 Agent」选择运行主机，在对应 Agent 卡片的「自定义环境变量（ENV）」
-中逐行填写 `NAME=value`，点击「保存环境变量」。例如：
+Continue never proxies or translates OpenAI wire formats into Anthropic or vice versa. Both the frontend picker, the host server, and the target adapter validate compatibility. When no Provider is bound, the Agent uses its own native CLI configuration on that host.
+
+## Custom Agent Environment Variables (`ENV`)
+
+In **Settings → Connections & Agents**, select an execution host, enter `NAME=value` lines under the Agent card's **Custom Environment Variables (`ENV`)** (`自定义环境变量（ENV）`) editor, and click **Save Environment** (`保存环境变量`):
 
 ```text
 HTTPS_PROXY=http://127.0.0.1:7890
@@ -23,207 +21,75 @@ HTTP_PROXY=http://127.0.0.1:7890
 NO_PROXY=localhost,127.0.0.1
 ```
 
-配置按主机和 Agent 隔离，不要求关联 Provider。SSH 主机上的 `127.0.0.1` 指远端主机，
-代理地址必须能从执行主机访问。值按原文注入，无需 `export`、引号或变量展开；
-`HTTP_PROXY=` 注入空值，删除该行则恢复继承值。清空并保存可移除该 Agent 的全部覆盖。
+Overrides are isolated per host and per Agent without requiring a bound Provider. On an SSH host, `127.0.0.1` refers to the remote machine, so proxy endpoints must be reachable from that execution host. Values are injected verbatim without `export`, quote stripping, or shell expansion; `HTTP_PROXY=` injects an empty value, deleting a line restores the host's inherited value, and saving an empty editor clears all overrides for that Agent.
 
-保存不停止已有任务。新实例使用最新配置；已有实例在下次消息需要更换配置时，
-沿用原有安全重建规则，后台任务尚未结束时明确报错。模型目录读取也使用最新 ENV。
-覆盖先于 App Provider、显式思考强度和适配器必需变量应用，后者保持优先。
+Saving `ENV` never interrupts running turns. New processes pick up the updated snapshot immediately; existing idle persistent processes rebuild safely on the next turn when configuration changes, or fail explicitly before admission if background work is still active. Model-catalog discovery also uses the latest `ENV`. Custom `ENV` is applied before App Provider credentials, explicit reasoning effort, and adapter-required control variables, which always take precedence.
 
-环境变量与 Provider 配置保存在同一个 App 私有文件，不写入远端配置或原生 CLI 设置。
-此编辑器中的值在编辑时可见，不写入 WebView 本地存储；配置文件未加密。
-最多 64 项，每项值最多 8 KiB、总量最多 32 KiB。变量名只能包含字母、数字和下划线，
-不能以数字开头；主机身份、工作目录及 `LATTE_WORK_*` 控制变量不能覆盖。
-执行主机需支持 `custom_agent_environment`；旧 Server 会提示升级后重新连接。
+`ENV` overrides live alongside Providers in the App's private configuration file rather than remote files or native CLI settings. Values are visible while editing, excluded from WebView `localStorage`, and stored unencrypted on disk (`64` entries max, `8 KiB` per value, `32 KiB` total, ASCII `[A-Za-z_][A-Za-z0-9_]*` names; host identity, working directory, and `LATTE_WORK_*` variables cannot be overridden). The target host server must advertise `custom_agent_environment`; older servers prompt for an upgrade.
 
-## 使用
+## Setup Flow
 
-1. 在「设置 → Provider」添加模型服务。
-2. 在「连接与 Agent」Tab 选择主机，再选择 Provider。
-3. 点击「保存关联」。本机和远程都在下次发送消息时使用最新配置，
-   已在执行的进程持有旧快照，不会被修改。
+1. Add a model service in **Settings → Models** (`设置 → 模型`).
+2. Select the target host in **Connections & Agents** (`连接与 Agent`) and choose a compatible Provider for the Agent.
+3. Click **Save Binding** (`保存关联`). Both local and SSH hosts apply the latest configuration on the next submitted turn while running processes retain their launch snapshot.
 
-Anthropic Base URL 通常为 `https://api.example.com`；Claude CLI 追加 `/v1/messages`。
-OpenAI 配置按服务提供的 API base 填写，常见为 `https://api.example.com/v1`。
-模型 ID 原样传入 CLI。Bearer Token 使用 `Authorization: Bearer …`；API Key 使用
-`x-api-key`，标准 OpenAI 的 key 应使用 Bearer Token。
+Anthropic Base URLs typically look like `https://api.example.com` (Claude CLI appends `/v1/messages`). OpenAI Base URLs follow the service's API root, commonly `https://api.example.com/v1`. Model IDs pass verbatim to the CLI. Bearer auth sends `Authorization: Bearer …`; API Key auth sends `x-api-key` (standard OpenAI keys require Bearer Token).
 
-## App 配置与每轮执行
+## App-Owned Configuration & Per-Turn Execution
 
-Provider 的增删改查直接调用桌面 Rust 层，读写 App 配置目录，不连接本机或远程 Server，
-也不探测已安装的 Agent。定义可离线保存；在「连接与 Agent」中为主机 / Agent 选择时，
-按该主机 Hello 返回的协议能力校验。关联也是 App 配置，不修改任何 Agent 的原生设置。
+Provider CRUD runs directly in the desktop native Rust layer against the App config directory without contacting local or remote servers or probing installed CLIs, so management works completely offline. Binding a Provider in **Connections & Agents** validates against the target host's `Hello` capabilities without mutating native CLI config files.
 
-本机与 SSH 主机使用同一执行路径。模型菜单向所选主机发送 Provider 元数据；
-发送消息时先从该主机取得会话的 Agent，再读取 App 中最新的关联及凭据，
-附在本轮请求中。未关联时显式选择 CLI 配置，模型名称、默认值和档位只来自所选主机，
-不会读取其他环境的 Agent 配置。本机 Server 不可用不影响远程模型加载或下一轮发送。
+Local and SSH hosts share one execution path: opening the model picker sends Provider metadata to the selected host, and submitting a turn resolves the session's Agent on that host, reads a fresh Provider + `ENV` snapshot from the App store, and attaches it to the request. When unbound, the request explicitly selects `Cli` mode so model names, defaults, and effort levels come solely from the target host. A failed local server never blocks remote model loading or remote sends.
 
-系统 SSH 配置、身份文件、密码认证和自定义端口使用同一条通道。
-已运行的任务保持原快照，SSH 断开不停止已接受任务；Agent 直接连接模型服务。
-切换 Provider 或修改凭据后，侧边聊天的下一轮按最新配置从既有原生会话分支或继续。
-目标 Server 在启动前验证快照、模型和档位，不把本轮 Provider 写入长期目录。
-请求 ID 同时绑定配置摘要；重复 ID 的配置变化会被拒绝，连接失败不会自动重发。
-App 配置损坏或读取失败会明确报错，不静默改用另一套服务。
+System OpenSSH config, identity files, password auth, and custom ports share this channel. Admitted turns survive SSH bridge disconnects because Agents talk directly to the configured model endpoint. Side chats branch or continue with the latest snapshot on their next turn. The receiving host validates protocol, model membership, and effort before spawning and never persists turn snapshots into long-term catalogs. Request IDs bind a SHA-256 configuration digest; reusing an ID with altered settings fails, and transport errors never auto-replay prompts. Corrupted App configuration fails explicitly rather than silently falling back to another service.
 
-删除 Provider 需在界面中二次确认，并原子解除本机及远程主机中指向它的 Agent 关联；其他 Provider 及关联保持不变。更改协议前仍需先解除所有关联。移除 SSH 主机时解除对应
-App 关联。未关联的环境显式沿用 CLI，忽略目标 Server 中的旧 Provider 副本，旧文件不删除。
+Deleting a Provider requires confirmation and atomically unbinds all local and remote Agent associations pointing to it; changing a Provider's protocol requires unbinding it first. Removing an SSH host clears its App bindings. Unbound hosts explicitly run in `Cli` mode, ignoring any legacy remote Provider file without deleting it.
 
-## 模块
+## Module Ownership
 
-- `latte-work-config`：App Provider 定义、每主机关联、只读迁移、文件锁与原子持久化；无 Agent 注册表或 Server 依赖。
-- 桌面 `providers.rs`：App 配置命令、目标主机能力校验；凭据不返回 WebView。
-- `latte-work-client::request_with_app_agent_config`：只通过目标连接查询会话、模型及发送任务，原子读取 Provider 和 ENV 快照。
-- Server `providers.rs`：执行快照校验、临时启动配置及旧协议管理接口的兼容实现。
-- `agents/mod.rs` / `agents/claude.rs`：Agent 能力、原生配置读取及 CLI 参数映射。
-- `ProviderSettings` / `AgentSettings`：App 配置和每主机选择界面。
+- `latte-work-config`: App Provider definitions, per-host bindings, read-only legacy migration, bounded file locking, and atomic replacement (no Agent registry or server dependencies).
+- Desktop `providers.rs`: Tauri config commands and host capability checks; secret values never return to the WebView.
+- `latte-work-client::request_with_app_agent_config`: Queries sessions/models and dispatches turns solely over the target host connection, reading Provider and `ENV` snapshots atomically.
+- Server `providers.rs`: Turn snapshot validation, temporary launch settings, and backward-compatible handlers for standalone clients.
+- `agents/mod.rs` & `agents/*`: Per-agent capabilities, native catalog discovery, and CLI launch mapping.
+- `ProviderSettings` & `AgentSettings`: React configuration and per-host binding views.
 
-## 凭据与迁移
+## Credentials & Migration
 
-Provider 和关联保存在 `~/.latte/continue/config/providers.json`。目录权限 700、文件权限 600，
-内容未加密，主机用户可读。通过有界文件锁串行化多个 App 进程的修改，每次操作重新读取，
-使用临时文件和原子替换保存，配置大小上限 128 KiB。
+Providers and host bindings persist at `~/.latte/continue/config/providers.json` (`0700` directory, `0600` file, unencrypted, `128 KiB` max), serialized across processes via bounded OS file locks and atomic temp-file rename.
 
-列表仅返回凭据是否存在，编辑留空保留原值；改地址或认证方式需重新填写凭据。
-凭据只经过原生层及认证通道，不进入 WebView、事件或请求账本；运行中的目标 CLI 可读取
-临时启动配置。Claude 使用私有临时 settings，正常结束后清理；Server 被强制杀死可能
-遗留该临时文件。Traex 的凭据只注入专用子进程环境变量，不进入命令行参数、原生
-JSON-RPC 或 rollout；原生配置文件保持不变。
+Catalog reads expose only a boolean indicating whether a secret is set; leaving the secret blank during edits preserves the existing secret unless Base URL or auth mode changes. Secrets travel strictly through native memory and authenticated host transports — never into WebView state, SQLite events, or request ledgers. Claude uses a private temporary settings file cleaned up on normal exit (`SIGKILL` of the server can leave that temp file behind); Codex, Traex, and OpenCode receive secrets solely via dedicated child environment variables without touching `argv`, JSON-RPC payloads, or native config files.
 
-每轮配置复用 `ModelsForProvider` / `TurnProvider` 协议。Provider 的可选 `models_1m`
-字段列出用户声明支持 Claude Code 1M 模式的基础模型 ID；旧配置缺省为空，空列表不序列化，
-保持既有请求配置摘要不变。
-目标 Server 需支持显式 CLI / Snapshot；旧版接口仍供独立 Server 客户端使用，App 不再调用。
-升级 Server 前仍需等任务结束并关闭终端；App 配置管理无需升级或启动 Server。
+Provider entries carry an optional `models_1m` list declaring base model IDs backed by a `1M`-capable Anthropic service (omitted when empty so legacy request digests stay unchanged). Target servers must support explicit `Cli` / `Snapshot` turn modes.
 
-## 验证
+## Verification
 
-`make ci` 包含离线 CRUD、schema 1 / 2 迁移、凭据隐藏、跨 App 写入、主机隔离、
-目标 Server 的原生模型及自定义快照执行、续聊、请求摘要与错误拒绝测试。
-前端测试覆盖本机连接失败时的 Provider 管理及远程 Agent 关联设置。
-实际 Server + 确定性 CLI fixture 与真实 SSH / Claude 验证分别记录。
-
-可选真实 Claude CLI 与本地模拟上游验证：
+`make ci` covers offline CRUD, schema v1/v2 migration, secret elision, concurrent multi-process writes, host isolation, native and snapshot model execution, resumption, digest deduplication, and typed rejections, plus frontend offline/remote binding suites. Optional live Claude CLI smoke against a disposable localhost upstream fixture (zero paid API calls):
 
 ```sh
 python3 scripts/smoke-providers.py --binary target/debug/latte-continue-server --claude /absolute/path/to/claude
 ```
 
-## 会话模型选择
+## Session Model Selection & `1M` Context Variants
 
-在 Provider 中填写模型 ID 和可选显示名称（最多 256 个模型），默认模型自动包含在列表中。
-输入框底部的模型菜单读取 App 为该项目主机、Agent 选择的 Provider，不混用其他 Provider 的模型。
-主对话和侧边聊天每次打开模型菜单都会重新请求目录，刷新期间等待最新选项。
-刷新失败时可从同一主机、项目和 Agent 上次成功取得的列表继续选择，重新打开菜单可再次刷新。
-若缓存无法确认当前模型支持所选思考强度，可选择「跟随 Agent」清除覆盖后继续。
-发送时仍由所选主机根据本轮快照校验。
+Each Provider supports up to `256` models (with optional display labels), automatically including its default model. Opening the composer model menu refreshes the catalog for that project's host and Agent, falling back to the last cached list for the same `(host, project, agent)` tuple if refresh fails (if effort compatibility cannot be confirmed from cache, selecting **Follow Agent** / `跟随 Agent` clears the override).
 
-模型随下一条消息提交，服务端在启动前校验列表，并只覆盖本轮启动快照；不修改 Provider 默认值或其他会话。
-选择记录保存在会话中，重连可恢复；已打开的主对话、草稿和侧边聊天在 Provider 更新或切换后继续保持之前选中的模型（若该模型已从当前 Provider 移除，则显示为不可用并阻止发送，直到用户主动切换或恢复该模型）；重复请求 ID 也校验模型，避免换模型后错误复用已接受请求。
-“默认”在绑定 Provider 时使用其默认模型；未绑定时沿用 CLI，新一轮恢复会话时显式清除上轮模型覆盖。
-原有单模型 Provider 自动兼容，可选模型列表默认为空。
+Selected models submit with the next message, overriding only that turn's launch snapshot while persisting on the session across reconnects. If a previously selected model is later removed from the active Provider, existing sessions/drafts/side chats display it as unavailable and block sending until switched or restored. Selecting `default` uses the Provider's default model when bound, or clears prior overrides to follow the native CLI when unbound (see [Claude Code Model Config](https://code.claude.com/docs/en/model-config)).
 
-未关联 Provider 时提供 Claude 的模型别名，实际可用性仍由 CLI 和账号决定。启动传参依据
-[Claude Code 官方模型配置文档](https://code.claude.com/docs/en/model-config)，通过 `--model` 选择，
-不修改用户的 CLI 设置文件。
+For Anthropic Messages Providers, checking **Supports 1M** (`支持 1M`) on a model exposes **Default / 1M** (`默认 / 1M`) sub-options (`200K` vs `1M`) when bound to Claude Code: `Default` keeps the base ID and explicitly pins `200K`, while `1M` selects `<id>[1m]` and sets both `CLAUDE_CODE_DISABLE_1M_CONTEXT` and `CLAUDE_CODE_MAX_CONTEXT_TOKENS` in private settings and child `ENV` so inherited host settings cannot override the choice. IDs already ending in `[1m]` (case-insensitive) are not doubled. Unchecking `1M` blocks further sends or queued dispatches of that generated ID. Traex ignores this Claude-specific flag and uses its own native `Standard / Max` modes.
 
-Anthropic Messages Provider 的每个模型后提供「支持 1M」勾选框，仅声明模型服务的实际能力，
-不改变 Provider 默认模型或其他会话。关联 Claude Code 后，勾选的模型提供「默认 / 1M」
-二级选项：默认保留配置的 ID，并明确将 Claude Code 窗口设为 200K；
-1M 选择值为原 ID 加 `[1m]`，窗口设为 1M。Server 在本轮私有 settings 和子进程环境中同时设置
-`CLAUDE_CODE_DISABLE_1M_CONTEXT` 与 `CLAUDE_CODE_MAX_CONTEXT_TOKENS`，
-避免原生默认 1M 或继承的环境设置与菜单选择冲突；未声明的模型沿用既有配置。
-已显式配置带 `[1m]`（大小写均可）的 ID 保持原样，不重复追加后缀。
-目标 Server 校验当前 Provider 的声明后才接受生成的 1M ID；取消声明后，旧 1M 选择不能继续
-发送或从队列重放。模式沿用既有模型持久化、恢复、请求去重与逐轮 SSH 快照，不写 Agent 原生设置。
-Traex 忽略这项 Claude 声明，不合成后缀，仍使用其原生 Standard / Max 模式。
-此功能需要更新执行主机 Server；旧 Server 不展示生成的选项，并拒绝不在旧列表中的生成 ID。
+## Reasoning Effort
 
-## 思考强度
+Reasoning effort belongs to each Code Agent adapter rather than the Provider wire protocol. Adapters advertise model-specific `effort_levels` and map selections to native flags; unsupported Agents never inherit Claude's levels.
 
-思考档位属于 Code Agent 的能力，不属于 Provider 协议的通用属性。每个 Agent
-适配器负责可选档位、模型限制、自动行为和原生参数映射；公共注册表只按 Agent
-分发，未实现的 Agent 不继承 Claude 档位。前端只展示 Host 返回的 `effort_levels`，
-发送时由服务端再次使用同一能力规则校验。Claude 的档位与自动行为见下文；Traex 从原生模型目录读取当前模型明确公布的档位，
-不继承 Claude 规则。没有公布档位时只提供 Agent 原生默认行为。
+Claude exposes `auto / low / medium / high / xhigh / max` filtered by model capability, passing `--effort` and `CLAUDE_CODE_EFFORT_LEVEL` per turn (`auto` clears prior overrides; see [Claude Code Effort Level](https://code.claude.com/docs/en/model-config#adjust-effort-level)). Known unsupported models disable the submenu, while custom model IDs defer enforcement to the CLI/gateway.
 
-模型选择器的 `Reasoning effort` 子菜单使用 Agent 原生英文档位；Claude 为 `auto / low / medium / high / xhigh / max`，按模型能力筛选。选择随下一条消息提交并保存在会话中，
-不会修改 Provider 默认模型或用户的 Claude 配置文件。已知不支持 effort 的模型禁用调整，
-已知模型版本只提供支持的档位；自定义模型 ID 的实际支持情况和组织限制由 CLI / 网关决定。
+## Claude Native Model Display Labels
 
-Claude adapter 在每轮启动时设置 `--effort` 和临时配置中的 `CLAUDE_CODE_EFFORT_LEVEL`。
-“自动”用环境值 `auto` 清除之前的覆盖；不强制固定为 high。恢复会话时也重新应用本轮选择。
-这不是关闭思考的开关，也不保证模型内部一定消耗某个 token 数。
+When unbound (`Cli` mode), the catalog returns optional `model_labels` keyed by alias (`sonnet`, `opus`, `haiku`, etc.), reading `ANTHROPIC_DEFAULT_{FAMILY}_MODEL_NAME` (falling back to `_MODEL`) across host process `ENV`, `CLAUDE_CONFIG_DIR/settings.json` (`~/.claude/settings.json`), registered project `.claude/settings.json` and `.claude/settings.local.json`, and system `managed-settings.json` in precedence order (`1 MiB` per-file cap, `256`-char control-free label whitelist, secrets excluded; MDM/cloud policies and `managed-settings.d` remain CLI-owned — see [Customize Pinned Model Display](https://code.claude.com/docs/en/model-config#customize-pinned-model-display-and-capabilities) and [Settings Precedence](https://code.claude.com/docs/en/settings#settings-precedence)). Selection values remain native aliases without mutating CLI settings.
 
-依据 [Claude Code effort 配置](https://code.claude.com/docs/en/model-config#adjust-effort-level)。
-`scripts/smoke-providers.py` 使用真实 CLI 和本地模拟 Anthropic 服务验证高、低及自动恢复，
-检查实际发出的 `output_config.effort`，不调用付费模型接口。
+## Traex, Codex, and OpenCode Provider Mapping
 
-## Claude 原生模型显示名称
-
-未绑定 Latte Work Provider 时，模型目录额外返回按别名索引的 `model_labels`。
-Claude 适配器读取执行 Host 的 `ANTHROPIC_DEFAULT_{FAMILY}_MODEL_NAME`；未设置名称时
-回退到对应 `_MODEL`，没有覆盖时仍显示原生别名。菜单中自定义名称为主文字，别名
-以浅灰色辅助显示；输入框只显示主名称。选择值仍是 `sonnet` 等原生别名，名称不会
-写入会话模型参数，也不修改 Claude 配置或 Provider。
-
-元数据读取范围：Host 进程模型变量、`CLAUDE_CONFIG_DIR/settings.json`（缺省为
-`~/.claude/settings.json`）、已注册项目的 `.claude/settings.json` 和
-`.claude/settings.local.json`、系统 `managed-settings.json`；按此顺序覆盖。
-每个文件限 1 MiB，字段白名单只包含四个模型族的 ID 和显示名称。凭据与其他配置
-不进入响应。无效或不可读文件跳过，名称最长 256 字符且不得包含控制字符。
-MDM、云端托管策略、managed-settings.d 及自定义 modelPicker 行不在此显示元数据
-读取范围内，执行行为和最终模型仍由 Claude 决定。绑定 Provider 时完全使用 Provider
-模型列表，不叠加原生别名显示名称。
-
-依据：[Claude 自定义模型显示名称](https://code.claude.com/docs/en/model-config#customize-pinned-model-display-and-capabilities)
-与 [设置优先级](https://code.claude.com/docs/en/settings#settings-precedence)。
-
-## Traex Provider
-
-关联 Provider 后，模型菜单只使用该 Provider 的模型与显示名称，不再读取原生模型目录。
-每轮启动使用本次配置快照，映射到 Traex 的 `anthropic_messages`、`chat_completions` 或
-`responses` wire API；认证支持 Bearer、`x-api-key` 和无认证。Anthropic 的裸域名自动补
-`/v1`，已有 API 路径保持原样；OpenAI 按填写的 API base 追加 endpoint。
-
-Provider 定义通过进程级 `-c` 覆盖注入，凭据只放入专用环境变量。每次线程启动／恢复及
-turn 都显式选择本次 Provider，续聊可以更换协议、地址、凭据和模型；解除关联后读取当前
-CLI 的原生 Provider，不保留上轮 App Provider。运行中任务继续使用原快照。
-自定义 Provider 没有原生模型档位证据，因此当前不提供 effort 覆盖；发送携带非空 effort
-会明确拒绝。未关联时继续使用 Traex 原生模型目录及其公布的档位。
-
-真实 CLI 与本地模拟上游（无付费 API 请求）验证：
-
-```sh
-python3 scripts/smoke-traex-providers.py --binary target/debug/latte-continue-server
-```
-
-该检查覆盖三种协议的真实流式回复、认证、模型与 Provider 切换后的原生续聊、恢复 CLI
-配置，以及持久文件中不包含凭据；不代表实际远程主机或用户模型服务已经验证。
-
-
-## Codex Provider
-
-Codex 仅接受 OpenAI Responses。关联 Provider 后使用 App 的模型目录，不合成 Traex
-Standard / Max 模式或 Claude `[1m]` 后缀，也不提供未经原生目录确认的思考档位。
-未关联时读取执行主机 Codex 的模型目录、显示名称和逐模型思考档位。
-
-每个专属 `codex app-server --stdio` 子进程使用随机 Provider ID 和进程级配置覆盖。
-Bearer 使用原生 `env_key`，API Key 使用原生 `env_http_headers` 注入 `x-api-key`；
-无认证模式不继承原生 OpenAI 登录。凭据不进入命令行、JSON-RPC 或原生配置文件。
-线程启动／恢复时明确指定当前 Provider；解除关联后重新读取 CLI 配置。Codex 的 turn
-请求不使用 Traex 的 `modelProvider` 扩展字段。远端需安装 Codex 和更新 Server。
-
-## OpenCode Provider
-
-OpenCode 的三种协议均支持 Bearer、`x-api-key` 和无需认证。每次启动从本轮快照生成
-进程级配置，并在发送提示词前确认原生会话选择了该 Provider 下的模型。凭据通过专用子进程
-环境变量传递，原生配置文件保持原样。Provider ID 随进程生成，避免旧配置的认证或请求头混入。
-恢复会话时继续使用原生会话 ID；解除关联后，如果旧模型已不可用，则恢复 CLI 当前默认模型。
-App 模型目录只展示已配置的模型；原生 CLI 模型的思考强度由 OpenCode 提供。
-
-`python3 scripts/smoke-codex-providers.py` 使用真实 CLI 与本地 Responses 模拟服务
-验证三种认证、模型和 Provider 切换、原生恢复、CLI 配置恢复、临时项目的原生工具执行
-与凭据持久化边界。
-这不代表真实模型服务、原生桌面 UI 或 SSH 执行已经验证。
+- **Traex**: Maps snapshots to `anthropic_messages`, `chat_completions`, or `responses` via per-process `-c` overrides and dedicated secret `ENV` vars (bare Anthropic domains append `/v1` automatically). Threads can switch protocol, endpoint, credentials, and model across resumes; unbinding restores native CLI config. Custom Providers do not currently expose effort overrides (non-null effort is rejected). Live local-fixture smoke: `python3 scripts/smoke-traex-providers.py --binary target/debug/latte-continue-server`.
+- **Codex**: Accepts **OpenAI Responses** only (`codex app-server --stdio`), generating a fresh per-process Provider ID with `env_key` (Bearer), `env_http_headers` (`x-api-key`), or unauthenticated isolation without touching native OpenAI login or config files. Live local-fixture smoke: `python3 scripts/smoke-codex-providers.py`.
+- **OpenCode**: Supports all three protocols with Bearer, `x-api-key`, or no auth, generating per-process config from the turn snapshot and verifying model selection before prompt delivery while leaving native config files untouched; unbinding falls back to the CLI's current default model if the prior model is unavailable.

@@ -1,413 +1,91 @@
-# Continue 全局界面与交互细则
-
-> **单一真源说明**：全局视觉几何阶梯、OKLCH 色彩引擎、三阶光学表面、竖线准入白名单及内部可复用组件库（`apps/desktop/src/ui/`）的权威契约已收口至仓库根目录 [`DESIGN.md`](../DESIGN.md)。新增或修改任何界面必须优先组合 `apps/desktop/src/ui/` 原语与 `apps/desktop/src/tokens.css`；本文档保留各业务模块的细粒度交互行为、键盘无障碍与边界状态约定（若历史尺寸或色值描述与 `DESIGN.md` 不一致，以 `DESIGN.md` 与 `tokens.css` 为准）。
-
-默认设计变量在 `apps/desktop/src/tokens.css`，可复用原语在 `apps/desktop/src/ui/`；外观设置通过 `appearance.ts` 以 OKLCH 感知均匀空间生成颜色和字体覆盖值。组件布局和状态规则在 `style.css` 与 `ui/ui.css`，外观编辑器样式在 `appearance.css`。
-
-## 颜色与层次
-
-默认深色主题采用零色偏深黑曜石中性灰：外框壳层与侧栏 `#0D0D0D`、`12px` 单岛主舞台画布 `#121212`、深邃代码凹槽 `#0F0F0F`、卡片与输入区按 OKLCH 感知亮度递进并配 `3%` 顶边内高光，辅以清爽克制的雾凇冰蓝点缀色 `#7CA6F2`（与高权限/待确认警告黄 `#E8B658` 语义完全解耦）；浅色默认 `#F8F8F8` 轻雾灰外框搭配纯白 `#FFFFFF` 单岛主舞台、纯白卡片与表单输入（仅靠 `1px` `#F0F0F0`–`#E6E6E6` 细线分层）、`#0F0F0F` 纯黑主操作按钮与深冰蓝点缀色 `#2B5CD9`。Material 等有色预设保留色相识别并收敛表面染色浓度；已保存的未修改历史默认主题会自动升级到最新 `Latte` 预设，用户自定义色板与字体偏好完全保留。
-
-| 角色                   | Token                                                                       | 用途                       |
-| ---------------------- | --------------------------------------------------------------------------- | -------------------------- |
-| 主画布                 | `--color-canvas`                                                            | 对话和设置内容背景         |
-| 侧栏                   | `--color-sidebar`                                                           | 项目导航、设置导航         |
-| 面板                   | `--color-surface`                                                           | 弹窗、设置分组             |
-| 浮层                   | `--color-elevated`                                                          | 右键菜单、下拉菜单         |
-| 输入区                 | `--color-input` / `--color-composer`                                        | 表单输入与聊天输入         |
-| 主要 / 次要 / 辅助文字 | `--color-text` / `--color-text-secondary` / `--color-text-muted`            | 正文、标签、说明           |
-| 分隔 / 控件 / 浮层边界 | `--color-border-subtle` / `--color-border` / `--color-border-strong`        | 统一使用 1px 线            |
-| 主操作                 | `--color-action` / `--color-on-action`                                      | 发送、表单确认使用中性黑白 |
-| 停止                   | `--color-stop` / `--color-on-stop`                                          | 独立中性控制色、方形图标   |
-| 强调                   | `--color-primary` / `--color-on-primary`                                    | 链接、外观调色控件         |
-| 键盘焦点               | `--color-focus-background`                                                  | 中性透明背景，不增加描边   |
-| 品牌                   | `--color-brand`                                                             | Logo、少量品牌装饰         |
-| 状态                   | `--color-success` / `--color-warning` / `--color-danger` / `--color-unread` | 成功、等待、错误、未读     |
-
-发送、弹窗和表单确认按钮使用中性操作色（`--color-action` / `--color-on-action`）：深色主题白底深字，浅色主题深底白字。停止使用独立中性控制色。悬停使用各自角色的颜色，禁用使用禁用色；主题强调色不改变这些操作按钮。
-
-金色不用于通用按钮背景、默认选中框或输入焦点。状态色需配合文字或图标，不单靠颜色传达含义。禁用主按钮使用独立的背景和文字色，避免对整个按钮降低透明度后产生浑浊的金色。
-
-浅色默认白色画布、菜单和输入区，浅灰侧栏与选中项，中性深色主操作；使用浅灰边界和低强度阴影分层，避免整块灰底。
-
-## 字体与间距
-
-- UI 使用系统字体栈；macOS 由系统字体和中文回退字体渲染。
-- 聊天 Markdown 正文为 14px，一级标题 16px、二级标题 15px、其余标题 14px，以 600 字重区分；行高 1.75；段落间距 16px，列表项间距 4px。正文默认 400 字重，行内强调默认 500，保留 Markdown 的强调语义，避免大片文字过重。macOS 聊天正文使用抗锯齿渲染，外观预览与对话共用 Markdown 字体规则；用户设置的正文与代码字体、字重继续生效。表格为 13px，使用轻量横向分隔线，无竖线或外框；代码块为 13px。其他正文沿用 15px，UI 为 13px，表单标签为 12px，辅助信息最小为 11px。
-- 分组标题为 16px，弹窗与设置标题为 20px。品牌和欢迎页可以有独立展示字号。
-- UI 常规字重 400，选中项/强调 500，标题 600。不要通过全局加粗制造信息层级。
-- 品牌名称统一写作 `Continue`，保持单行显示；品牌文字固定 18px、500 字重，窄窗口不放大。侧栏标记与文字保持 8px 间距，不显示 PREVIEW 标签或底部标语。
-- UI 行高 1.5；现有对话 Markdown 的阅读行高及标题层级独立保留。
-- 间距使用 4、8、12、16、20、24、32px。弹窗内边距 24px；字段标签到输入框 8px；内容组之间 24px；按钮之间 8px。
-- 正文、输入区和设置表单统一使用 `--content-width`（780px），对话两侧留白使用 `--content-gutter`；三栏可调尺寸、44px 标题栏和模型选择器的紧凑布局保留。光学对齐、品牌和旧布局尺寸允许少量例外；新增组件不另创一套尺度。
-
-## 控件规范
-
-| 组件             | 尺寸与外观                                                                              |
-| ---------------- | --------------------------------------------------------------------------------------- |
-| 通用按钮         | 高度至少 36px；圆角 8px；主操作、次操作、无底色操作三个层级                             |
-| 图标按钮         | 默认图标 16px；点击区域至少 28×28px；顶部按钮沿用 32×28px                               |
-| 表单输入、选择器 | 高度至少 40px；圆角 8px；1px 边框；左右内边距 12px                                      |
-| 项目名称组合输入 | 高度至少 48px；图标和输入文字属于同一容器；由外层绘制唯一边框                           |
-| 菜单项           | 高度至少 36px；上下 8px、左右 12px 内边距；圆角 6px                                     |
-| 菜单浮层         | 圆角 12px；统一浮层色、边框和阴影；表单菜单左对齐，靠右的工具栏菜单右对齐，避免越出窗口 |
-| 弹窗             | 圆角 16px；统一遮罩和阴影；最大高度受窗口约束，内容可滚动                               |
-| 创建项目弹窗     | 宽度 520px；源文件夹区域最小高度 136px；操作区靠右                                      |
-| 编辑项目弹窗     | 宽度 520px；项目名称组合输入与源文件夹列表卡片；底部左侧低饱和危险移除操作，右侧保存    |
-
-只有独立浮层使用明显投影；工具调用摘要仍是无边框行，展开内容在自己的滚动区域内阅读。用时、正文、工具图标和展开面板外边框共用左边线；工具组子项与审批结果不叠加横向缩进，面板内部保留阅读内边距。胶囊仅用于短标签、轻量添加操作；模型选择继续使用正文式按钮。
-
-执行过程中的正文块与工具摘要之间统一使用 16px 留白，工具摘要最小高度 28px，保持轻量、连续的阅读节奏。正文内部沿用 1.75 倍行高和 16px 段落间距，最终回复操作区与相邻轮次保留各自的间距规则。
-
-## 交互状态
-
-- 默认：用结构、文字和细边框建立层次。
-- 悬停：浅色透明底，不改变尺寸和布局。
-- 选中：统一选中背景，和悬停、键盘焦点区分。
-- 点击和聚焦：全局保持原有边框宽度、颜色和圆角；禁止新增 outline、焦点阴影或高亮描边，包括组合输入的 focus-within 状态。
-- 键盘操作：按钮、选择器、summary 和可聚焦输出区使用中性透明背景提示焦点，保留原有底色和文字对比；菜单保留高亮项。文本输入通过光标和选区提示焦点，不改变输入容器边框。
-- 禁用：使用可读的禁用文字与按钮底色，不对复合控件叠加 opacity；图标与文字同步，不得留下正常悬停反馈。
-- 错误：明确显示原因；等待/加载状态提供文字或旋转图标；不改变控件占位。
-- 动效：常规颜色过渡 150ms；尊重系统减少动态效果设置。
-- 侧栏开关：展开时位于侧栏顶栏右端，靠近会话区；收起时位于主顶栏左端，旁边保留新对话按钮。两种状态使用同一 16px 图标与 32 × 28px 点击区域，垂直居中于 44px 顶栏。
-- 收起时，鼠标在开关停留 200ms 后临时展开侧栏浮层，不占布局宽度、不修改已保存的展开状态；移出开关和浮层 150ms 后关闭。浮层中操作菜单或保有键盘焦点时保持展开，点击外部或 Escape 关闭。点击开关立即固定展开，浮层开关使用「固定侧栏」提示；对话和合并工作区共用此行为，尊重系统减少动态效果设置。
-- 侧栏分组：标题和紧邻文字的 14px 箭头组成同一按钮，点击区域高度至少 28px；向右表示收起、向下表示展开。置顶、项目与最近独立记住状态，标题旁的添加操作独立响应；收起不改变当前会话或项目归属。分组内容共用侧栏滚动区，设置入口固定在底部。
-- 「最近」位于项目下方，汇总本机与 SSH 主机上全部可见项目的未归档对话，按服务端记录的实际对话活动时间排序；置顶会话仅留在置顶分组。行沿用现有会话状态、菜单和打开流程，远程项显示与项目文件夹右下角一致的绿色经纬线图标，以约 0.9px 的轻量线条显示；颜色采用成功色 88% 与侧栏背景色混合，降低亮度与饱和度，使远程标记保持辅助层级。避免被通用按钮图标样式加粗，固定在行末并与归档按钮中心对齐；执行、失败、待确认及未读状态优先占用同一位置。悬停、键盘聚焦或菜单打开时隐藏标记并显示操作，不将标记挤向标题。同名时补充项目与主机信息。较早历史按主机继续加载，分页有界；失败保留已读取记录并提供重试，不显示推测的空历史。各项目的展开状态独立保留；切换项目、对话或展开最近不收起其他项目，打开最近记录或置顶对话不强制展开其项目列表，保留所有项目当前的展开状态；隐藏「最近」分组时也遵循此规则。启动不自动打开最近会话，也不因列表读取启动 Agent。
-- 置顶只用于会话，项目使用文件夹图标，默认沿用原始顺序，不提供项目置顶菜单。项目行可拖动排序，本地与远程项目可混排，按主机与项目身份将顺序保存在本机；断线、重连和重新打开应用保留顺序，新项目追加在末尾。拖动时原项目及其对话淡化占位，鼠标旁显示轻量项目浮层，插入位置使用一条带起始圆点的细线，不改变项目展开状态。移动到侧栏上下边缘时滚动，移出项目区域松开、按 Escape 或失去窗口焦点取消；排序不打开对话或执行任务。键盘聚焦项目后可用 Option + 上下方向键调整，并保留焦点。浮起与位置线动效遵循减少动态效果设置。
-- 置顶对话与项目共用拖动排序交互：直接拖动标题行，超过移动阈值后显示浮层和插入线，原行淡化；普通点击仍打开对话，拖动后不触发打开。支持导航边缘滚动、Escape、失焦和移出置顶区取消，也可聚焦后用 Option + 上下方向键调整。按主机与会话身份独立保存本机顺序，标题、状态、服务端刷新及重启不覆盖手动排序；新置顶项追加到末尾，暂时不可见的项保留顺序槽位。操作按钮不启动排序，拖动期间隐藏操作与信息卡，不改变项目或最近列表顺序，也不执行 Agent。
-- 置顶与最近的对话名称共用 8px 左内边距，文字左边线对齐；选中和悬停背景保持相同的行宽。
-- 侧栏导航使用 macOS 字体抗锯齿；新任务、置顶、项目、最近、项目与对话为 14px。导航字重至少为 450，比常规略厚，用户选用更高 UI 字重时继续生效。侧栏左右内边距为 8px，滚动列表右侧另留 8px 内容间距，始终预留实际自定义滚动条的槽宽，避免选中背景和行尾操作贴住滚动条；无溢出时不显示滑块，滚动条出现时不改变列表宽度。WebKit 不使用 `scrollbar-gutter: stable` 预留侧栏槽宽，避免其在无溢出时按更宽的系统滚动条占位。分组标题行高 32px，上下间距分别为 12px / 4px；收起后不保留列表占位。“新任务”为 36px 高的无底色菜单项，使用细线编辑图标，只有悬停和键盘焦点反馈，不使用卡片边框；键盘快捷提示仅在悬停和键盘聚焦时出现，不改变布局。
-- 项目和任务采用紧凑的单行列表，项目行高 31px，任务背景行高 30px；任务容器上下各留 1px，使相邻选中和悬停背景之间保持 2px 留白。项目、置顶和最近共用此间距，不额外叠加置顶行外边距，操作按钮仍与背景垂直居中。项目行不显示常驻展开箭头，本机文件夹图标随展开或收起切换；远程项目固定使用 16px 文件夹与右下角绿色经纬线地球的组合图标，无背景圆片，展开与收起保持形状。点击项目行只展开或折叠其任务，不离开当前对话。点击任务才打开对应对话。任务缩进，不绘制树形竖线或常驻状态点。
-- 每个项目默认显示 5 条未归档、未置顶的对话；超过 5 条时提供「展开显示」，点击展示该项目全部对话，并可「收起显示」恢复前 5 条。显示数量按主机与项目分别记住，其他项目、置顶和最近列表不受影响；归档或置顶后按剩余列表补足前 5 条。
-- 项目文件夹的展开与收起状态按主机和项目保存在本机，重新启动后恢复。没有保存状态时，启动页的项目文件夹默认收起。
-- 项目行不使用选中背景，仅保留悬停和键盘焦点反馈；当前对话仍使用选中背景。对话行背景与项目行保持相同左右边距，仅文字保留项目层级缩进。
-- 对话标题前不显示会话图标。鼠标停留 350ms 或键盘聚焦后显示信息卡，包含完整标题、项目、主机和任务状态；只有实际 Agent 会话已初始化且进程仍存活时，追加「已打开」。状态由 Server 的即时投影提供，不从执行状态、历史记录或打开的页面推断；断线显示「会话状态待确认」。输入区只保留 Agent 名称，不重复显示会话已打开。
-- 置顶、项目及最近列表中的任务标题超出可用宽度时，鼠标悬停 700ms 后以约 18px/秒向左滚动，到末尾停留 1200ms 后循环。移开、打开菜单、窗口失焦或页面隐藏时停止并复位；短标题不滚动，系统减少动态效果开启时保留静态省略。仅滚动标题，项目／主机补充信息、状态与操作保持原位；尺寸或标题变化后重新测量，保留完整标题的信息卡及原有点击行为。
-- 项目信息卡采用同样的触发与布局，展示项目名、主机、完整路径、未归档任务数和已打开会话数；统计包含置顶、折叠和未选中的会话且去重。缺少快照或实时会话证据时明确显示待确认，不伪装成零。信息卡仅复用已有数据，不触发主机初始化、会话打开或额外网络请求；离开、滚动、打开菜单或 Escape 时关闭，允许鼠标移入卡片阅读，位置受窗口边界约束。
-- 项目和对话行支持右键、键盘菜单键 / Shift+F10 及省略号按钮打开操作。项目行悬停或获得键盘焦点时显示更多操作与新任务；对话行显示更多操作、置顶与归档。新任务按钮打开空白任务并选中该项目及其所属主机。远程项目显示主机名及文件夹上的远程标记；项目收起时只汇总此项目未归档、未置顶对话的状态，置顶对话的状态仅在置顶区显示，避免重复提示。按「运行中 → 等待确认 → 已完成且未读」优先显示动态省略号、暂停图标或蓝色未读圆点；多个状态共存仍只显示优先级最高的一项，已读后移除蓝点，展开后交由各对话行显示。触屏环境始终显示操作按钮。
-- 对话执行中显示横向动态省略号，等待确认显示暂停图标；完成但未读显示蓝色实心圆点；失败且未读显示红色感叹号，读取后都清除提醒，失败状态和历史错误记录继续保留。项目、置顶及最近对话共用此规则；新的未读失败可再次提醒，运行、等待确认与状态待确认不因已读而隐藏。状态指示与操作共用行右侧空间：默认显示状态，悬停、焦点在行内或菜单打开时隐藏状态并显示操作，离开且菜单关闭后恢复；触屏始终显示操作。运行和等待确认的对话禁用快捷归档，须先停止；减少动态效果设置下省略号保持静态。
-- 新任务先打开未保存的空白会话，首次提交非空内容时才创建持久会话。重复新建、列表刷新、离开页面或关闭窗口均不保存未提交的空任务；切换会话后，迟到的提交响应不能抢回当前页面。
-- App 完全退出后重新启动默认显示「新任务」。主机初始化、历史列表刷新和重连不自动选中第一个历史对话；用户点击历史对话后才进入它。同一次 App 运行期间，主机重连仍保留当前选择。
-- 新任务的输入区提供可搜索的项目选择器。收起时本机项目仅显示文件夹、项目名和展开箭头；远程项目追加次要文字 `SSH · 主机名`，不再叠加电脑或地球图标。悬停与无障碍描述保留主机和完整路径，展开列表明确标注「本机」或 `SSH · 主机名`。切换项目时保留未发送文本，恢复所选主机与 Agent 上次手动选择的模型和思考强度，并连接所选项目的主机；首次发送只向该主机创建任务。已有任务的项目归属不可通过选择器更改。
-- 项目选择器仅悬停或键盘当前项使用高亮背景，背景随当前项移动；已选项目保留勾选，不额外占用一块背景。打开列表时键盘当前项从已选项目开始。
-
-## 组件维护约定
-
-主对话已完成时，同配置的新消息直接继续，已有队列按顺序发送；子智能体或后台任务继续运行，不单独作为排队条件。更换配置需要重启但后台仍运行时明确提示限制，不自动停止后台任务。
-
-运行中立即发送的排队消息复用右侧用户气泡，保留原文、附件、发送时间与复制操作。
-后续开始执行时不重复显示同一请求；气泡按实际发送位置保留，不收进执行过程的折叠区域。成功完成且有最终回复时，以追加消息气泡为界，将前后各段运行过程分别默认收起，最终回复仍在外面；连续追加消息之间没有过程时不生成空折叠区。各段独立展开，同一完成记录的刷新保留展开状态；分段摘要使用「执行过程」，不把整轮用时重复当作分段耗时。
-
-任务摘要聚焦任务进展、使用的能力、参考资料和产物，不显示权限管理、授权范围或持久化机制。
-文件行展示名称和路径，点击直接打开文件 Tab；Skill 悬停展示名称、描述和位置，点击打开 SKILL.md。
-产品文案说明用户可做的操作，不把服务端实现细节变成常驻区块或冗长的悬停提示。
-资源链接优先使用对应站点的 favicon，保持原色、16px 大小；加载中或失败时使用轻量链接图标，不显示地球或破图。
-有网页标题时显示标题与次要地址，没有标题时只显示一行省略协议的地址，避免重复域名。链接采用次要文字色和常规字重，与文件行对齐并共用悬停反馈。
-
-1. 新页面复用现有按钮、表单、Select、弹窗和菜单规则，先查 token，再决定是否确实需要新增变量。
-2. 组合控件必须明确谁负责边框、焦点和圆角。外层负责时，内层输入需要显式清除背景、边框、圆角和外边距，且选择器优先级足以覆盖通用表单规则。
-3. 不在文件末尾不断叠加覆盖规则，也不以 `!important` 修补普通按钮/表单颜色冲突。
-4. 16px 图标与点击面积是两个概念；不能通过缩小点击区域让图标显得紧凑。
-5. 显示文本变长时优先截断或换行；保留 tooltip/说明，不能挤掉关闭、发送和侧栏按钮。
-
-## 验收
-
-修改公共样式后至少检查创建项目、设置表单、会话右键菜单、模型选择及聊天输入；对照默认、聚焦、悬停、禁用、选中状态。用真实桌面窗口检查中文排版、圆角、Mac 窗口控制区和键盘焦点。构建检查与真实桌面验证分别记录，未验证的状态不能宣称通过。
-
-## 模型与思考强度菜单
-
-输入区使用一个「模型名 + 思考档位」文字选择器与单个展开箭头，档位为次要文字。
-主菜单列出模型，底部独立的 `Effort` 入口打开二级菜单，勾选当前档位。
-模型没有自定义名称时保留原生 ID；有自定义名称时，菜单主文字显示该名称，右侧以浅灰色
-和较小字号显示 Claude 别名，输入框按钮只显示自定义名称。选择值始终保持原生 ID。
-Traex 菜单只显示原生展示名称，完整 ID 保留在悬停提示中，不作为右侧别名挤占名称。
-原生目录提供后端模式时，模型行显示箭头，进入 Standard / Max 二级菜单；模式与 Effort
-独立，显示原生上下文大小，触发器保留当前模式。模式菜单宽 220px，支持鼠标、左右键、
-上下键与 Enter，Escape 逐级返回并恢复焦点；无模式元数据时保持直接选择。
-Provider 配置中，Anthropic Messages 的每个模型后提供「支持 1M」勾选框。勾选仅声明能力，
-Claude Code 模型菜单据此提供「默认 / 1M」二级选项，容量分别显示 200K / 1M；
-默认保留原 ID，并在执行端明确限制为 200K，1M 才选择扩展窗口。
-未勾选的模型保持直接选择，Traex 的原生模式不受此声明影响。
-悬停模型或 Effort 只展开子菜单预览，焦点保留在父项；点击、Enter 或右方向键才进入
-子菜单。预览期间上下键仍移动主列表，移入子菜单后才在其中导航。
-模型列表只允许纵向滚动；Claude 灰色别名最多占行内 40%，主名称与别名分别省略。
-Agent 档位保留原生英文值，不翻译或改写大小写；未覆盖档位显示「跟随 Agent」，
-默认模型显示 `default`。模型和强度的手动选择按主机 / Agent 保存在本机，新任务、跨项目和重启后恢复；已有会话优先使用自己的参数。选择跟随 Agent 时不注入思考强度参数或环境变量，由 Agent 读取自己的配置。模型能力刷新导致的临时强度清除不会覆盖记忆。不支持调整时禁用二级入口，触发器省略档位。
-每个模型行和档位行右侧固定预留 15px 勾选图标位置，未选中时隐藏图标但保留空间，
-选中状态不得挤动名称和灰色别名。
-主菜单宽 200px，档位子菜单宽 140px，长模型名截断并通过 tooltip 展示完整值。
-模型选项悬停或键盘聚焦 350ms 后显示信息浮层，包含完整名称、不同于名称的原生 ID 和目录明确提供的上下文 Token 长度；Standard / Max 分别显示各自容量。未上报容量时显示「上下文：未提供」，不按名称猜测。移出、失焦、滚动、窗口失焦、选择或关闭菜单时收起，浮层不截获鼠标，不改变选择值和子菜单键盘规则。
-菜单使用 36px 单行选项，主列表独立滚动、底部入口固定；子菜单优先在左侧展开，
-空间不足时换边并约束在窗口内。上下键移动、Enter 选择，左右键进入/返回子菜单，
-Escape 逐层关闭，点击外部关闭整个选择器。
-
-## Agent 环境变量
-
-「连接与 Agent」的每个 Agent 卡片提供独立的自定义 ENV 多行输入框和保存按钮，
-按所选主机隔离。输入框复用表单底色、边框、圆角和代码字体，支持逐行 `NAME=value`。
-无改动、格式无效、保存中或 Server 不支持时禁用保存；保存失败保留编辑内容。
-未保存草稿按主机与 Agent 保留在内存，切换分类、主机或重新连接后恢复，包含清空和格式无效的输入。
-说明保留远程代理地址的实际作用主机，不显示配置摘要或协议内部数据。
-
-## 自定义外观
-
-设置采用通高双栏布局，内容画布与侧栏延伸到窗口顶端，不设置横贯页面的返回栏。
-返回入口位于左侧导航的设置标题下方、分类列表之前；顶部保留透明的 44px 窗口拖动区域，正文通过内边距避开。
-
-设置中的「外观」提供系统 / 浅色 / 深色模式；系统模式监听系统偏好变化。
-浅色和深色各自保存配色、字体、字重、侧边栏透明效果和层次对比度。
-设置默认即时应用，编辑非当前主题时只更新预览，不影响当前工作台。
-UI、正文与代码分别使用 `--font-ui`、`--font-content`、`--font-code`；终端同步
-代码字体和颜色，不重建终端或重放输入。字体使用本地字体栈，缺失时使用备用字体。
-半透明侧边栏是应用内部的混色和模糊效果，不代表系统桌面透视或 macOS vibrancy。
-对比度滑块调节面板和分隔线与背景的层次，保留用户指定的前景/背景；低文字对比度会提示。
-
-`appearance.ts` 从受约束的颜色、字体枚举生成现有语义 tokens，避免组件保留固定深色。
-外观仅存于 WebView 的 `latte-work.appearance.v1` 本地存储，不发送到主机。
-主题 JSON 包含 `version: 1`、模式和两套完整配置；导入上限 32 KB，先验证所有字段，
-再一次应用。错误输入不会覆盖当前配置；存储失败明确提示，损坏或未知版本回退默认，
-且不自动覆盖原数据。恢复默认仅作用于正在编辑的主题。只保留预设选择器前的「导入 / 复制主题」入口；导入直接选择 JSON 文件，校验通过后一次应用。复制将完整配置写入系统剪贴板；失败时就地报错，不展开额外文本面板。格式与示例见 [主题 JSON](themes.md)。
-
-## 工作台布局
-
-Markdown 文件（`.md` / `.markdown`，不区分大小写）从文件树打开时默认以带行号的源码模式打开；从对话正文点击文件引用或链接在侧栏打开时，默认使用 Markdown 预览模式。文件路径工具栏右侧在自动换行之前提供「预览 Markdown」图标按钮；预览时该按钮切换为「查看源码」，可随时返回原文。预览复用对话 Markdown 的排版、表格、代码块复制与链接操作，正文在文件内容区独立滚动；源码自动换行开关在预览时禁用，返回源码后恢复原选择。模式只作用于当前文件，刷新保持当前模式，切换文件、主机或项目后恢复源码；项目内文件和显式引用文件共用此行为。截断提示在两种模式下均保留。
-
-- 文件页只保留一条 44px 高的路径工具栏：左侧项目名与当前文件路径，右侧自动换行、文件树开关和刷新，图标统一为 16px、点击区域一致。移除重复的「项目文件」标题和「返回目录」行；点击项目名回到项目根目录并展开文件树，长路径单行省略、悬停保留完整路径，截断提示也放在同一行。文件页在未选文件和预览时都将目录放在右侧，窄工作区也不改为上下排列。未选文件时左侧显示「打开文件」，目录按需展开、标出当前文件，并可直接切换文件；提供文件树开关，收起目录不关闭预览。树与内容独立滚动，中间使用 1px 分隔线、7px 拖动区域调整目录宽度；分隔线可用左右方向键调整，Home / End 调整到上下限。保存用户选择的宽度，窗口缩小时临时约束宽度、放大后恢复。目录通常至少 160px，预览至少 120px；极窄区域优先保留两侧内容。文件预览默认自动换行，长代码和链接随预览宽度折行，保留原始行号、缩进和内容。工具栏开关记住用户选择，关闭时恢复横向滚动，切换文件或重启后沿用。文件预览不显示「只读预览」标签，仅在内容超出读取上限时提示截断。目录读取失败统一进入状态提示，可单独重试，不影响已打开的文件内容。
-- 窗口标题栏只承载当前任务和少量窗口操作；其下对话画布使用轻微圆角和 8px 外缘留白；分栏时，对话滚动条紧邻右侧工作区分隔线，不保留这条边的额外留白和圆角。分隔线悬停和拖动使用中性边界色高亮，不使用品牌色。
-- 工作台外层固定在窗口视口内，页面本身不滚动、不回弹。主对话和子智能体正文独立滚动，到达顶部或底部后停止，不将滚动传递到整页；输入框和侧栏保持原位。
-- 左栏收起时，快捷按钮与当前对话标题之间使用 1px 宽、20px 高的中性竖分隔线；右侧会话操作 / 概览与工作区开关之间使用相同分隔线。两侧留白各 4px，不改变按钮点击区域和标题栏中线，合并工作区时保持相同分组。当前对话「…」复用侧栏会话菜单，提供重命名、置顶、未读标记、复制、停止、关闭和归档；停止仅执行中出现，关闭与归档遵循原有状态限制，未发送的空白任务禁用入口。菜单靠触发器右侧对齐，切换主机 / 对话或设置时关闭，Escape 返回触发器焦点。
-- 新任务默认收起右侧工作区，通过标题栏按钮打开；已保存的可见状态、宽度和终端标签原样恢复。右侧工作区不设置固定最大宽度，拖动上限随窗口和左侧导航宽度计算，聊天区最小为 240px。窗口变小时临时约束显示宽度，放大或收起左侧导航后恢复用户保存的宽度；窄聊天区缩减两侧留白并简化输入控件。继续将分隔线拖到左侧导航边缘时，合并为主区域标签布局：对话固定在第一项，不提供关闭按钮，文件和终端标签在其后；切换标签保留草稿、阅读位置和终端实例。合并后，右上角侧栏按钮恢复「对话 + 右侧栏」布局，对话优先使用 320px 宽度；左侧导航边缘的分隔线始终只调整左栏宽度，不负责分离工作区。合并状态与选中标签按对话保存。
-- 空任务保留一行标题、一行说明和紧凑的任务建议，不使用大图标、英文标语和编号卡片。聊天正文与输入框保持同一内容宽度和中线。
-- 设置页继续使用通顶双栏，紧凑导航与居中的内容列分离；外观页与其他设置分类使用同一最大宽度。
-
-## 输入区引用与 Agent 命令
-
-- 输入区的「＋」提供「添加本机文件…」和「引用工作区文件…」两个独立入口；本机与远程对话均可多选本机文件作为附件。独立词首 `@` 直接打开项目文件 / 文件夹列表。当前目录内可搜索，输入 `@src/` 或进入目录继续浏览；Enter 进入文件夹，Tab 引用文件夹，也可通过「引用此文件夹」添加。
-- 引用以可移除的标签展示，最多 20 项；发送时附上项目相对路径，Agent 在所属主机按需读取，不上传或复制文件内容。切换主机 / 项目清除引用，发送失败保留草稿和引用。
-- 工作区引用浏览器底部提供工作区外引用：本机入口为「引用本机路径…」，可「选择文件并引用…」、「选择文件夹并引用…」或输入绝对路径；远程仅提供「引用远程路径」，由当前远程主机校验路径。项目内路径保持相对路径，外部路径显示规范化绝对路径。引用不扩大 Agent 权限、不自动同步本机文件到远程。取消、无效路径和过期选择不添加引用。
-- 在输入首位，或已有内容后的一个或多个空白字符后输入 `/`，从当前项目所属主机的当前 Agent 获取原生命令与技能列表及参数提示；URL 和路径内部的斜杠不触发。展示各 Code Agent（Claude Code、Codex、Traex、OpenCode、Cursor Agent）的内置命令、项目 / 用户自定义命令与可用技能，由 App 管理的子智能体、模型、思考强度及侧边聊天命令统一使用 App 入口，其余以原生目录为准。选择项只替换当前光标前的 `/查询`，保留前后正文与空白，不发送任务；补充参数或 `@` 引用后按发送交给对应 Agent 执行。
-- 菜单支持 ↑↓、Enter / Tab、Escape、鼠标和中文输入法；选择菜单项不发送任务。浮层与输入框等宽，列表独立滚动，保持中性焦点背景。加载失败显示原因及重试按钮。
-- 原生控制命令不能混入文件引用、注释或引用片段，以免改变原生命令参数；技能（Skill）支持与 `@` 文件 / 目录引用、注释及引用片段组合提交。未实现的 Agent、缺少命令发现能力的 CLI 和不支持的命令明确报错。
-
-- 斜杠菜单使用紧凑双列：名称与说明统一对齐，菜单右上角显示规范化的 Agent 名称（如 Claude Code、Codex、Traex、OpenCode、Cursor Agent），技能项附带轻量「技能」标签。主标题优先使用 Agent 展示名称，其次使用常用命令中文名、Skill 说明中的短标题或格式化名称；原始 `/名称` 作为下方的次要标识，不重复绘制斜杠图标。长说明单行省略并提供完整悬停提示；快捷键提示放在底部，菜单高度上限 320px。
-- 原生斜杠 Skill 确认加载后，对话展示轻量提示「已加载 Skill：名称」。提示只依据实际命令展开及原生 Skill 上下文确认，不依据用户输入或普通回复猜测；同一轮回放不重复，回复完成后仍在折叠过程之外可见。不展示 Skill 正文、主机目录，不伪造工具调用；旧历史没有加载证据时不补记成功。
-
-- 输入框占位提示使用很浅的弱化灰色，与实际输入区分；仅混合占位色与输入区底色，不影响正文或其他表单。输入正文行高为 1.5，空白输入区按一行起始，随内容和宽度变化自动增高，最高 200px 后内部滚动。
-- 主对话成功完成一轮后，具备安全隔离生成能力的 Agent 可根据当前会话生成下一条输入建议。目前仅 Codex 启用；Claude Code 的所有 Provider 模式、Traex 和 OpenCode 保留默认提示。建议快照随主会话读取返回，不发独立建议查询；来源按持久 User 序号递增校验，首屏无 User 或加载旧页不改变这一规则。交付记录只提供顺序边界，不是真实 User 或执行成功；不相关的交付记录只能加强阻挡，不能解除其他发送的未知状态。跨发送保留这些边界，待核实发送按身份逐项关联，相关性预算为 128 个待核实身份；超限仅回退默认提示，不阻塞普通发送。明确未准入拒绝只解除对应尝试，权威取消／取回只解除匹配身份与 token 的等待；通用错误或传输未知不自动重发。真实正文为空且没有附件、引用、引用正文、注释或技能预设时，以占位弱灰显示多行建议和轻量「Tab 插入」提示；建议不是输入内容，不启用发送按钮。textarea 的可访问描述同时关联完整建议正文与「Tab 插入」，每个 Composer 使用唯一 ID；正文保留 `aria-hidden`，仅通过显式描述引用提供预览，避免独立浏览时重复遍历，不新增 live announcement。接受、Escape 或任一展示限制生效后同步移除描述，不保留旧建议。DOM computed accessibleDescription 检查不替代真实 macOS VoiceOver 验收；本次改动尚未验证 VoiceOver。无修饰键 Tab 仅填入可编辑草稿并把光标放到末尾，仍需用户另行发送。中文输入法组合期间不接受，Shift+Tab 保持焦点导航，补全菜单的按键处理优先；无建议时不拦截 Tab。Escape 取消当前建议，接受后同一建议不再出现。运行中、发送中、断线、归档、审批／提问、输入区隐藏或附件处理期间不展示或接受；切换主机、项目、会话及开始新轮次不携带旧建议。新任务无对话上下文、旧主机或不支持生成的 Agent 保留原有占位和欢迎建议，不用固定文案冒充智能预测。
-
-- 实际发送时模型／思考强度校验被明确拒绝，返回 false 并保留草稿；只有 Server 的 `send_not_admitted` 证明可解除该次预测等待，通用错误和未知接收结果保持待核实，不按报错文案猜测。改选不同的有效模型后，下一次手动发送使用新请求 ID；正文及全部执行参数相同的显式重试才复用原 ID。新请求确认接收并出现匹配的 User／完成记录后，可展示该轮后续建议；更早仍未核实的发送继续阻挡建议，不因改选模型被抹去。
-- 同配置普通消息开始时取消旧预测，但不等待其独立辅助进程回收；辅助清理不能让已接收消息额外失败，也不阻挡队列首次执行。取消只撤下旧建议，资源 owner 继续持有 permits 与 inventory，直到确认清理；界面不将取消视为已停止。真正的 native Close、配置重建和 daemon drain 仍严格等待资源确认，未确认状态不伪装为已关闭。
-
-- 目录搜索使用菜单内的 36px 轻量搜索行，配 16px 搜索图标和中性透明底；内部输入显式清除原生背景、边框和阴影，聚焦时不增加描边。
-
-## Agent 权限
-
-输入框上方左侧为项目选择，右侧显示当前 Agent 名称。新任务在主机返回多个 Agent 时，
-名称复用紧凑 Select 作为 Agent 选择器；仅列出可用选项，发送中和断线时禁用。
-已有任务显示固定 Agent 名称。选择不发送消息、不清空草稿；模型和权限随 Agent 分别读取。输入框内部左侧为添加引用与权限，右侧为模型和发送；不显示「新会话」状态文字。权限与模型控件统一为 32px 高度并垂直居中，权限触发器不继承表单的顶部间距。
-权限入口显示盾牌和当前权限模式。菜单沿用公共 Select，展示每项的易读名称与说明；
-完全访问使用警示色，选中项保留勾选。默认「跟随 Agent」，不替换为某个推测的档位。
-选项由执行主机的 Agent 适配器提供，界面不硬编码 Claude 规则；未知或加载失败时允许恢复跟随
-Agent，并在权限入口旁提供中性刷新图标，悬停显示失败原因及重试说明，不自动降级或替用户切换权限。权限按主机 / Agent 记住，新任务恢复，
-已有会话使用自身的权限；运行中、断线和归档时禁用切换，选择对下次发送生效。
+# Continue Workbench Interaction & Behavioral Rules
 
-## 本机附件与拖放
-
-- 本机文件选择使用系统文件选择器，可进入目录并多选文件。拖入输入框与选择文件等价，始终添加文件副本，即使源文件位于工作区内；不自动发送、不写入项目目录。拖动文件时高亮输入框并提示「松开以添加附件」，离开或松手后清除高亮。文本拖动保持原行为，文件夹拖放明确提示选择其中的文件或使用工作区目录引用。
-- 本机对话保存本机附件，远程对话传到所属远程主机后只引用目标路径。复用粘贴附件的限制和传输流程，整批完成后一次添加。失败保留草稿，提供重试或移除未添加附件；未处理失败或保存／上传期间禁用发送。主机、项目、对话或输入区状态变化后丢弃迟到结果。
-- 标签使用轻量文字「附件」或「引用」区分副本与路径，保留文件名、图标、图片预览和完整路径悬停提示。「＋」菜单支持方向键、Enter 和 Escape，关闭恢复焦点；断线时禁用选择与引用。
-- 文件与目录的路径引用位于输入文字行内，随文字自然换行；可在光标处添加、用删除键或标签按钮移除，图片引用仍可点击预览。本机文件副本继续显示在输入文字上方。
-
-## 输入区粘贴
-
-- 普通文本插入光标选区；超过 8,000 字符或 200 行时转成 App 管理的 UTF-8 `.txt` 附件，不占满输入框。
-- 图片、视频、文件和粘贴文本使用各自图标与类型标签；正文显示原文件名，悬停保留完整引用路径。媒体按原文件保存，不自动转码。
-- 输入区的图片标签可点击放大预览，移除按钮独立操作；发送后，图片以缩略图排列在用户正文上方，文件与目录显示名称，完整路径仅放在悬停提示里。新旧引用格式都按真实附件显示，不在聊天正文展开内部 JSON。放大预览复用 Modal，Escape、关闭按钮和点击遮罩可关闭，焦点回到触发图片；切换主机／项目／对话或隐藏页面关闭旧预览。图片通过所属主机的既有来源接口读取，按实际 MIME 校验，读取失败可重试，不把路径当作图片 URL。可见图片才读取，共用最多两项读取；离开视口后释放对象 URL，已读的可见图片在断线时仍可查看。
-- 发送给 Agent 的引用提示使用短说明和紧凑 JSON，仅保留路径、文件／目录类型、必要的原文件名及附件类型；继续说明相对路径基于项目、绝对路径位于当前主机并按现有权限读取。普通消息内容和保存的原始请求不改写；格式无法确认的引用块继续按原文展示。
-- 剪贴板文件优先于同一次复制携带的缩略图和文件名文本。批量附件保存成功后一次添加；错误保留原草稿和剪贴板内容，避免部分结果误发送。
-- 保存与远程传输时显示状态并禁用发送；切换项目、主机或会话后忽略迟到结果。本机附件在本机暂存，远程任务在传输成功后使用远程路径。已有权限设置保持不变。
-- 单文件 64 MiB，合计最多 20 个引用；超限直接说明原因。粘贴本机目录只添加路径引用，远程任务提示先传输目录。
+> **Single Source of Truth**: Global visual geometry (`16 / 14 / 12 / 10 / 8 / 5 px` concentric radii, `36 / 32 / 28 / 24 px` four-tier control heights), the OKLCH color engine, three-plane optical surfaces (`StageIsland`), the strict Two-Family font specification (`--font-ui` + `--font-code` 5-category whitelist), `:focus-visible` rings, the `920 × 640` `SettingsPage` modal shell, and shared primitives (`apps/desktop/src/ui/`) are governed authoritatively by [`DESIGN.md`](../DESIGN.md) and `apps/desktop/src/tokens.css`. Every new or refactored view must compose `apps/desktop/src/ui/` primitives first; this document specifies detailed feature-level state machines, keyboard accessibility, and boundary behaviors.
 
-图片放大预览共用同一个弹窗，顶部展示图片名称及复制、下载和关闭按钮，底部提供左右箭头和「当前张数 / 总张数」，同时支持键盘 ← / →。主对话按正文顺序切换当前已呈现的附件、工具输出及已加载的本地 Markdown 图片；子智能体对话、输入框附件和图片变更的前后版本各自成组，不跨会话或混入未发送附件。复制使用原生剪贴板或浏览器剪贴板写入已校验的图片字节，下载通过系统保存面板写入所选路径；图片尚未加载完成或解码失败时禁用复制和下载，错误在弹窗内提示且不关闭预览。首尾箭头显示不可用状态但保留键盘焦点，单图不显示切换栏。切换不关闭弹窗，Escape、关闭按钮或遮罩关闭后回到最初打开图片的位置；切换主机、会话或隐藏视图时关闭预览。读取失败保留重试及左右切换；从重试按钮切图时将焦点移到常驻关闭按钮，保持方向键和 Escape 可用。历史补页重建工具或本地 Markdown 图片节点时保留当前图片及弹窗；已选图片重新读取期间显示加载或错误状态，重试替换控件后仍保持弹窗内的键盘焦点，关闭后回到重建后的原始入口。带预览或重试控件的本地 Markdown 图片将放大和目标链接展示为两个独立入口，放大不触发目标打开；普通远程图片和原始文字标签保持在目标链接内。未查看的附件不为切换而批量预读。
+## Sidebar & Project / Session Navigation
 
-## 连续性、模态与阅读
+- **Sidebar Toggle**: Placed at the right edge of the sidebar topbar when expanded (adjacent to the conversation pane) and at the left edge of the main topbar when collapsed (beside the New Task button), sharing a `16px` icon and `32 × 28 px` hit target centered within the `44px` titlebar.
+- **Hover-Peek Drawer**: When collapsed, hovering the toggle for `200ms` opens a floating preview drawer without consuming layout width or altering persisted collapse state; leaving both the toggle and drawer closes it after `150ms`. An open context menu or active keyboard focus inside the drawer holds it open until an outside click or `Escape`. Clicking the toggle pins the sidebar open (`固定侧栏`); respects OS reduced-motion preferences.
+- **Sidebar Sections**: Section titles and their adjacent `14px` chevron form one button (`≥ 28px` hit height; right = collapsed, down = expanded). **Pinned** (`置顶`), **Projects** (`项目`), and **Recent** (`最近`) remember collapse state independently, while trailing add buttons act independently; collapsing a section never alters the active session or project ownership. Sections share the sidebar scroll container with **Settings** pinned at the bottom.
+- **Recent Activity (`最近`)**: Aggregates unarchived sessions across all visible projects on local and connected SSH hosts, ordered by durable server conversation activity; pinned sessions appear solely under **Pinned**. Remote rows display the subtle `0.9px` green globe indicator (`88%` success mixed into sidebar background) aligned at the row tail; running, failed, unconfirmed, and unread states take priority in that slot, while hover/focus/open-menu replaces the indicator with row actions without shifting the title. Duplicate session titles append project and host metadata. Older pages load per host with bounded cursors; read failures keep already-loaded entries with an explicit retry rather than fabricating an empty list. Opening a session from **Recent** or **Pinned** preserves existing project-folder expand/collapse states, and app launch never auto-opens or spawns an Agent from list reads.
+- **Drag & Keyboard Reordering**: Pinning applies only to sessions; projects use folder icons without a pin action. Both project rows (mixing local and SSH projects) and pinned session rows support drag reordering (dimmed source slot, lightweight cursor preview, dot-headed insertion hairline, edge auto-scroll, cancel via `Escape` / window blur / release outside list) as well as `Option + ArrowUp / ArrowDown` when focused, persisting local order per `(host, id)` across disconnects, refreshes, and restarts without opening sessions or starting Agents.
+- **Row Metrics & Disclosure**: Pinned and Recent titles align on an `8px` left inset. Sidebar navigation uses `14px` text (`≥ 450` weight) with `8px` horizontal padding plus a reserved custom scrollbar gutter (avoiding WebKit `scrollbar-gutter: stable` empty-state inflation). Section headers are `32px` tall (`12px / 4px` vertical margins); **New Task** (`新任务`) is a borderless `36px` row showing its shortcut badge only on hover/focus. Project rows (`31px`) and session rows (`30px` background + `1px` vertical margin = `2px` separation) share full-bleed row backgrounds, indenting session text only. Local project folders toggle open/closed icons; remote folders display a `16px` folder with an `8 × 8 px` network badge (green globe when connected, muted gray before initial confirmation, red exclamation when disconnected). Clicking a project row only expands/collapses its session list; clicking a session opens it.
+- **Per-Project Session Cap**: Each project shows `5` unarchived, unpinned sessions by default, offering **Show More** (`展开显示`) and **Show Less** (`收起显示`) per `(host, project)` when more exist. Startup defaults unsaved project folders to collapsed.
+- **Hover Info Cards & Marquee**: Session rows omit leading icons. Hovering (`350ms`) or focusing a session row displays an info card with full title, project, host, and live server status (appending `已打开` only when a live native process is confirmed; showing `会话状态待确认` when disconnected). Overflowing titles scroll left at `~18px/s` after a `700ms` hover, pausing `1200ms` at the end before looping (static ellipsis under reduced motion). Project rows share the same `350ms` card pattern (name, host, full path, deduplicated unarchived and open session counts, never faking `0` when evidence is unavailable) without triggering network requests or process launches.
+- **Context Menus & Status Priority**: Project and session rows support right-click, `ContextMenu` / `Shift+F10`, and hover/focus action buttons (always visible on touch devices). Collapsed projects summarize only their unarchived, unpinned sessions in priority order: **Running** (animated dots) → **Waiting for Confirmation** (pause icon) → **Completed & Unread** (blue dot). Failed & unread sessions show a red exclamation until read (preserving historical error state afterward); running, waiting, and unconfirmed indicators persist regardless of read state. Active/waiting sessions disable quick archive until stopped.
+- **Blank New-Task Lifecycle & Project Picker**: **New Task** opens an unsaved blank draft and creates a durable session only upon the first non-empty send; late responses after switching conversations never hijack focus. Relaunching the app after a full quit opens **New Task** rather than auto-selecting history. The new-task composer provides a searchable project picker (`本机` vs `SSH · <host>`), preserving unsent text while restoring remembered `(host, agent)` model/effort selections and connecting to the chosen project's host. Existing sessions cannot change project ownership.
 
-主对话左侧提供每轮问题的轻量跳转刻度，与右侧正文滚动条分离，不占输入区。正文与输入框对称预留至少 40px 留白，刻度保留在正文外，窄列也不遮挡文字。悬停或键盘聚焦向右预览该轮问题和回复原文摘录，当前阅读轮次使用较长的亮色刻度；点击定位到问题并暂停跟随新输出，继续使用「回到最新」。方向键、Home / End 移动焦点，Enter / Space 跳转，Escape 关闭预览。预览受当前对话列的边界约束，复用浮层与文字语义变量。部分历史从轮次中间开始时不生成虚假的问题刻度；较早轮次通过分页加载，追加时保留阅读位置，切换对话不保留上一对话的刻度或预览。单轮对话不显示刻度栏。
+## Component Maintenance Rules
 
-- 会话草稿按主机和会话保留，新任务有独立草稿；仅保存在本次 App 运行的内存中。引用按主机、项目隔离。成功只清除那一版已提交草稿；重复输入事件和空引用状态同步不产生新内容版本。失败或迟到响应不得清空后来写入的内容，删除后重新输入同样文字仍属于新草稿。发送尚未确认时，当前已提交版本的文字、附件标签和技能预设暂时从输入区收起，原草稿继续保存在内存，失败或断线立即恢复；其他会话或后来编辑的草稿不收起。主操作显示发送中并禁用，即使轮询先上报运行中也不会提前变成可点击的停止按钮。没有原生进展时，过程区显示「正在发送任务」，收到确认后才显示「等待响应」；实际思考、工具、待确认、停止及断线状态保持优先，不用等待时长猜测执行阶段。欢迎建议仅在输入为空时显示。
-- Provider 表单离开设置后保留在内存中，包括尚未保存的凭据；取消明确丢弃，不写入 WebView 存储。保存按钮靠右，无修改时禁用并显示已保存。
-- 所有弹窗复用 Modal：背景 inert，Tab 在当前层内循环，关闭恢复触发点。Select 浮层属于所在弹窗。Escape 逐层关闭，后台新建任务快捷键在弹窗期间暂停。
-- 用户消息右对齐，使用四角一致的 16px 圆角、上下 12px / 左右 16px 留白，14px 字号和 1.65 行高；宽度随内容收缩，上限为正文宽度的 85%。每轮对话独立布局，轮次之间保持 24px 间距，即使中间没有回复也不相连。气泡下方预留一行发送时间与复制按钮，右侧对齐；悬停或键盘聚焦时显示，触屏常驻，显示时不改变布局。发送时间来自持久消息时间，完整日期保留在悬停提示中。
-- 对话普通文字允许长标识符换行，代码与表格仅局部横向滚动，代码块正文 13px。执行过程不展示回复复制入口；最终答复底部保留纯图标复制及成功反馈，旁边常驻弱化的回复完成时间，使用 12px UI 字号、与发送时间相同的友好日期和本地时分格式（今天、昨天、前天；更早显示月日，跨年带年份），完整日期保留在悬停提示中。主对话使用持久化的轮次完成时间，子智能体使用已完成任务的更新时间，不使用当前渲染或过程读取时间；缺少有效时间时不补造。按本地日历日期判断，不按过去 24 小时计算；跨午夜和应用唤醒后更新友好日期。代码块保留复制。完成的 turn 将较早说明、工具记录、工具返回图片与普通日志合并收进「用时…」折叠栏，最终答复保留在外面；展开按原顺序查看完整过程。折叠栏标出其中较早回复的段数，避免旧记录中的报告被误认为丢失；没有语义标记的较早报告可完整展开阅读，不按长度、Markdown 标题或关键词猜测用途。最后一次工具或输入边界之后的完整回复都属于最终答复，元数据拆开的正文仍一起展示、复制和用于轮次预览。审批、追加用户消息、Skill 加载及变更结果保持可见，仅这些必要边界分开过程折叠区。展开状态绑定主机、会话、轮次与分组起始记录，普通刷新、重复完成状态、后台续跑和补读后的完成状态不重置手动选择。用时摘要右侧使用细线展开箭头；模型/Provider 启动提示不进入正文展示；执行中、等待审批、失败和状态待确认保持过程可见。确认停止后显示「已停止 · 用时…」摘要，工具过程默认折叠，已有文字和审批决定保留；不足一秒仅显示「已停止」，无工具过程时不显示展开箭头。文件改动不会撤销的说明仅保留在摘要悬停提示中。向上回看时停止跟随并显示“回到最新”，新输出到达时更新提示。
-- 没有文件的空变更快照不显示卡片，也不切断执行过程；前后过程合为一个折叠栏，正文段落仍保持独立。真实文件变更、审批等可见边界继续保留。
-- 输入区按自身宽度简化辅助信息：先省略思考档位，极窄时仅显示权限图标与箭头；模型名和主要操作优先。完整选项仍在菜单中。工作区外引用合并为次级入口。
-- 待审批操作固定在输入框上方，与聊天正文分开；多项请求显示数量并在有界区域内滚动，不随历史消息滚走。对话流仅保留可展开的一行审批记录，处理后区分允许与执行完成、失败并保留工具结果。操作区使用中性面板、柔和边框和大圆角，类型图标与标题为次要文字；正文以确认问句说明动作，内容预览弱化嵌套背景，右下角使用“拒绝 / 允许一次”胶囊按钮。明确工具 ID 对应的工具调用与审批合并展示，完整参数默认收起；无明确 ID 不猜测并行工具对应关系。断线、停止中和提交期间禁用审批；历史未就绪、已归档、已结束或已过期时不显示操作区，切换会话后不得携带前一个会话的审批。
-- 模型的提问直接显示问题与选项，独立于权限审批。支持单选、多选及「其他」自填内容，不预选或自动提交；回答所有问题后才能提交，提交期间禁用交互。跳过明确表示没有回答，不生成默认答案或新 turn。待回答区与审批区共用输入框上方的有界布局，等待状态显示「等待你的回答」；断线、停止、会话切换与过期规则一致，历史只显示保存的问题与回答记录。旧主机发来的提问审批只显示服务需更新与跳过入口，不提供无答案的「允许一次」。
-- 失败与状态待确认保留侧栏图标，读取不清除。连接状态分别赋色。终端配置浅深 ANSI 16 色与最低文字对比度，换主题不重建终端、不重放输入。
-- 改动视图按未暂存、已暂存、未跟踪分组，列表与单文件预览均限定当前项目。加载和错误保留返回；输出有界，截断时提示，统计仅代表显示内容。
+When the main turn finishes, follow-up prompts under unchanged configuration continue directly while queued items dispatch in order; background subagents alone do not force queueing, whereas configuration changes requiring process replacement fail explicitly while background work remains active.
 
-## 上下文与用量
+Immediately delivered queued prompts render as right-aligned user bubbles at their delivery position without duplicating upon execution. Completed turns with a final answer collapse preceding tool/intermediate segments around mid-turn user bubbles into independent **Execution Process** (`执行过程`) disclosures without empty groups or duplicated whole-turn durations.
 
-当前回复的普通文本近期出现大量重复行时，在统一状态入口显示「回复内容似乎在重复，可停止任务后重试。」及明确的停止操作；只在连接正常、历史就绪且任务执行中显示。保留正文与现有停止入口，不自动中断。工具进展、新一轮请求、正常输出恢复、停止或任务结束后撤下提示；代码围栏、表格与引用采用保守排除。
+Task Summary focuses on progress, invoked capabilities, references, and artifacts rather than internal authorization or persistence plumbing: file rows open the **Files** tab, Skill rows preview metadata and open `SKILL.md`, and web links render `16px` site favicons (falling back to a clean link icon, omitting redundant bare domains when no page title is known).
 
-模型左侧仅显示中性细圆环，弧长表示已上报的上下文占比，不常驻百分比或 Token 文案。
-点击或键盘激活打开同一个浮层，分区显示上下文、Token 与缓存、执行统计；面板不放说明段落。
-数值右对齐并使用等宽数字。未知值不伪装成零；内容在小窗口内滚动，Escape、关闭按钮和点击外部可关闭。
-上下文采用最近一次主 Agent 请求的有效输入快照，忽略网关的零值占位；流式用量随请求结束更新，最终结果补齐本轮统计。容量仅使用明确匹配模型的 CLI 上报值，网关返回模型名不同时，关联本次显式启动或 CLI 初始化上报的模型；不能拿累计 Token 代替上下文。缺少容量时只显示已用 Token，不显示未知占比、容量占位或空进度条；尚无用量时显示「暂无用量数据」。未采集的工具用时、TTFT、TPS 不显示占位行。
+1. Reuse shared `ui/` buttons, forms, `Select`, dialogs, and menus; check `tokens.css` before introducing new variables.
+2. Composite controls must assign border, focus ring, and radius to a single outer container and explicitly reset inner input backgrounds, borders, radii, and margins.
+3. Never stack `!important` overrides at the bottom of stylesheets to patch specificity conflicts.
+4. Separate `16px` icon glyph size from hit-target dimensions (`≥ 28 × 28 px`).
+5. Truncate or wrap long labels with tooltips rather than crushing close, send, or sidebar toggles.
 
-- 执行状态行使用弱化文字，不带 Agent 名称；字号与正文一致，以三个点依次轻微上浮与淡入代替旋转图标，最后一个点落下后文字柔和扫亮一次，共用 3 秒循环，不重复省略号。审批与断线时三点静止，遵循减少动态效果设置。依真实阶段显示「等待响应…」「正在思考…」「正在回复…」及读取／写入／搜索／运行命令；多工具并行显示「正在执行工具…」。仅明确的思考事件可触发思考状态，不展示思考正文。审批、停止与断线状态优先，完成后状态行消失。
+### Visual Verification Baseline
 
-## App 退出与 Tab 清理
+After modifying shared styles, verify project creation, settings forms, session context menus, model/effort pickers, and the composer across resting, focused, hovered, disabled, and selected states in a real macOS window (checking CJK typography, concentric corners, traffic-light clearance, and keyboard focus). Automated build checks and native window verification are reported separately.
 
-显式退出通知所有已挂载 Tab，包括隐藏、未选中的 Tab。每个 Tab 使用 `useAppClose` 注册清理。
-终端关闭 PTY，文件和改动 Tab 暂停刷新；原生层根据资源归属兜底清理，失效连接通过独立传输关闭资源。
-退出不弹二次确认，自动清理最多等待 8 秒后退出。未确认的资源不标成已停止，资源记录在本机私有目录原子保存。
-本机未完成的关闭在下次连接前补清理。远程断网后保持会话和任务运行，下次连接只接回存活的资源并读取真实状态，
-不补发旧的关闭请求、不重新打开进程、不重发任务。关闭和恢复均绑定 App 与 Server 实例，旧记录不能影响新会话。
-红色窗口关闭按钮仅隐藏窗口，不发退出通知。空闲本机 Server 可正常退出；繁忙共享后台与远程 Server 不强制停止。
+## Model & Reasoning Effort Menus
 
-历史对话切换时，先完成内容布局和最新位置的定位，再一次显示正文，不在正文区切换加载文案。可见正文不足一屏且还有历史时，自动逐页补读，直到滚动距离足以退出底部跟随阈值（90px）或历史读完；窗口变大或过程折叠后同样补足。隐藏、断线或读取中不启动补读，失败后保留手动加载入口，不循环重试。
-加载超过 300ms 后，在侧栏当前对话右侧显示三个点；出现后至少保留 300ms，正文就绪则直接显示，
-不等待动画结束。始终不追加加载文字，说明只保留在悬停提示与无障碍标签中。切换对话或主机后重新计时，加载状态与侧栏操作共用右侧空间。
-「加载之前的记录」「回到最新」与打开会话提示共用 12px UI 字号、常规字重和 1.5 行高，按钮内边距为上下 6px、左右 12px；不继承聊天正文的字号或行高，加载动效保持相同高度。
+The composer trigger combines `<model label> + <effort>` with a single chevron. Opening the menu lists models above a pinned `Effort` entry:
 
-「状态提示」铃铛固定在侧栏开关左侧；展开、收起、临时悬停展开及合并工作区都保持此顺序。顶部所有图标按钮共用 32×28px 点击区域、16px 图标、4px 相邻间距、8px 外边距和 44px 标题栏中线；Mac 窗口控制区留出 80px。临时展开时保留底层按钮占位，使开关和任务标题不横向跳动，浮层边界与工作区分隔线不改变按钮几何位置。临时悬停展开的侧栏在状态弹层打开时保持可见，关闭弹层后恢复原有悬停行为。对话顶栏不再显示本机/远程的主机标签。连接、服务能力、历史、模型、文件、变更和终端的运行异常集中到此处，不在列表、输入框或各个面板重复显示错误条。入口只显示数量和严重程度，不自动展开或弹出打断阅读的提示；点击后查看主机/资源名称、原因和有效的处理操作。连接中的进度也由同一入口呈现；项目旁保留表示真实连接状态的颜色点。
+- Models with custom labels display the label as primary text and the gray Claude alias (`≤ 40%` width) on the right in the menu while showing only the custom label on the trigger; Traex shows native display names with full IDs in tooltips. Selection values always remain raw model IDs.
+- Models advertising backend modes (`Standard / Max`) or Anthropic `Supports 1M` (`默认 / 1M`, `200K` vs `1M`) open a `220px` secondary mode menu independent of `Effort`.
+- Hovering previews submenus while keeping keyboard focus on the parent list; `Click`, `Enter`, or `ArrowRight` enters the submenu, `ArrowLeft` / `Escape` steps back.
+- Reasoning effort preserves native lowercase values (`default` / `跟随 Agent` when unoverridden, passing no effort flag so the CLI uses its own config). Manual model and effort choices persist locally per `(host, agent)` for new tasks while existing sessions retain their own saved parameters. Each row reserves a fixed `15px` trailing check slot (`200px` main menu, `140px` effort submenu), showing a `350ms` hover/focus metadata card with full name, raw ID, and reported context window (`上下文：未提供` when unreported, never guessed).
 
-同一问题按主机或资源身份合并，恢复成功后自动移除；重试过程中保留原失败并禁用重复操作，不能仅因为开始重试便表示恢复。切换到无法读取的隐藏资源时，撤下对应临时提示；打开该资源后重新核验。来源卸载或主机移除后不保留失效操作。不记录持久通知历史，列表有界。所有重连、重试和停止必须由用户明确点击，始终保留草稿、历史和终端内容，不自动重发任务或输入。弹层支持键盘焦点、Escape 返回入口、点击/焦点离开关闭，使用共享浮层和焦点样式。表单字段校验、审批请求、任务原始结果以及内容截断/快照范围等语义说明仍与对应内容放在一起。
+## Agent Environment Variables & Custom Appearance
 
-已打开的对话切换后保留阅读位置和是否跟随最新的状态；恢复定位仍在正文揭示之前完成。
-重新打开已关闭的对话或恢复主机连接时定位到最新。会话菜单中的「关闭」释放 Agent session，
-保留历史；未打开、正在打开或状态待确认时，「关闭」使用统一禁用文字与图标颜色，不响应点击或进入菜单键盘选择。菜单跟随最新会话状态，确认已打开后才启用。「停止任务」只中断当前轮次。切换对话、项目或设置不关闭已打开的 Agent session。
+In **Connections & Agents** (`连接与 Agent`), each Agent card provides a host-isolated monospace `NAME=value` editor with dirty/validity/capability-gated save and in-memory draft retention across tab/host switches and reconnects.
 
-## Agent 会话状态与项目关闭
+In **Settings → Appearance** (`设置 → 外观`), `System / Light / Dark` modes maintain independent palettes, fonts, weights, sidebar translucency (in-app blend/blur, distinct from macOS desktop vibrancy), and contrast sliders (warning on low text contrast). Editing the inactive polarity updates only the live preview card. Appearance persists solely in WebView `localStorage` (`latte-work.appearance.v1`); **Restore Defaults** (`恢复默认`) resets only the currently edited polarity. Theme JSON (`version: 1`, `≤ 32 KiB`) validates completely before atomic application via **Import / Copy Theme** (`导入 / 复制主题`; see [Theme Import and Copy](themes.md)).
 
-侧栏悬停信息卡中的会话状态只使用 Server 的实时进程证据；任务已完成不代表会话关闭。项目下的对话文字仅比项目名称向右偏 2px，不增加前置图标，行背景仍与项目保持相同左右边距。已确认没有对话的项目名称与空列表提示使用灰色，只有置顶对话的项目不视为空项目。打开和恢复时，侧栏动效只在右侧显示，与历史加载合并为一组；提示和动效显示在输入框上方居中的「回到最新」位置，与返回按钮互斥，不额外增加一行。断线显示状态待确认，不推断远程进程已停止。正常已打开状态不在输入区重复显示。旧 Server 缺少状态字段时明确提示需要更新。
+## Workbench & File Viewer Layout
 
-本机与远程主机共用同一套初始化、连接复用与会话切换流程，仅底层传输不同。首次连接的并发请求共享握手和项目快照；同一 App 内切换已连接的主机复用现有传输。主动重连或连接失效后替换传输并恢复会话，后台主机同样自动重连，不依赖用户重新选中对话。切回已打开的会话不重复发送打开请求，已完成加载的历史在有界内存缓存中保留，按最后事件序号补取新增内容。后台状态仍由 Server 更新，Server 实例变化后清除对应主机的历史缓存。
+Markdown files (`.md` / `.markdown`, case-insensitive) open in line-numbered source mode from the file tree and in rendered Markdown preview mode when clicked from conversation inline references, with a toolbar toggle (`预览 Markdown` / `查看源码`) that disables source line-wrap while previewing and restores it afterward (scoped to the current file).
 
-项目操作提供关闭全部对话及实时数量，读取此项目全部会话，包括置顶和未选中的项。空闲直接关闭；运行、审批、后台任务或未确认安全状态统一确认后关闭。Server 在 actor 内再次校验空闲，避免检查后新任务被误关。当前会话被关闭后进入新任务，历史、草稿和置顶保留；部分失败展示成功及失败数量，仅重试失败项。远程文件夹右下角使用 8×8px 网络图标，约占 16px 文件夹图标面积的四分之一；普通地球角标表示远程项目，连接异常使用独立的红色感叹号形状。主机名旁不显示连接圆点，行末仅用于任务执行／等待状态与操作按钮。连接成功保留文件夹上的绿色远程角标；初次连接未确认时角标弱化为灰色，连接失败时换成红色感叹号角标。文件夹悬停与无障碍标签说明连接状态和原因，异常角标在悬停操作或项目展开时仍可见；读取历史失败不改变连接标记，同一主机的所有项目同步更新。
+- **Files Pane**: Single `44px` path toolbar (clickable project root + truncated file path + truncation badge on the left; wrap toggle, tree toggle, and refresh on the right). The directory tree stays on the right (`≥ 160px` tree, `≥ 120px` preview) separated by a `1px` line (`7px` drag hit area, keyboard `ArrowLeft / ArrowRight / Home / End`), persisting width and line-wrap preferences. Directory errors route to the status center without clearing an already-open file.
+- **Viewport & Split Geometry**: The outer workbench never scrolls or rubber-bands; main/subagent transcripts scroll independently. Collapsed-sidebar topbar groups use `1px × 20px` vertical hairlines (`4px` side margins), and the conversation `…` button reuses the session menu. Dragging the right-workspace divider all the way to the sidebar merges panes into main-stage tabs (`Conversation` pinned first without close, followed by `Files` / `Terminals` / etc., preserving drafts, scroll positions, and live PTYs); clicking the top-right workspace button restores the split layout.
 
-「最近」只向已经连接成功的主机读取历史，连接成功或替换连接后立即重读；旧连接迟到的结果不得覆盖新连接。保留已加载的记录，读取失败汇总到状态提示，列表不展示报错或技术说明。旧服务不支持最近接口时，在状态提示中说明「完整历史暂不可用」：连接正常，仍可从项目列表打开对话，更新远端服务并重新连接后自动读取，并提供连接设置入口。不显示无效重试，不误报连接失败、不推测空历史，也不重复自动请求不支持的命令。侧栏隐藏或最近分组关闭时，提示提供「查看最近」以打开读取入口，避免无效的重试。
+## Composer References, Slash Commands, & Predictions
 
-## 子智能体
+- **Attachments & Workspace References**: The `+` menu offers **Add Local Files…** (`添加本机文件…`) and **Reference Workspace Files…** (`引用工作区文件…`). Standalone `@` opens the workspace file/directory browser (`Enter` drills into folders, `Tab` or `引用此文件夹` attaches a folder, up to `20` inline removable pills sending host-local paths without copying file contents; bottom action supports out-of-workspace local picker or remote-validated absolute paths without widening permissions). Directory filtering uses the compact top `.composer-menu-search` input.
+- **Slash Commands & Skills (`/`)**: Typing `/` at the start of input or after whitespace queries the active host's Agent for native commands and skills (App-managed `/agents`, `/model`, `/effort`, `/side`, `/btw` route to App handlers). Native control commands cannot combine with file references, annotations, or quotes, whereas Skills compose freely with `@` references, annotations, and quotes. The `/` menu displays the normalized Agent name in the header and renders each item with a semantic icon, bare command/skill name (without leading `/`), optional `技能` badge, and single-line description; selected items become atomic borderless `.composer-command-pill` tokens in the editor that serialize losslessly back to `/name` on submit or copy. Confirmed native Skill loads emit a non-duplicated `已加载 Skill：<name>` notice outside collapsed tool groups.
+- **Next-Turn Composer Predictions**: After a completed main turn on supported isolated-generation Agents (currently **Codex** only), an empty composer with no attachments/references/annotations/skills displays a muted multi-line suggestion (`aria-hidden` text linked via unique `aria-describedby` alongside `Tab 插入`). Unmodified `Tab` (outside IME composition and autocomplete menus) inserts the suggestion as editable draft text without sending; `Escape` dismisses it. Predictions validate monotonic durable `User` sequence numbers (bounded to `128` unverified send identities), clear wait barriers only on explicit `send_not_admitted` or matching cancellation/take-back tokens, and cancel background prediction jobs on new sends without blocking turn admission or daemon drain.
 
-已保存的过程、工具参数、工具结果和最终回复可完整查看。长记录按页串行读取，页面可见时继续读完；全部页完成后才显示最终回复操作，并将较早说明、工具与日志合并折叠；最终答复始终可见。已确认交付的原生摘要若对应历史正文，优先展示该报告一次，后续收尾回执归入过程。页面隐藏时停止后续读取，重新打开继续。分页限制每次读取量，不截断正文；仅在原始记录缺失或旧缓存已丢失内容且无法恢复时提示来源不完整。
+## Agent Permissions, Drag-and-Drop, Paste, & Lightbox
 
-主对话正文不显示子智能体汇总卡片。子智能体的状态数量与查看入口放在顶部任务概览、工作区标签及 `/agents` 命令，过程中的真实 Agent 工具记录仍可回看。
-标签沿用文件和终端的切换、关闭、合并及键盘规则；关闭标签不停止任务。
-列表按已开启、完成、其他状态分组，使用中性图标、任务标题、真实状态和用时；点击任务打开独立命名标签页，保留列表页；重复点击复用同一标签。详情复用主对话的内容宽度、字体、文字与工具记录及三点执行状态行，仅去掉输入框，不重复显示标题、静态处理状态和最近工具。运行时实时显示已收到的文字、工具参数和输出，成功完成后按原顺序仅折叠工具与日志，全部正文、报告与图片保留，末条回复继续提供复制入口；各段独立展开，刷新和后续输出保留已有展开状态。失败、暂停和状态待确认时保留过程可见，缺少工具结果不显示成功。自动跟随新输出，向上回看后停止跟随并提供「回到最新」。可见列表独立于主对话事件刷新；详情拉取与主对话共用 650ms 间隔，进行中的读取不因任务进度更新被丢弃，刷新请求串行合并。完成时补取最终快照；隐藏或关闭标签停止定时读取，重新显示立即补读，重连保留已有记录，不停止执行。记录范围不足时明确标注，仅展示原生已上报的信息，不补造旧任务过程，也不展示内部任务标识。
-断线只把正在运行的项显示为状态待确认，不推断成功或停止；主任务完成不改变后台子智能体状态。
-斜杠菜单为所有 Code Agent 提供统一的「子智能体 /agents」入口；隐藏原生智能体查看命令的重复入口，其他命令仍以原生目录为准。`/list-agents`、`/tasks`、`/subagents` 及适配器声明的查看命令作为兼容别名，选择时只填入统一命令，提交时打开 Latte Work 的子智能体标签页，不调用 Agent、不创建会话或 turn、不写聊天记录。无参数时只清除命令文字并保留文件引用；带参数时也不转发，打开面板并提示不接受参数，保留草稿。任务运行中或主机断线时仍可打开面板，不触发停止；原生命令目录读取失败也不影响这个内置入口。
+- **Permissions**: New tasks on multi-agent hosts expose a compact Agent selector at top-right of the composer; existing sessions lock their Agent. Inside the composer bottom bar, `32px` permission and model controls sit opposite each other (`跟随 Agent` by default, warning tint on full access, host-adapter-driven options with inline error refresh icon, remembered per `(host, agent)` for new tasks).
+- **Drag-and-Drop & Paste**: Dropping or picking local files always stages file copies (`附件`, vs path-only `引用`), uploading batches atomically to SSH hosts before enabling send (`64 MiB` per file, `20` references max). Pasting plain text `> 8,000` chars or `> 200` lines converts into a managed UTF-8 `.txt` attachment; clipboard files take precedence over accompanying thumbnails/filenames.
+- **Image Lightbox**: Clicking image pills, sent thumbnails, tool output images, or local Markdown images opens a shared `Modal` lightbox with copy, download, `← / →` navigation (`current / total` within the same scope: main chat, subagent chat, composer draft, or before/after diff pair), MIME-verified lazy loading (at most `2` concurrent reads, revoking object URLs offscreen), and focus restoration across pagination rebuilds.
 
-顶部「任务概览」提供快捷浮层，显示当前项目变更和子智能体运行/完成数量；操作进入现有面板。顶部右侧控件间距为 4px，右侧留白为 8px，保持原有按钮点击范围。来源分组、添加入口及来源预览标签页暂不提供，恢复布局时过滤旧来源标签；输入框原有文件引用和附件功能保留。Esc 关闭并返回触发按钮，方向键导航，窗口边缘与高度受限；分组边界、浮层背景和焦点复用语义变量。
+## Reading Continuity, Approvals, Usage, & Lifecycle
 
-任务概览右上角提供 Pin「固定到右侧栏」，收起浮层后在右侧打开「任务摘要」Tab，重复固定复用此标签；从合并工作区固定时恢复左右分栏。此页依次显示变更概览、子智能体、待办事项、调用的 Skill、调用的 Tools、任务产物和任务资源。关闭标签不改变执行状态。链接沿用浏览器偏好和右键操作；子智能体打开独立标签，文件复用「文件」Tab，保留摘要页。Todo 只按工具成功结果更新；工具调用复用服务端持久记录，其他各项按已加载对话整理，更早记录的读取入口放在底部，范围说明只保留在悬停提示中，各项最多显示 128 条。断线显示已有记录和待确认状态，不推断完成。新增读取仅在此页可见时进行，错误进入统一状态提示，刷新与重试由用户触发。右侧工作区内容与中间对话区共用主画布底色，顶栏沿用公共底色，仅通过栏间分隔线区分区域。任务摘要分组使用细分隔线、间距和小号弱化标题区分，不使用独立底色、卡片边框、圆角或投影。列表保持紧凑，计数、路径和状态为次要文字，空状态收在所属分组中；浅色与深色均使用已有语义变量。不重复显示项目名或常驻历史说明，刷新按钮放在首个分组标题右侧；正常空状态统一为「暂无记录」，读取中统一为「正在读取…」，失败保留「暂不可用」并进入统一状态提示。Skill 行可通过悬停或键盘聚焦查看真实名称、描述和当前目录；点击在共用「文件」Tab 直接显示 SKILL.md，并保留目录树，不调用 Skill。工作区标签的标题与关闭按钮共用一块悬停／焦点背景，关闭操作仍独立响应。
+- **Turn Rail & Scroll**: Multi-turn conversations show a left-margin turn jump rail (`≥ 40px` symmetric gutter) with hover/focus question+answer previews and keyboard navigation; scrolling up pauses auto-follow and surfaces **Back to Latest** (`回到最新`).
+- **Drafts, Bubbles, & Collapsed Activity**: Drafts live in App memory per `(host, session)` with versioned clear-on-ack semantics. Right-aligned user bubbles (`max-width: 85%`, `24px` inter-turn gap) reveal persistent timestamps and copy icons on hover/focus. Final assistant answers show a subtle copy icon and local-calendar completion timestamp (`12px`), folding intermediate prose/tools/logs into **Elapsed…** (`用时…`) disclosures split only by approvals, mid-turn user messages, confirmed Skill loads, or non-empty file-change cards (preserving manual expand state across refreshes). Confirmed stops render `已停止 · 用时…` (`已停止` under `1s`).
+- **Approvals & Questions**: Pending approvals pin above the composer in a bounded scroll region (merging matching `tool_use_id` calls into a single neutral card with collapsed full args and `拒绝 / 允许一次` actions), while interactive Agent questions (`等待你的回答`) support single-select, multi-select, custom `其他` input, and explicit skip without faking empty approvals on legacy servers.
+- **Repetition Guard & Context Usage Ring**: Repeated prose lines mid-turn surface a non-destructive stop prompt in the status bar (excluding code fences, tables, and blockquotes). A neutral arc ring beside the model picker opens a tabular usage popover (latest main-agent input window snapshot, tokens/cache, execution stats — ignoring gateway zero placeholders and never substituting cumulative billing totals for context occupancy). Active turns animate a three-dot status line (`等待响应…` / `正在思考…` / `正在回复…` / tool verb) on a `3s` cycle.
+- **App Exit, History Backfill, & Status Center**: Red window close hides the window; explicit Quit (`⌘Q`) notifies all mounted tabs via `useAppClose` and records a durable quit journal before sending bounded (`8s`) close requests to local and reachable remote hosts to close sessions and PTY terminals owned by this App (while leaving tasks owned by other clients and shared host daemons running). Switching conversations positions to the latest message before reveal and backfills pages until scrollable past the `90px` follow threshold (`300ms` delayed sidebar loading dots). The top-bar **Status Notices** (`状态提示`) bell deduplicates connection/capability/resource errors with per-item and clear-all dismissal without auto-replaying tasks. **Close** (`关闭`) in the session menu releases the live Agent process when confirmed open, whereas **Stop Task** (`停止任务`) interrupts only the active turn; project **Close All Conversations** (`关闭全部对话`) includes side chats and re-verifies idleness inside the server actor.
 
-任务摘要各分组可独立折叠，标题行保留数量与方向箭头。子智能体的「已开启」「完成」「其他状态」也可分别折叠；「完成」默认收起，进行中和异常状态默认展开。手动选择在本次应用运行内按主机与任务记住，刷新和新记录不改变选择，收起时数量继续更新。刷新是独立按钮，不触发分组切换。标题使用原生按钮语义，支持 Tab、空格和回车；方向箭头尊重减少动态效果设置。折叠不改变任务执行或读取范围。
+## Subagents, Task Overview, & Git Review
 
-任务概览显示默认分支范围的真实 +新增 / -删除统计，点击进入 Git 审阅页。确认属于非 Git 目录时，顶栏概览、任务摘要与变更页均静默处理，不生成状态告警或虚构零值；若项目下存在受控边界内的子 Git 仓库、已初始化子模块或工作树（如 `.worktree` / `.oh-my-code/worktree`），自动发现并在变更页顶栏提供紧凑仓库选择胶囊，完全无 Git 仓库时自动回退会话文件快照；资源、工具与每轮文件快照继续可用。其他 Git 读取失败仍提供告警与重试。每轮变更卡片排除此轮请求前已有改动，缺少快照时明确显示未记录。
+- **Subagents (`/agents`)**: Accessible from **Task Overview** (`任务概览`), workspace tabs, and unified `/agents` (aliasing `/list-agents`, `/tasks`, `/subagents` without creating a turn). Grouped into Running, Completed (collapsed by default), and Other (`Agent Type · Status`, showing the live tool only while running), opening dedicated transcript tabs (`650ms` coalesced polling, expandable original `任务指令` prompt).
+- **Task Overview & Pinned Task Summary**: The topbar popover summarizes branch `+add / -del` stats and subagent counts and can pin **Task Summary** (`任务摘要`) into the right pane (Change Overview, Subagents, Todos, Skills, Tools, Task Artifacts vs Task Resources — up to `128` items per section). Per-turn change cards below final answers list up to `3` modified files inline with paginated `64`-file expansion (`≤ 320px` scroll height), opening the unified **Changes** (`变更`) tab and allowing latest-turn undo when complete and idle.
+- **Git Diff Review**: The **Changes** tab switches across Last Turn, Uncommitted, Unstaged, Staged, Committed (searchable first-parent commit history), Task Net Changes, and Branch merge-base diffs (`git fetch`-free, read-only), plus an automatic compact repository selector capsule when an umbrella directory contains bounded child Git repositories, initialized submodules, or `.worktree` / `.oh-my-code/worktree` worktrees (silently falling back to session snapshots in non-Git folders). Left-pane streaming diffs (syntax-highlighted unified/split views, viewport-gated `3`-way concurrent file reads, before/after image comparison) pair with a filterable right-hand directory tree.
 
-每轮有文件修改时，在该轮最终回复之后显示变更卡片：文件数、总增删行数和各文件路径及增删行数。
-卡片标题区将 16px 无底块图标、文件数、总增删统计和操作放在同一行，上下留白 4px；窄列将操作简化为保留名称和提示的图标按钮。
-文件行至少 36px，目录弱化、文件名突出，长目录优先省略并通过悬停保留完整路径。
-默认只展示前 3 个文件；更多文件通过「再显示 N 个文件」在卡片内展开，可「收起文件列表」恢复前三项。大列表使用「展开文件列表（共 N 个）」；展开区域独立滚动，高度最多 320px，每页最多 64 个文件，显示当前位置和前后翻页。标题始终使用完整文件数及增删统计，分页不代表采集不完整。
-展开只改变当前回合的展示，同一快照刷新保留选择；按钮提供展开状态和键盘操作。翻页仅按需读取已保存的摘要，不读取文件正文或触发 Agent；加载时禁用重复操作，保留可用的键盘焦点，切换会话后迟到响应不得覆盖新列表。
-卡片始终在执行过程折叠区之外；没有已记录文件修改的快照不占用对话空间，包括空的截断或不可用快照。非 Git 目录同样按实际文件前后内容采集；读取工具调用本身不算文件修改。查看变更及文件行打开统一的「变更」标签并选中本轮快照，重复选择复用同一标签，历史内容不随后续编辑变化。
-撤销只在最近一轮的完整快照、主任务结束且连接可用时启用；进行中、已撤销及结果待核对各有明确状态。
-卡片不显示底部的采集范围、中断或后台任务提示行，旧历史也遵循此规则；原始范围状态和撤销安全判断保留，不因隐藏提示而推断完整或成功。快照采集不按固定文件数量、文件大小或总量跳过文件，保留超时及路径边界保护。卡片复用共享边框、圆角、增删色和轻量焦点，窄列优先保留统计与操作入口。
+## Embedded Browser, Titles, Queue, Skills, Annotations, & Side Chats
 
-## Git 变更审阅
-
-「变更」工作区页默认按分支比较，左上角下拉菜单与增删统计组成一组，切换上一轮、未提交、未暂存、已暂存、已提交和分支。历史卡片选中本轮；当前对话还可查看任务净变更。所有入口复用同一个「变更」标签和同一组控件，不再显示「本任务／工作区」开关。切换范围保留并排、换行和文件列表设置。已提交二级菜单读取当前分支第一父级历史，显示真实提交标题与短 ID，可搜索已加载记录并继续读取更早的提交；每页固定同一提交链，选择后对比此提交与第一父级，首次提交对比空目录。上一轮读取当前对话最近已记录的请求快照，刷新仍读取保存的内容；没有快照时明确说明，不回退到工作区。分支模式显示当前分支与可搜索的基准分支列表；对比当前提交和基准的共同祖先，提交 ID 在本次读取内固定，不执行 fetch 或修改 Git 状态。未提交比较 HEAD 与当前文件，未暂存比較索引与当前文件，已暂存比较 HEAD 与索引。来源入口继续隐藏。
-
-范围选择与统计采用紧凑胶囊：按钮 32px 高，不继承表单的顶部间距，外层仅增加 1px 边框。范围文字和增删数使用 14px 常规字重，垂直居中；范围到统计以及增删数之间留 4px，尾部留 8px。悬停与键盘聚焦只改变背景，不改变尺寸，禁用时继续显示已加载统计。
-
-本轮快照、任务净变更与 Git 范围共用同一审阅组件。快照与任务净变更的大文件列表按页替换，每页最多 64 项，提供页内位置与前后翻页；从历史文件行进入时直接加载包含该文件的页，保留精确路径定位。主体左侧按文件连续展示真实 diff，打开页面自动读第一项、从文件入口打开时定位该文件，不再先展示清单再进入原始文本。每个文件有可折叠标题、路径、状态和真实增删行数；代码显示实际原／新行号、上下文位置、未展示的未修改行数、增删底色及细侧边标记，并按已知代码类型使用适应深浅主题的词法高亮。已读取的大差异分批渲染，可继续显示全部服务端已返回的行，不在前端裁剪尾部。
-
-右侧是可筛选、可折叠的目录树，单路径目录压缩显示，点击文件定位对应差异；键盘可聚焦、展开和折叠目录。窄页也保留左右结构，可通过工具栏隐藏目录。文件进入视口附近才读取，最多同时读取三个文件；隐藏面板后不再启动排队读取，旧轮次、主机或读取版本的结果不能覆盖新内容。离开视口的代码节点保留高度与已读缓存，回看恢复内容，切换统一／并排或换行不重复读取。工具栏保留刷新、自动换行、统一/并排视图和文件列表开关；「加载完整文件」放在更多菜单里，并受到读取上限约束，保存的回合快照不支持额外上下文。自动换行同时作用于两种视图，关闭时整个 diff 水平滚动。文件列表可隐藏；差异显示实际行号。空范围、筛选无匹配、无共同祖先、二进制、权限变化和截断均有内容说明；加载失败汇总到统一状态提示。工具栏保持紧凑、可换行，目录与代码分别滚动；范围说明在页底以单行次要文字显示，完整说明保留在悬停提示中。此页只读，不提供提交、暂存、重置或撤销按钮。暂不提供文档渲染预览、词级差异、空白和导入过滤、折叠全部或 git apply 操作。
-
-上一轮由服务端按回合采集顺序查询最近已保存的快照，不依赖对话历史分页，不被旧回合的撤销事件或尚未完成的请求替换。从历史变更卡片进入时保持该请求的已保存快照，范围菜单可切到 Git 或最近一轮，再切回本轮仍读取同一请求。旧的多个本轮变更标签在恢复时合并到统一页，保留当前选中的请求。
-
-图片文件在变更区显示「修改前／修改后」预览，新增或删除的一侧明确显示没有文件；窄区上下排列。预览使用该比较范围的实际版本，本轮只读取保存的快照。工具返回的内嵌图片以紧凑缩略图并排展示，工具详情折叠时仍可见，本轮完成后随执行过程收起，不展示原始 Base64。点击图片放大并支持复制或下载，Escape、关闭或点击遮罩关闭并恢复焦点；切换内容或隐藏页面关闭预览并释放图片资源。仅展示校验后的 PNG、JPEG、GIF 和 WebP，格式无效、读取失败及超过上限时给出可读原因，失败的一侧不影响另一侧。
-
-## 链接与内置浏览器
-
-浏览器标签使用网页自己的 16px favicon，保持原色；图标暂不可用时使用轻量链接符号，避免地球图标或破图。地址输入区与左侧「站点信息」按钮共用一个底框，点击按钮在下方展开轻量浮层，显示站点图标、域名、页面标题及实际读取的连接状态，首页只保留连接与「Cookie 和网站数据」两项，右侧使用轻量箭头进入二级面板；连接详情展示实际状态、协议和可读取的证书信息，网站数据页仅显示实际保存的数据类型及共享域名范围，清除前明确确认可能退出登录及影响子站点，取消保持数据和页面不变。复制网址和系统浏览器入口不放在站点信息内。不根据 HTTPS 字样推断证书安全，也不展示尚未实现的网站权限或设置。浮层打开时保留当前网页画面，关闭后恢复实时页面，不能出现整页空白；Escape、点击外部和关闭按钮均可收起，恢复键盘焦点；切换标签或页面地址后收起。
-
-浏览器工具栏右侧「⋯」菜单提供页面查找、缩放、打印／另存 PDF、当前网页可见区域截图、下载、历史记录和清除浏览数据。查找栏位于地址栏与网页之间，Enter / Shift+Enter 查找下一个 / 上一个，Escape 关闭；系统菜单快捷键在网页聚焦时仍有效。缩放显示实际比例，可恢复 100%。历史支持搜索、独立标签打开和删除；下载展示真实保存、失败、取消或中断状态，已保存文件提供「显示位置」。清理通过共用 Modal 确认，可分别选择网站数据、历史和已结束的下载记录；保留工作台设置、对话与已保存文件。
-
-聊天中的 HTTP / HTTPS 链接默认在右侧工作区打开浏览器标签，普通点击重复打开当前 URL 复用标签，明确选择新标签时创建独立标签；Cmd / Ctrl 点击和中键点击使用内置标签。右键或 Shift+F10 打开应用菜单，提供内置新标签、系统浏览器和复制链接，支持方向键、Escape、窗口边界约束及焦点恢复。相对路径、非网页协议和带认证信息的 URL 不进入浏览器。
-
-设置中的「浏览器」可即时保存「内置浏览器 / 系统默认浏览器」，重启后沿用。浏览器页提供地址、后退、前进、刷新和系统浏览器入口；沿用工作区关闭、切换、合并及尺寸规则。无项目或主机断线时仍可浏览网页。隐藏标签、侧栏或设置时隐藏原生网页；与网页重叠的应用浮层须保留网页当前画面，关闭后恢复实时页面。浮层没有覆盖网页时，网页继续显示；关闭标签及退出释放 WebView。
-
-本机文件的系统打开操作交给系统默认程序处理，不按扩展名或可执行权限拦截应用包、安装包、磁盘映像或脚本；保留路径有效性检查，系统自身的打开或安装提示正常显示。
-
-## 会话标题
-
-默认标题跟随 Agent 的原生会话标题；尚无原生标题时暂用首条消息作为占位。
-手动重命名同步修改原生会话，确认后更新侧栏、最近与对话标题；失败保留旧标题并显示原因。
-运行中的重命名不发送消息、不创建轮次、不停止任务；关闭的会话重命名不打开 Agent。
-原生会话里的手动标题优先于自动标题，外部修改的标题在后续读取时同步。新会话尚无原生
-记录时保留期望标题，在创建原生会话时应用。标题同步不改变历史消息、排序或未读状态。
-
-`/model` 与 `/effort` 是 App 的模型设置入口，分别打开输入区已有的模型主菜单和思考强度二级菜单，选项与能力、焦点、禁用状态、参数保存和后续轮次注入共用同一实现。隐藏原生目录中的重复入口，保留带命名空间的项目命令；手动输入或命令目录不可用时仍会拦截，不创建会话、turn 或聊天消息。无参数且菜单成功打开时清除命令文字并保留附件引用；带参数时打开菜单并提示在菜单选择，保留草稿。/model 在目录尚未加载成功时也打开菜单并允许重试。/effort 先刷新当前模型的档位，再决定是否打开思考强度菜单。草稿或会话变化后，旧的菜单请求失效，可以立即使用 /model。运行中、断线或不支持强度调整时，保留草稿并说明原因，不转发到 Agent，也不触发停止。
-
-任务摘要按用途整理文档、图片和媒体附件及链接：成功写入／修改及已保存变更中的文档或附件属于「任务产物」；输入附件、显式引用、已读取文档和参考网页属于「任务资源」。源码、配置、代码笔记本和目录不列入这两组，文件过滤在有界列表计数之前完成，代码变更仍在变更概览查看。文件与网页共用紧凑的行布局，长标题和路径单行省略，悬停保留完整内容；网页优先使用站点 favicon，缺失时使用链接图标。有标题时显示标题及次要地址，没有标题时只显示一行简洁地址，不重复域名；标题复用对话链接名或内置浏览器已读取的真实标题，不为整理摘要读取网页正文。同一文件确认成为产物后不再重复列为资源；仅凭提到一个链接不推断它是发布产物。点击文件先解析真实路径，项目外选择仅授权所点文件，不自动授权父目录。子智能体详情在过程与结果之前提供可展开的「任务指令」，只显示已保存的原始传入 prompt，缺失时不使用任务标题补造。
-
-子智能体列表与任务摘要共用两行布局：第一行是任务展示名称，第二行是「Agent 类型 · 状态」，仅运行中追加当前工具；完成、暂停、失败、停止及状态待确认时不展示最后调用的工具。类型使用次级文字，不增加标签底色；长类型单行省略，悬停显示完整原始名称。类型仅采用原生明确上报的角色，缺失时省略，不从任务名、工具名或运行方式推断。
-
-消息排队由执行主机的 Server 保存和调度。任务执行中仍可输入，主按钮在有内容时显示「加入队列」，同时保留独立的停止按钮；输入为空时保留原停止入口。待发送列表位于输入框上方，显示待发条数和单行摘要，可编辑或移除单条消息。编辑保留附件引用，操作使用服务端版本号，消息开始执行后不允许修改。只有收到服务端接收确认才清空草稿；响应丢失时保留草稿和原请求 ID，不自动重发。停止／关闭／异常重启后保留队列并显示暂停原因，用户明确点击「继续排队」才恢复；移除待发送消息不停止当前执行。隐藏页面停止读取，连接失败保留已有列表并禁用操作。队列样式复用输入区底色、小号 UI 字体、公共图标按钮和轻量焦点，不新增独立明亮背景。
-
-待发送列表有多条消息时，左侧显示排序手柄。拖动时用插入线表示目标位置，移出列表或按 Escape 取消；手柄聚焦后可用上下方向键排序，确认后保留键盘焦点。顺序经 Server 确认后更新，已开始执行的消息不参与排序；编辑中、断线或操作待确认时禁用排序。
-
-待发送消息的行尾依次为发送箭头、删除和更多操作。箭头只交给 Agent，不主动中断；更多菜单提供「编辑消息」与「停止当前并发送」。编辑先取出队列并合并到输入框，保留已有草稿和引用；再次发送排到末尾。已交付不等于已执行，对话内保留交付记录，处理状态不明时不自动重发。
-
-点击发送后，所点箭头显示处理中状态并防止重复点击，队列旁显示「正在交给 Agent…」；请求确认后提示已交付、等待处理，失败则就地说明未发送及原因。运行状态更新不清除操作反馈，切换会话不继承旧操作结果。Traex 在原生 turn 已就绪时可于等待响应、思考、回复或审批期间接收补充消息，不把普通发送变成停止任务；原生明确拒绝时，消息以新版本退回暂停的队列，当前任务继续运行。
-
-待发送列表顶部不提供「全部删除」操作，删除仅作用于所选单条消息。队列两侧内缩 12px，底部藏在输入框的顶部圆角后方；输入框保持完整圆角与边框，形成前后叠放的轮廓。队列使用略深的同系背景，正常排队时直接展示消息行，不重复显示数量标题；暂停时保留数量、原因和继续操作。
-
-文件与 Skill 不增加「项目外」标记或预览授权说明，路径信息用于定位资源。排队消息拖拽在松手时采用最新列表，源消息或目标消息已离开队列时取消本次操作；更多菜单通过 Tab 关闭时，焦点从所在行继续移动。
-
-## 技能管理
-
-主页侧栏在「新任务」下方提供同级「技能」菜单，点击后在主内容区显示独立技能管理页，保留侧栏和既有对话／工作区状态；技能不放在设置分类中。返回对话、新任务或点击已有对话可退出技能页，页面提供收起侧栏后的展开入口。
-技能页提供搜索、当前主机选择、刷新和添加；主机切换独立于对话选择。
-管理范围为所选主机的全局技能，分类仅有平台内置／系统；不提供项目分类、项目选择或试用项目。当前对话的项目变化不影响技能页。
-「已安装」和来源分类使用双列轻量列表，每组默认显示六项，可展开和收起；窄窗口改为单列。详情复用 Modal，展示来源、真实状态、描述和只读 Markdown；不自动加载正文内的外部图片或执行命令。
-详情主操作在未安装时为「安装」，已启用或已禁用时显示不可重复点击的「已安装」；启停开关使用 switch 语义，已安装技能提供卸载操作。全局目录移动以及卸载前确认主机、路径及影响，处理期间禁用重复操作和导航。
-已卸载技能留在来源分类中，支持安装恢复；添加目录固定安装到当前主机的 `~/.agents/skills`。异常保留原因和手动刷新核对，切换主机或隐藏页面后丢弃迟到结果。
-
-技能页工具栏仅保留一个「添加」下拉按钮，菜单右对齐，依次提供「创建技能」和「导入技能」，支持方向键、Escape 和点击外部关闭。导入使用可点击的文件／文件夹选择器和拖放区，支持 SKILL.md 或完整技能文件夹，选择后展示文件清单并确认安装；不要求用户手输绝对路径。本机文件可传输到所选 SSH 主机，说明显示实际目标主机。选择阶段不安装，失败保留原因，取消后焦点返回「添加」。创建技能进入所选主机的新任务草稿，显示可移除的 Skill Creator 标签；保留未发送文字，填写需求并发送后才执行。所选主机尚无任务项目时，草稿提供「选择工作目录」入口，用户选择后再发送，不自动创建空项目或任务。创建目标为全局技能目录，不提供项目级技能管理。
-
-## 会话划词注释
-
-主对话和侧边聊天的回复文字支持划词注释：选中文字后，在附近的轻量胶囊浮层选择「添加注释」，在胶囊输入条中填写可选评论或直接提交。
-评论为选填项；单条评论可用 Enter 或 ⌘ / Ctrl + Enter 提交，Shift + Enter 换行，输入法组合输入确认不触发提交。
-编辑器复用 Modal 的焦点约束；Escape 和点击外部关闭编辑器并丢弃本次未保存编辑。浮层优先显示在选区上方，空间不足时放在下方，尺寸受窗口约束。
-已保存的草稿注释在原文处高亮并在选区右上角显示蓝色气泡编号角标，可从角标重新编辑或删除。重复文本按消息与精确位置绑定，找不到原位置时仍保留原文快照，不猜测另一处相同文字。
-有注释时在消息右侧预留角标留白，窄主聊和侧聊不向滚动区外延伸。选中链接文字只拦截当次拖选释放的点击；已有选区不影响后续复制、文件打开、图片操作或键盘激活。关闭编辑器后优先恢复原编号焦点；侧边追问保留侧聊的焦点。
-
-输入框展示「N 条注释」胶囊标签，点击展开每条所选文本和可选评论（空评论不展示空白评论标题），可编辑、逐条删除或移除全部。
-可以只发送注释，也可以与正文、附件一起发送；Agent 原生命令不能混入注释。运行中的主聊仍走消息队列，取回编辑时保留注释和附件。
-成功接收后才清除对应版本的草稿；失败或断线保留，切换会话不串用注释。草稿只在本次应用内存中保存。
-已发送消息中的注释保持只读，通过标签查看，不展开内部序列化数据。最多 20 条，原文 8,000 字符、评论 4,000 字符，并限制总消息大小。
-侧边追问可用时，选区浮层同时提供「在侧边聊天中提问」，沿用已有侧聊草稿入口。
-
-## 侧边聊天
-
-在已开始的 Claude Code、Codex 或 Traex 主会话里，从右侧工作区的空白页或「添加标签」菜单打开「侧边聊天」。
-输入 `/side 问题` 或 `/btw 问题` 会将问题放进侧边聊天草稿。已完成回复旁的「在侧边聊天中追问」
-会把选中文字作为可展开、可移除的文本片段添加到侧边聊天输入框，未选中文字时引用整条回复。
-
-侧边聊天复用主聊的输入控件，支持附件、文件引用、模型、思考强度和权限模式；权限选择与主会话对齐，默认沿用主会话权限（未指定时为「跟随 Agent」，连接不支持该选项的旧版远程主机时自动回退为只读）。侧边聊天与主聊共用工作目录。
-未发送的模型、思考强度和权限选择在本次 App 运行内按主机、主会话和侧聊分别保留；切换主会话再返回时，与草稿一起恢复。关闭侧聊标签后清除此未提交选择。
-项目「关闭全部对话」包含侧边聊天，运行中的侧聊参与关闭确认和数量统计。
-
-侧边聊天右上角的「历史」和主聊的「任务概览」
-都可打开当前主聊的侧边聊天记录。每条记录单行显示，标题过长时省略，悬停可看完整标题，右侧显示创建时间和执行状态。
-记录较多时，可在列表底部选择「查看更早记录」。
-首次发送前，侧边聊天标签只承载本地草稿。首次发送时才创建会话，从主会话此时已保存的原生上下文
-分支，并保存独立的问答记录。首轮运行期间标签保持显示「侧边聊天」（多标签时对未命名标签编号），首轮完成后自动同步生成的标题（未生成时回退问题前缀）；已加载记录与阅读位置在本次应用运行内按主机与侧聊暂存，仅增量拉取新消息，向上回看时在输入框上方提供「回到最新」。侧边聊天保持轻量直接发送，不设持久化待发送队列。关闭标签会静默停止本地会话，正常完成的侧聊不常驻展示后台写入确认横幅；仅当活跃可写侧聊被中断，或主对话撤销因该侧聊写入结束时间待确认而被保护性拦截时，打开对应侧聊会显示「确认后台写入已结束」，确认前已发生写入重叠的主对话轮次仍受撤销保护。
-如果原生会话的关闭本身待确认，先在执行主机核对进程和后台任务，再选择「核对原生会话关闭」。
-主会话的入口在「当前对话操作」菜单，侧边聊天的入口在输入框上方。
-关闭最后一个工作区标签后，右侧工作区自动收起，主对话占满剩余区域。
+- **Embedded Browser**: Uses `16px` site favicons and a unified address bar + **Site Info** (`站点信息`) popover (connection/certificate details and scoped Cookie/site-data clearing with confirmation, preserving the live WebView frame underneath overlays). The `⋯` menu provides find-in-page, zoom, print/PDF, visible-viewport screenshot, downloads, history, and data clearing. Chat `http(s)` links open in the workspace browser by default (configurable in **Settings → Browser** / `设置 → 浏览器`; credentialed URLs and non-web schemes are excluded).
+- **Session Titles & `/model` · `/effort`**: Titles follow native session titles (falling back to the first message) and synchronize manual renames without starting or stopping turns. `/model` and `/effort` open the composer pickers directly without dispatching a turn.
+- **Persistent Message Queue**: Managed on the execution host (`加入队列` while running, tucked `12px` inset behind the composer's top corners), supporting drag/`ArrowUp`/`ArrowDown` reordering, single-item delete, take-back edit, live handoff (`正在交给 Agent…` where supported, e.g. Traex), or stop-and-send, pausing explicitly on stop/failure/restart until the user clicks **Resume Queue** (`继续排队`).
+- **Skills Management (`技能`)**: Top-level sidebar entry opening a host-independent global skills page (`~/.agents/skills`, platform/system scopes, two-column `6`-item collapsible groups, read-only Markdown modal preview, enable/disable switch, confirmed uninstall, and `+ 添加` menu for `Skill Creator` draft launch or drag-and-drop local/SSH skill folder import).
+- **Inline Session Annotations**: Selecting assistant prose in main or side chats offers **Add Annotation** (`添加注释`, optional comment, `Enter` or `⌘/Ctrl+Enter` to save, numbered blue speech-bubble badges with exact quote validation, up to `20` annotations / `8,000`-char quotes / `4,000`-char comments, incompatible with native slash commands).
+- **Side Chats (`/side`, `/btw`)**: Available on started Claude Code, Codex, or Traex sessions via the workspace launcher, `/side` / `/btw`, or reply selection **Ask in Side Chat** (`在侧边聊天中追问`). Side chats share the parent working directory, fork from the parent's saved native context on first send (without a persistent queue), auto-generate a title after their first completed turn, cache bounded transcripts/scroll positions per App run, and surface **Confirm Background Writes Ended** (`确认后台写入已结束`) only when an interrupted writable side chat fences parent `UndoTurnChanges`. Closing the last workspace tab collapses the right pane automatically.

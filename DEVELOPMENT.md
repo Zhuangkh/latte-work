@@ -14,7 +14,9 @@ finish with project-owned ad-hoc signing and strict bundle verification. The CLI
 
 `make test-unit` runs Rust crate-local and frontend reducer tests.
 `make test-e2e` runs the final server binary through its real socket bridge with
-a deterministic Claude CLI fixture. `make test-doc` runs Rust documentation
+a deterministic Claude CLI fixture (when running inside an OpenCode ACP session whose
+inherited `OPENCODE_CONFIG_CONTENT` points at a live socket plugin, isolate the gate
+with `env -u OPENCODE_CONFIG_CONTENT make ci`). `make test-doc` runs Rust documentation
 tests. On macOS, `make test-native` compiles and runs the standalone WebKit
 site-data boundary and localhost favicon transport harnesses. They use a disposable
 cookie store and loopback HTTP fixture, without browsing, login state or model calls.
@@ -1274,8 +1276,6 @@ creating a new history visit. A failed or lost clear response is not replayed;
 the UI requires a fresh read. Other domains and the workbench data store are
 preserved. `python3 scripts/test-site-data.py` exercises this implementation against
 a real ephemeral WebKit cookie store without browsing or using a user profile.
-Native UI checks and the data-store test are recorded separately in
-`docs/validation/browser-site-info-2026-10-16.md`.
 
 ## Composer predictions
 
@@ -1744,8 +1744,7 @@ and metadata-only probe limits are independent and unchanged.
 Unterminated or extremely large native records can still exhaust host memory
 before decoding. The absence of a per-record cap is an explicit product constraint;
 public paging is not an ingestion memory bound. Bounded-memory streaming or an
-isolated decoder remains separate work. The sixth-review dispositions are recorded
-in `docs/validation/pr18-review-six-disposition.md`.
+isolated decoder remains separate work.
 Completion-only assistant items share the bounded per-turn text deduplication set.
 A completion that precedes both forms of start evidence is buffered (at most 32
 turn IDs) and applied only after the start response/notification confirms its ID.

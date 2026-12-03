@@ -1,79 +1,89 @@
 # Continue
 
-A small desktop workspace for coding agents, with local and SSH projects.
+> Orchestrate coding agents across local and SSH machines — review per-turn diffs, branch side chats, and sleep your laptop or drop Wi-Fi without stopping remote work.
 
-**Tauri 2 · React · Rust**. Integrates installed **Claude Code**, **Traex**, **Codex**,
-**OpenCode 2.x**, and **Cursor Agent** CLIs through native protocols and session history.
+Continue is a desktop workbench (**Tauri 2 · React · Rust**) paired with a standalone, GUI-free host daemon (`latte-continue-server`). Instead of reimplementing agent loops behind a wrapper API, it supervises your installed **Claude Code**, **Codex**, **Traex**, **OpenCode 2.x**, and **Cursor Agent** CLIs over their native protocols with durable SQLite event history.
 
-## Start
+## Why Continue
 
-```sh
-make setup
-make dev
-```
+- **Detachable Local & SSH Execution** — Local projects and remote Linux/macOS machines speak the exact same line-framed protocol. Remote hosts need only OpenSSH and a single `latte-continue-server` binary with zero public TCP ports. Closing the macOS window (`⌘W`) hides the UI, and laptop sleep or Wi-Fi drops leave running host turns and PTY shells intact — whereas explicitly quitting the app (`⌘Q`) sends close requests to clean up the local and remote sessions and terminals owned by Continue.
+- **Native Agents, Uncompromised** — Drive multiple concurrent sessions across five native CLIs. Queue follow-up prompts while a turn is busy, highlight assistant text to attach inline annotations, inspect live subagents (`/agents`), or fork a **Side Chat** (`/side`, `/btw`) from the current context without polluting the main transcript.
+- **Turn-Scoped Code Review** — Every admitted turn captures a pre-request worktree baseline (even in non-Git directories) for per-turn diff inspection and latest-turn undo, alongside read-only Git review across single repositories, initialized submodules, nested repositories, and linked worktrees.
+- **Centralized Models, Host-Isolated Skills** — Maintain Anthropic and OpenAI-compatible Providers and per-agent `ENV` overrides once on the desktop; each turn receives an isolated launch snapshot without writing credentials to remote Provider catalogs or SQLite logs (Claude Code App Provider runs use an owner-only temporary settings file cleaned up on normal exit). Manage and import global agent skills independently per host.
 
-Install and sign in to the selected CLI (`claude`, `traex`, `codex`, `opencode`, or
-`cursor-agent`) on each execution host, or bind a compatible App Provider before
-sending a task. OpenCode supports the App Provider and native host configuration.
-Cursor uses its native account and configuration, not App Providers.
-Create a project, select this computer or an SSH host, and choose its folder
-(local system picker or remote directory browser). Then create a task and send
-a prompt. You can also enter an absolute path. File
-inspection and Git changes are available in the collapsible right panel.
+## Architecture
 
-The desktop automatically starts the bundled local server. Every connection to
-the same host user shares **one server instance**. That server manages all
-projects and multiple independent agent processes. Closing the desktop does not
-stop host tasks. The same server binary and protocol are used over SSH.
+![Continue System Architecture](docs/assets/continue-architecture.png)
 
-## Version 0.1
+The React frontend never spawns processes or executes shell commands. Every host user runs at most one lock-guarded `latte-continue-server` instance (`~/.latte/continue/data`), which owns process-group supervision, request deduplication, worktree snapshots, and incremental history replay.
 
-- Local/SSH host connections and persistent project registration.
-- Three resizable columns, project/session navigation, streaming Markdown.
-- Native Agent tool events, explicit permission responses, cancellation and resume.
-- SQLite event replay, request deduplication, reconnect, interrupted-state recovery.
-- Read-only text files and staged/unstaged Git diff, with bounded output.
-- macOS desktop bundle; headless server for macOS/Linux.
+## Supported Agents
 
-The UI displays permission requests made by the selected Agent; its existing allow
-rules still apply. Register only projects you trust: Agents load project configuration. The app does not bypass CLI permissions or manage login.
+| Agent | Transport | App Provider Protocols | Side Chat | Queue | Subagents |
+| --- | --- | --- | :---: | :---: | :---: |
+| **Claude Code** (`claude`) | Persistent stdio | Anthropic Messages (`200K` / `1M`) | ✓ | ✓ | ✓ |
+| **Codex** (`codex`) | Persistent app-server | OpenAI Responses | ✓ | ✓ | — |
+| **Traex** (`traex`) | Persistent app-server | Anthropic · OpenAI Chat & Responses | ✓ | ✓ | — |
+| **OpenCode 2.x** (`opencode`) | Persistent ACP | Anthropic · OpenAI Chat & Responses | — | ✓ | ✓ |
+| **Cursor Agent** (`cursor-agent`) | Per-turn `--resume` | Native CLI login only | — | ✓ | — |
 
-## Build and verify
+When no App Provider is bound to an agent on a given host, Continue uses that host's native CLI login and configuration. Executable paths can be overridden on the host via `LATTE_WORK_{CLAUDE,CODEX,OPENCODE,CURSOR}`. Codex sessions also support isolated next-turn input suggestions (`Tab` to insert).
+
+## Quick Start
+
+### Requirements
+
+- **Desktop (macOS)**: Rust `1.97+`, Node.js `22+`, macOS Command Line Tools (`actionlint` and `ShellCheck` are additionally required for `make ci`).
+- **Execution Host (macOS or Linux)**: At least one supported Agent CLI installed on `PATH`.
+
+### Run Locally
 
 ```sh
-make ci           # formatting, Clippy, tests, frontend build, docs
-make build        # debug .app and server
-make package      # release .app (no Developer ID signing) and server
-make cache-info   # Cargo output path and optional sccache statistics
+make setup        # install locked frontend dependencies
+make dev          # launch the native macOS app with the bundled local server
 ```
 
-See [development](DEVELOPMENT.md), [architecture](docs/architecture.md),
-[SSH setup](docs/remote.md), [UI design system](DESIGN.md) ([workflow details](docs/design-system.md)), and
-[verification](docs/verification.md).
+To build distributable artifacts or run the full local verification gate:
 
-Not included in v0.1: integrated terminal, file editing, automatic remote binary
-installation, auto-updater, signing/notarization,
-Windows support, or guaranteed continuation after a host daemon crashes.
+```sh
+make package      # ad-hoc signed release .app, standalone server, and verified macOS DMG
+make ci           # formatting, generated types, Clippy, unit/E2E/native tests, web build, rustdoc
+```
 
-模型服务在「设置 → Provider」统一管理，支持 Anthropic Messages、
-OpenAI Chat Completions、OpenAI Responses 配置。在「设置 → 连接与 Agent」中关联兼容的
-Provider。OpenCode 和 Traex 支持三种协议。Claude Code 接受 Anthropic Messages，Codex 接受 OpenAI Responses。
-`LATTE_WORK_CODEX` 和 `LATTE_WORK_OPENCODE` 分别可指定对应的 CLI 路径。
-OpenCode 通过 [OpenCode 2.x ACP](https://opencode.ai/docs/cli/acp/) 运行会话，并读取执行主机的原生配置。
-详见 [Provider 与 Agent 配置](docs/providers.md)。
+### Connect a Remote SSH Host
 
-Cursor Agent 通过执行主机上的 `cursor-agent`（或 `agent`）运行，`LATTE_WORK_CURSOR`
-可指定 CLI 路径。每轮独立启动，后续输入用已确认的原生 session ID 续聊；打开历史任务
-只准备 Host，不发送提示词、不伪造「已打开」。支持原生模型选择与 CLI 已声明的只读模式，
-不提供 App 审批、即时发送、独立 Effort、App Provider 或子智能体历史。
-默认遵循 Cursor 配置，不自动添加 `--force`、`--trust` 或批准 MCP；默认权限不等于只读。
-详见 [Cursor Agent 契约与验证](docs/cursor-agent.md)。
+Build and install the matching `latte-continue-server` revision on the remote Linux or macOS machine, verify host-key trust once in your terminal, and add the host in **Settings → SSH**:
 
-Provider 可配置默认模型和多个可选模型。在输入框底部选择本轮模型，下一次发送时生效；
-会话记住已提交的选择，不影响其他会话。远程项目使用远端已同步的模型列表。
+```sh
+cargo build --release -p latte-work-server --locked
+install -m 755 target/release/latte-continue-server "$HOME/.local/bin/latte-continue-server"
+```
 
-支持智能输入建议的 Agent 完成一轮对话后，空输入框可显示灰色的下一条消息建议。
-按 Tab 仅插入可编辑草稿，不会自动发送；Escape 取消当前建议。不支持此能力的
-Agent 或旧版主机继续使用原有占位提示与欢迎建议。目前仅 Codex 启用智能生成；
-Claude Code（包括 App Provider 模式）、Traex 和 OpenCode 保留默认提示。
-建议状态随正常会话轮询返回，不额外占用主机读取通道。
+The desktop's OpenSSH `connect` bridge starts the remote daemon on demand. See [SSH host setup](docs/remote.md) for key, password (`SSH_ASKPASS`), and custom-PATH configurations.
+
+## Safety & Durability Guarantees
+
+- **No Silent Prompt Replay** — Requests are persisted with an idempotent ID and configuration digest before spawning. Transport drops never auto-replay prompts.
+- **Explicit Crash Semantics** — If a host daemon crashes or restarts mid-turn, affected sessions transition to `Unknown` rather than inferring `Completed`, requiring explicit reconciliation before continuing.
+- **Single-Use Scoped Approvals** — Native permission requests map to fresh, single-use IDs bound to the exact tool input. Continue surfaces CLI permission prompts without bypassing configured CLI rules; register only projects you trust.
+- **Scoped Credential Delivery** — SSH passwords live strictly in desktop process memory for the current run. App Provider secrets are never written to `hosts.json`, remote Provider catalogs, request ledgers, or SQLite event logs: Codex, Traex, and OpenCode receive secrets in dedicated child environment variables, while Claude Code uses an owner-only temporary settings file on the execution host that is removed on normal exit (an abrupt `SIGKILL` of the daemon can leave that temporary file behind).
+
+*Scope note (`v0.1`)*: Continue validates the desktop app on macOS and the headless host server on macOS and Linux. Built-in code editing, automatic remote server binary deployment, desktop auto-update, Apple Developer ID notarization, and Windows runtime support are outside `v0.1`.
+
+## Workspace
+
+| Path | Responsibility |
+| --- | --- |
+| `crates/latte-work-protocol` | Versioned serde wire types, lifecycle handshakes, and TypeScript contract generation |
+| `crates/latte-work-client` | Bounded line-framed client transport over local Unix sockets and OpenSSH bridges |
+| `crates/latte-work-config` | App-owned Provider catalog, per-host bindings, and environment variable validation |
+| `crates/latte-work-server` | Singleton `latte-continue-server` daemon: SQLite/WAL store, agent adapters, snapshots, Git review, PTYs, and skills |
+| `apps/desktop` | Tauri 2 native shell and React/TypeScript workbench (`src/ui/` design system, OKLCH themes, files/diff/terminal/browser panes) |
+
+## Documentation
+
+- **Guides & Configuration** — [SSH Host Setup](docs/remote.md) · [Providers & Agent ENV](docs/providers.md) · [Cursor Agent Contract](docs/cursor-agent.md) · [Theme JSON Format](docs/themes.md)
+- **Architecture & Design** — [System Architecture](docs/architecture.md) · [UI Design System](DESIGN.md) · [Workbench Interaction Rules](docs/design-system.md) · [Context Management RFC](docs/context-management.md)
+- **Contributing** — [Development & Verification Guide](DEVELOPMENT.md) · [Agent & Contributor Rules](AGENTS.md)
+
+Licensed under the [Apache License 2.0](LICENSE).
