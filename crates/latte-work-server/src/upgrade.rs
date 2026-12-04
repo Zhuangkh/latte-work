@@ -427,15 +427,19 @@ async fn close_owned(service: &Service, owner_id: &str, resources: Vec<Resource>
                             .scope_confirmed(&crate::agents::codex_jobs::JobScope::session(id))
                     {
                         crate::runtime::close(&service.database, &service.runs, id, false).await?;
-                    } else {
-                        // An actor can be gone while its native close is still unknown.
-                        db(&service.database, |store| {
-                            if let Some(reason) = store.unconfirmed_agent_close(id)? {
-                                bail!(reason);
-                            }
-                            Ok(())
-                        })?;
                     }
+                    // An actor can be gone (or its replacement foreground session just
+                    // closed) while an earlier crash/close still has unconfirmed native
+                    // or detached background work.
+                    db(&service.database, |store| {
+                        if let Some(reason) = store.unconfirmed_agent_close(id)? {
+                            bail!(reason);
+                        }
+                        if let Some(reason) = store.unconfirmed_background_write(id)? {
+                            bail!(reason);
+                        }
+                        Ok(())
+                    })?;
                 }
                 Resource::Terminal(id) => {
                     service

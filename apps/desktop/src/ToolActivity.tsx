@@ -22,6 +22,7 @@ import {
   type ToolActivity,
 } from "./activity";
 import { renderAnsiJson, renderAnsiOutput, renderAnsiText } from "./ansi";
+import { CodeSyntax } from "./CodeSyntax";
 import { parseFullJsonContent, streamEventContent } from "./eventContent";
 import type { ContentEncoding, JsonValue } from "./protocol";
 import { Badge, Button, DiffStat } from "./ui";
@@ -246,7 +247,9 @@ export function FullToolOutput({
 
 interface DiffLine {
   kind: "add" | "del" | "ctx" | "sep";
-  lineNo?: number;
+  oldLineNo?: number;
+  newLineNo?: number;
+  hunkHeader?: string;
   text: string;
 }
 
@@ -267,7 +270,7 @@ function buildEditPreviewLines(
 
   const raw: DiffLine[] = [];
   let approximate = false;
-  const pushHunk = (oldStr: string, newStr: string) => {
+  const pushHunk = (oldStr: string, newStr: string, hunkIndex = 0) => {
     const { ops, approximate: hunkApprox } = diffStringLines(oldStr, newStr);
     if (hunkApprox) approximate = true;
     const keep = new Uint8Array(ops.length);
@@ -285,21 +288,86 @@ function buildEditPreviewLines(
       if (!keep[i] && keep[i - 1] && keep[i + 1]) keep[i] = 1;
     }
 
-    let skipping = false;
-    for (let i = 0; i < ops.length; i++) {
+    let lastOld = 0;
+    let lastNew = 0;
+    let i = 0;
+    let skippedBefore = hunkIndex > 0;
+    while (i < ops.length) {
       if (!keep[i]) {
-        skipping = true;
+        const op = ops[i];
+        if (op.kind === "equal") {
+          lastOld = op.oldLineNo;
+          lastNew = op.newLineNo;
+        } else if (op.kind === "del") {
+          lastOld = op.lineNo;
+        } else {
+          lastNew = op.lineNo;
+        }
+        skippedBefore = true;
+        i++;
         continue;
       }
-      if (skipping && raw.length > 0 && raw.at(-1)?.kind !== "sep") {
-        raw.push({ kind: "sep", text: "⋯" });
+      const spanStart = i;
+      while (i < ops.length && keep[i]) i++;
+      const spanEnd = i;
+
+      let oldStart: number | undefined;
+      let newStart: number | undefined;
+      let oldCount = 0;
+      let newCount = 0;
+      for (let j = spanStart; j < spanEnd; j++) {
+        const op = ops[j];
+        if (op.kind === "equal") {
+          if (oldStart === undefined) oldStart = op.oldLineNo;
+          if (newStart === undefined) newStart = op.newLineNo;
+          oldCount++;
+          newCount++;
+          lastOld = op.oldLineNo;
+          lastNew = op.newLineNo;
+        } else if (op.kind === "del") {
+          if (oldStart === undefined) oldStart = op.lineNo;
+          oldCount++;
+          lastOld = op.lineNo;
+        } else {
+          if (newStart === undefined) newStart = op.lineNo;
+          newCount++;
+          lastNew = op.lineNo;
+        }
       }
-      skipping = false;
-      const op = ops[i];
-      if (op.kind === "equal") {
-        raw.push({ kind: "ctx", lineNo: op.newLineNo, text: op.text });
-      } else {
-        raw.push({ kind: op.kind, lineNo: op.lineNo, text: op.text });
+
+      if (skippedBefore && raw.length > 0 && raw.at(-1)?.kind !== "sep") {
+        const resolvedOldStart = oldStart ?? (oldCount === 0 ? lastOld : 1);
+        const resolvedNewStart = newStart ?? (newCount === 0 ? lastNew : 1);
+        raw.push({
+          kind: "sep",
+          text: "⋯",
+          hunkHeader: `@@ -${resolvedOldStart},${oldCount} +${resolvedNewStart},${newCount} @@`,
+        });
+      }
+      skippedBefore = false;
+
+      for (let j = spanStart; j < spanEnd; j++) {
+        const op = ops[j];
+        if (op.kind === "equal") {
+          raw.push({
+            kind: "ctx",
+            oldLineNo: op.oldLineNo,
+            newLineNo: op.newLineNo,
+            text: op.text,
+          });
+        } else if (op.kind === "del") {
+          raw.push({
+            kind: "del",
+            oldLineNo: op.lineNo,
+            text: op.text,
+          });
+        } else {
+          raw.push({
+            kind: "add",
+            newLineNo: op.lineNo,
+            text: op.text,
+          });
+        }
       }
     }
   };
@@ -307,7 +375,7 @@ function buildEditPreviewLines(
   if (kind === "write" && typeof input.content === "string") {
     const lines = input.content ? input.content.split("\n") : [];
     lines.forEach((text, index) =>
-      raw.push({ kind: "add", lineNo: index + 1, text }),
+      raw.push({ kind: "add", newLineNo: index + 1, text }),
     );
   } else if (kind === "edit") {
     const oldStr = typeof input.old_string === "string" ? input.old_string : "";
@@ -317,10 +385,10 @@ function buildEditPreviewLines(
   } else if (kind === "multiedit" && Array.isArray(input.edits)) {
     input.edits.forEach((entry, idx) => {
       if (entry && typeof entry === "object" && !Array.isArray(entry)) {
-        if (idx > 0 && raw.length > 0) raw.push({ kind: "sep", text: "⋯" });
         pushHunk(
           typeof entry.old_string === "string" ? entry.old_string : "",
           typeof entry.new_string === "string" ? entry.new_string : "",
+          idx,
         );
       }
     });
@@ -595,14 +663,42 @@ export function ToolDetailBody({
             {preview.lines.map((line, idx) =>
               line.kind === "sep" ? (
                 <div key={idx} className="activity-diff-sep">
-                  {line.text}
+                  <span className="activity-diff-sep-gutter" aria-hidden="true">
+                    {line.text}
+                  </span>
+                  {line.hunkHeader && (
+                    <span className="activity-diff-sep-code" aria-hidden="true">
+                      {line.hunkHeader}
+                    </span>
+                  )}
                 </div>
               ) : (
                 <div key={idx} className={`activity-diff-line is-${line.kind}`}>
-                  <span className="activity-diff-gutter" aria-hidden="true">
-                    {line.lineNo ?? ""}
+                  <span
+                    className="activity-diff-gutter activity-diff-gutter--old"
+                    aria-hidden="true"
+                  >
+                    {line.oldLineNo ?? ""}
                   </span>
-                  <span className="activity-diff-code">{line.text || " "}</span>
+                  <span
+                    className="activity-diff-gutter activity-diff-gutter--new"
+                    aria-hidden="true"
+                  >
+                    {line.newLineNo ?? ""}
+                  </span>
+                  <span className="activity-diff-sign" aria-hidden="true">
+                    {line.kind === "add"
+                      ? "+"
+                      : line.kind === "del"
+                        ? "-"
+                        : " "}
+                  </span>
+                  <span className="activity-diff-code">
+                    <CodeSyntax
+                      text={line.text || " "}
+                      path={idx < 200 ? filePath : undefined}
+                    />
+                  </span>
                 </div>
               ),
             )}

@@ -229,6 +229,7 @@ async fn native_environment_history_and_titles_remain_redacted_after_restart() {
         &mut client,
         Request::Subagents {
             session_id: id.clone(),
+            offset: None,
         },
     )
     .await
@@ -404,6 +405,7 @@ async fn short_environment_values_preserve_confirmed_stream_reports_without_expo
                 &mut client,
                 Request::Subagents {
                     session_id: id.clone(),
+                    offset: None,
                 },
             )
             .await

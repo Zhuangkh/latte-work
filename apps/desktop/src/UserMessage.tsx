@@ -1,5 +1,10 @@
 import { ImageGalleryBoundary } from "./ImageGallery";
-import { CopyButton } from "./MessageContent";
+import {
+  CopyButton,
+  UserInlineReferenceChip,
+  UserMessageMarkdown,
+  hasUserMessageMarkdown,
+} from "./MessageContent";
 import { MessageTimestamp } from "./MessageTimestamp";
 import { useMemo } from "react";
 import { FileText, Folder } from "lucide-react";
@@ -28,13 +33,26 @@ export function UserMessage({
   active?: boolean;
 }) {
   const content = useMemo(() => userMessageContent(text), [text]);
+  const { inlineReferences, blockReferences } = useMemo(() => {
+    const inline = content.references.filter(
+      (ref) => ref.inlineOffset !== undefined && !ref.attachmentKind,
+    );
+    const block = content.references.filter(
+      (ref) => ref.inlineOffset === undefined || !!ref.attachmentKind,
+    );
+    return { inlineReferences: inline, blockReferences: block };
+  }, [content.references]);
+  const renderRich = useMemo(
+    () => inlineReferences.length > 0 || hasUserMessageMarkdown(content.text),
+    [content.text, inlineReferences.length],
+  );
   return (
     <ImageGalleryBoundary>
       <div className="user-message-group">
         <AnnotationSummary entries={content.annotations} active={active} />
-        {content.references.length > 0 && (
+        {blockReferences.length > 0 && (
           <div className="user-message-attachments" aria-label="消息附件">
-            {content.references.map((reference, index) =>
+            {blockReferences.map((reference, index) =>
               !reference.directory && referenceKind(reference) === "image" ? (
                 <AttachmentImage
                   key={`${reference.path}:${index}`}
@@ -64,7 +82,42 @@ export function UserMessage({
             )}
           </div>
         )}
-        {content.text && <div className="user-message">{content.text}</div>}
+        {(content.text || inlineReferences.length > 0) &&
+          (renderRich ? (
+            <div className="user-message markdown user-message-markdown">
+              <UserMessageMarkdown
+                text={content.text}
+                inlineReferences={inlineReferences}
+                renderInlineReference={(reference) =>
+                  !reference.directory &&
+                  referenceKind(reference) === "image" ? (
+                    <span
+                      className="composer-inline-reference user-inline-reference"
+                      title={reference.path}
+                    >
+                      <small>引用</small>
+                      <span className="composer-inline-image">
+                        <AttachmentImage
+                          reference={reference}
+                          variant="chip"
+                          hostId={hostId}
+                          projectId={projectId}
+                          projectPath={projectPath}
+                          sessionId={sessionId}
+                          connected={connected}
+                          active={active}
+                        />
+                      </span>
+                    </span>
+                  ) : (
+                    <UserInlineReferenceChip reference={reference} />
+                  )
+                }
+              />
+            </div>
+          ) : (
+            <div className="user-message">{content.text}</div>
+          ))}
         <div className="user-message-meta">
           <MessageTimestamp at={at} label="发送时间" />
           <CopyButton text={text} label="复制消息" iconOnly />

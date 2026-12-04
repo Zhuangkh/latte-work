@@ -1,6 +1,8 @@
 import {
   forwardRef,
+  useCallback,
   useEffect,
+  useId,
   useImperativeHandle,
   useLayoutEffect,
   useRef,
@@ -10,6 +12,9 @@ import {
   type ReactNode,
 } from "react";
 import { createPortal } from "react-dom";
+import "./composerCommands.css";
+import { Badge } from "./ui";
+import type { SkillInfo } from "./protocol";
 import {
   Extension,
   type JSONContent,
@@ -341,11 +346,8 @@ const CommandPill = TiptapNode.create({
         const name = String(target.attrs.name ?? "");
         const iconKind = (target.attrs.icon ??
           "command") as CommandPillIconKind;
-        const title = String(target.attrs.title ?? "");
         dom.dataset.commandName = name;
         dom.dataset.commandIcon = iconKind;
-        dom.title =
-          title && title !== name ? `${title} (/${name})` : `/${name}`;
 
         const iconEl = createCommandSvg(iconKind);
         const textSpan = document.createElement("span");
@@ -547,6 +549,105 @@ interface Props {
   onCompositionStart: () => void;
   onCompositionEnd: (text: string, offset: number) => void;
   renderImage: (entry: ComposerReference) => ReactNode;
+  loadSkillInfo?: (name: string) => Promise<SkillInfo | null>;
+}
+
+function distinctCommandTitle(
+  name: string,
+  candidate?: string,
+): string | undefined {
+  const trimmed = candidate?.trim();
+  if (!trimmed || trimmed === name || trimmed === `/${name}`) return undefined;
+  const normalizedSlug = name
+    .replace(/[-_:]+/g, " ")
+    .trim()
+    .toLowerCase();
+  if (trimmed.toLowerCase() === normalizedSlug) return undefined;
+  return trimmed;
+}
+
+function ComposerCommandTooltip({
+  id,
+  anchor,
+  name,
+  icon,
+  meta,
+  skillInfo,
+}: {
+  id: string;
+  anchor: DOMRect;
+  name: string;
+  icon: CommandPillIconKind;
+  meta?: ComposerCommandTokenMeta;
+  skillInfo?: SkillInfo | null;
+}) {
+  const cardRef = useRef<HTMLDivElement>(null);
+  const [position, setPosition] = useState<{ left: number; top: number }>();
+
+  const humanTitle = distinctCommandTitle(name, skillInfo?.name ?? meta?.title);
+  const description =
+    skillInfo?.description?.trim() ||
+    meta?.description?.trim() ||
+    (icon === "skill" ? "此技能未提供描述" : undefined);
+  const argumentHint = meta?.argumentHint?.trim();
+
+  useLayoutEffect(() => {
+    const box = cardRef.current?.getBoundingClientRect();
+    if (!box) return;
+    const above = anchor.top - box.height - 8;
+    const below = anchor.bottom + 6;
+    setPosition({
+      left: Math.max(
+        8,
+        Math.min(
+          anchor.left + anchor.width / 2 - box.width / 2,
+          window.innerWidth - box.width - 8,
+        ),
+      ),
+      top:
+        above >= 8
+          ? above
+          : Math.max(8, Math.min(below, window.innerHeight - box.height - 8)),
+    });
+  }, [anchor, humanTitle, description, skillInfo?.directory]);
+
+  return createPortal(
+    <div
+      ref={cardRef}
+      id={id}
+      role="tooltip"
+      className="composer-command-tooltip"
+      style={{
+        left: position?.left,
+        top: position?.top,
+        visibility: position ? "visible" : "hidden",
+      }}
+    >
+      <div className="composer-command-tooltip-header">
+        <span className="composer-command-tooltip-id">
+          <span className="composer-command-tooltip-slug">{`/${name}`}</span>
+          {argumentHint && (
+            <span className="composer-command-tooltip-args">
+              {argumentHint}
+            </span>
+          )}
+        </span>
+        <Badge>{icon === "skill" ? "技能" : "命令"}</Badge>
+      </div>
+      {humanTitle && (
+        <div className="composer-command-tooltip-title">{humanTitle}</div>
+      )}
+      {description && (
+        <p className="composer-command-tooltip-desc">{description}</p>
+      )}
+      {icon === "skill" && skillInfo?.directory && (
+        <div className="composer-command-tooltip-path">
+          {skillInfo.directory}
+        </div>
+      )}
+    </div>,
+    document.body,
+  );
 }
 
 function countDocCommandPills(doc: ProseMirrorNode): number {
@@ -607,6 +708,105 @@ export const ComposerRichInput = forwardRef<InlineReferenceInputHandle, Props>(
     const shellRef = useRef<HTMLDivElement>(null);
     const propsRef = useRef(props);
     propsRef.current = props;
+    const tooltipId = useId();
+    const hoverTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+    const hoveredElRef = useRef<HTMLElement | null>(null);
+    const [hoverPending, setHoverPending] = useState(false);
+    const [hoveredCommand, setHoveredCommand] = useState<{
+      name: string;
+      icon: CommandPillIconKind;
+      anchor: DOMRect;
+    } | null>(null);
+    const [hoveredSkillInfo, setHoveredSkillInfo] = useState<{
+      name: string;
+      info: SkillInfo | null;
+    } | null>(null);
+
+    const cancelCommandHover = useCallback(() => {
+      if (hoverTimerRef.current !== null) {
+        clearTimeout(hoverTimerRef.current);
+        hoverTimerRef.current = null;
+      }
+      if (hoveredElRef.current) {
+        hoveredElRef.current.removeAttribute("aria-describedby");
+        hoveredElRef.current = null;
+      }
+      setHoverPending(false);
+      setHoveredCommand(null);
+    }, []);
+
+    const scheduleCommandHover = useCallback(
+      (pill: HTMLElement) => {
+        if (propsRef.current.autocomplete["aria-expanded"]) return;
+        const name = pill.dataset.commandName ?? "";
+        if (!name) return;
+        if (
+          hoveredElRef.current === pill &&
+          (hoverTimerRef.current || hoveredCommand)
+        ) {
+          return;
+        }
+        if (hoveredElRef.current && hoveredElRef.current !== pill) {
+          hoveredElRef.current.removeAttribute("aria-describedby");
+        }
+        if (hoverTimerRef.current !== null) clearTimeout(hoverTimerRef.current);
+        hoveredElRef.current = pill;
+        setHoveredCommand(null);
+        setHoverPending(true);
+        const icon = (pill.dataset.commandIcon ??
+          "command") as CommandPillIconKind;
+        if (icon === "skill" && propsRef.current.loadSkillInfo) {
+          void propsRef.current
+            .loadSkillInfo(name)
+            .then((info) => {
+              if (hoveredElRef.current === pill) {
+                setHoveredSkillInfo({ name, info });
+              }
+            })
+            .catch(() => undefined);
+        }
+        hoverTimerRef.current = setTimeout(() => {
+          hoverTimerRef.current = null;
+          setHoverPending(false);
+          if (
+            !pill.isConnected ||
+            hoveredElRef.current !== pill ||
+            propsRef.current.autocomplete["aria-expanded"]
+          ) {
+            return;
+          }
+          pill.setAttribute("aria-describedby", tooltipId);
+          setHoveredCommand({
+            name,
+            icon,
+            anchor: pill.getBoundingClientRect(),
+          });
+        }, 350);
+      },
+      [hoveredCommand, tooltipId],
+    );
+
+    const ariaExpanded = props.autocomplete["aria-expanded"];
+    useEffect(() => () => cancelCommandHover(), [cancelCommandHover]);
+    useEffect(() => {
+      if (props.disabled || ariaExpanded) {
+        cancelCommandHover();
+      }
+    }, [cancelCommandHover, props.disabled, ariaExpanded]);
+    useEffect(() => {
+      if (!hoveredCommand && !hoverPending) return;
+      const onKey = (event: globalThis.KeyboardEvent) => {
+        if (event.key === "Escape") cancelCommandHover();
+      };
+      window.addEventListener("keydown", onKey);
+      window.addEventListener("resize", cancelCommandHover);
+      window.addEventListener("scroll", cancelCommandHover, true);
+      return () => {
+        window.removeEventListener("keydown", onKey);
+        window.removeEventListener("resize", cancelCommandHover);
+        window.removeEventListener("scroll", cancelCommandHover, true);
+      };
+    }, [cancelCommandHover, hoverPending, hoveredCommand]);
 
     const composingRef = useRef(false);
     const syncingExternalRef = useRef(false);
@@ -1126,7 +1326,6 @@ export const ComposerRichInput = forwardRef<InlineReferenceInputHandle, Props>(
         });
     }, [props.disabled, incomingSig]);
 
-    const ariaExpanded = props.autocomplete["aria-expanded"];
     const ariaControls = props.autocomplete["aria-controls"];
     const ariaActiveDescendant = props.autocomplete["aria-activedescendant"];
 
@@ -1253,7 +1452,21 @@ export const ComposerRichInput = forwardRef<InlineReferenceInputHandle, Props>(
         <div
           ref={shellRef}
           className="composer-rich-shell"
+          onMouseOver={(event) => {
+            const target = event.target as Element | null;
+            const pill = target?.closest<HTMLElement>(
+              ".composer-command-pill[data-command-name]",
+            );
+            if (pill && shellRef.current?.contains(pill)) {
+              scheduleCommandHover(pill);
+            } else if (hoveredElRef.current) {
+              cancelCommandHover();
+            }
+          }}
+          onMouseLeave={cancelCommandHover}
+          onMouseDown={cancelCommandHover}
           onPasteCapture={(event) => {
+            cancelCommandHover();
             if (props.disabled) return;
             props.onPaste(event);
           }}
@@ -1263,6 +1476,7 @@ export const ComposerRichInput = forwardRef<InlineReferenceInputHandle, Props>(
             }
           }}
           onKeyDownCapture={(event) => {
+            cancelCommandHover();
             if (props.disabled) return;
             const target = event.target as Element | null;
             if (target?.closest("button")) return;
@@ -1402,6 +1616,7 @@ export const ComposerRichInput = forwardRef<InlineReferenceInputHandle, Props>(
             );
           }}
           onCompositionStart={() => {
+            cancelCommandHover();
             composingRef.current = true;
             props.onCompositionStart();
           }}
@@ -1461,6 +1676,20 @@ export const ComposerRichInput = forwardRef<InlineReferenceInputHandle, Props>(
         </div>
         {imageTargets.map(({ entry, target }) =>
           createPortal(props.renderImage(entry), target, entry.path),
+        )}
+        {hoveredCommand && !props.autocomplete["aria-expanded"] && (
+          <ComposerCommandTooltip
+            id={tooltipId}
+            anchor={hoveredCommand.anchor}
+            name={hoveredCommand.name}
+            icon={hoveredCommand.icon}
+            meta={props.recognizedCommands?.get(hoveredCommand.name)}
+            skillInfo={
+              hoveredSkillInfo?.name === hoveredCommand.name
+                ? hoveredSkillInfo.info
+                : undefined
+            }
+          />
         )}
       </>
     );

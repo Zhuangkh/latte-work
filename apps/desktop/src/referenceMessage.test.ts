@@ -59,6 +59,8 @@ it.each([
   '[{"path":"/x","type":"other"}]',
   '[{"path":"","type":"file"}]',
   '[{"path":"/x","type":"file","extra":"important prose"}]',
+  '[{"path":"/x","type":"file","offset":-1}]',
+  '[{"path":"/x","type":"file","offset":1.5}]',
   JSON.stringify(Array(21).fill({ path: "/x", type: "file" })),
   '[{"path":"/x","type":"file"}]\n后面的真实内容',
 ])("keeps invalid, oversized or incomplete metadata visible: %s", (raw) => {
@@ -70,4 +72,49 @@ it("does not turn arbitrary prose or file URLs into attachments", () => {
   const text =
     '图片 /private/image.png\n[{"path":"/private/image.png","type":"file"}]';
   expect(referenceMessage(text)).toEqual({ text, references: [] });
+});
+
+it("preserves inline reference offsets across outer trimming and leading chip newlines", () => {
+  const dirPrompt = referencePrompt(
+    "\n现在需要对 gemini genai stream 协议的实现做一轮真实的测试。",
+    [
+      {
+        name: "game-policy-bench",
+        path: "game-policy-bench",
+        directory: true,
+        inlineOffset: 0,
+      },
+    ],
+  );
+  expect(referenceMessage(dirPrompt)).toEqual({
+    text: "\n现在需要对 gemini genai stream 协议的实现做一轮真实的测试。",
+    references: [
+      {
+        name: "game-policy-bench",
+        path: "game-policy-bench",
+        directory: true,
+        inlineOffset: 0,
+      },
+    ],
+  });
+
+  const trimmedPrompt = referencePrompt("  1. 检查 ", [
+    {
+      name: "app.ts",
+      path: "src/app.ts",
+      directory: false,
+      inlineOffset: 8,
+    },
+  ]);
+  expect(referenceMessage(trimmedPrompt)).toEqual({
+    text: "1. 检查",
+    references: [
+      {
+        name: "app.ts",
+        path: "src/app.ts",
+        directory: false,
+        inlineOffset: 5,
+      },
+    ],
+  });
 });

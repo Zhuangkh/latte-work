@@ -149,11 +149,17 @@ it("keeps the same right tree before opening a file and after a preview fails", 
   expect(screen.getByText("从右侧目录选择文件")).toBeTruthy();
   expect(view.container.querySelector(".file-list")).toBeNull();
   fireEvent.click(await screen.findByRole("button", { name: "binary" }));
-  fireEvent.click(await screen.findByRole("button", { name: /^状态提示（/ }));
-  expect(screen.getByRole("dialog", { name: "状态提示" })).toHaveProperty(
-    "textContent",
-    expect.stringContaining("仅预览文本"),
-  );
+  const contentPane = view.container.querySelector(".workspace-file-content")!;
+  expect(
+    await within(contentPane as HTMLElement).findByText("无法预览此文件"),
+  ).toBeTruthy();
+  expect(
+    within(contentPane as HTMLElement).getByText("仅预览文本文件"),
+  ).toBeTruthy();
+  expect(
+    within(contentPane as HTMLElement).getByRole("button", { name: "重试" }),
+  ).toBeTruthy();
+  expect(screen.queryByRole("button", { name: /^状态提示（/ })).toBeNull();
   fireEvent.click(screen.getByRole("button", { name: "返回项目目录" }));
   expect(await screen.findByRole("button", { name: "binary" })).toBeTruthy();
   expect(screen.getByRole("navigation", { name: "项目文件树" })).toBe(tree);
@@ -446,9 +452,15 @@ it("keeps the Git file list available after a failed diff preview", async () => 
     ),
   );
 });
-it("withdraws a failed file preview after switching to the changes tab", async () => {
+it("shows centered missing-file state in the preview pane without pushing to StatusCenter and recovers on retry or tab switch", async () => {
+  let exists = false;
   mocks.request.mockImplementation(async (_host, req) => {
-    if (req.method === "read_file") throw new Error("Preview failed");
+    if (req.method === "read_file") {
+      if (!exists) throw new Error("No such file or directory (os error 2)");
+      return { kind: "content", text: "# Template ready", truncated: false };
+    }
+    if (req.method === "preview_source")
+      throw new Error("No such file or directory (os error 2)");
     if (req.method === "files") return { kind: "files", entries: [] };
     if (req.method === "git_info")
       return {
@@ -473,13 +485,36 @@ it("withdraws a failed file preview after switching to the changes tab", async (
       },
     };
   });
-  const view = render(<Harness tab="files" file="README.md" />);
-  fireEvent.click(await screen.findByRole("button", { name: "状态提示（1）" }));
-  expect(screen.getByText("Error: Preview failed")).toBeTruthy();
+  const view = render(
+    <Harness tab="files" file="coding5-posteval-doc-template.md" />,
+  );
+  expect(await screen.findByText("文件在本地不存在")).toBeTruthy();
+  expect(
+    screen.getByText(
+      "未在当前目录找到该文件，可能尚未创建、已被移动或已删除。",
+    ),
+  ).toBeTruthy();
+  expect(screen.queryByRole("button", { name: /^状态提示（/ })).toBeNull();
+  expect(screen.getByRole("button", { name: "状态提示" })).toBeTruthy();
+
+  exists = true;
+  fireEvent.click(screen.getByRole("button", { name: "重试" }));
+  expect(await screen.findByText("# Template ready")).toBeTruthy();
+  expect(screen.queryByText("文件在本地不存在")).toBeNull();
+
+  exists = false;
+  fireEvent.click(screen.getByRole("button", { name: "刷新" }));
+  expect(await screen.findByText("文件在本地不存在")).toBeTruthy();
+
   view.rerender(<Harness tab="diff" />);
   await screen.findByText("此范围没有变更");
-  expect(screen.queryByText("Error: Preview failed")).toBeNull();
+  expect(screen.queryByText("文件在本地不存在")).toBeNull();
   expect(screen.getByRole("button", { name: "状态提示" })).toBeTruthy();
+
+  // Rich/external preview missing files also render centered in-pane without StatusCenter alerts.
+  view.rerender(<Harness tab="files" file="docs/missing.pdf" />);
+  expect(await screen.findByText("文件在本地不存在")).toBeTruthy();
+  expect(screen.queryByRole("button", { name: /^状态提示（/ })).toBeNull();
 });
 it("does not report a clean worktree when the server cannot enumerate changes", async () => {
   mocks.request.mockRejectedValue(new Error("不支持 changes"));

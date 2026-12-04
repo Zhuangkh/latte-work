@@ -23,8 +23,7 @@ import { activityTranscript } from "./activity";
 import { ComposerAction } from "./ComposerAction";
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { MessageActionsProvider } from "./MessageContent";
-import { createExternalImageLoader } from "./externalImageLoader";
-import { loadSource } from "./sourceLoader";
+import { useSessionMessageActions } from "./useSessionMessageActions";
 import { DraftStore, useDraft, type Draft } from "./drafts";
 import { useStatusIssues } from "./statusNotices";
 import { ArrowUp, ArrowDown, Bot, Quote, X } from "lucide-react";
@@ -33,10 +32,17 @@ import type {
   Effort,
   Event,
   Session,
+  Subagent,
   TurnChanges,
 } from "./protocol";
 import type { Host } from "./api";
 import type { HostedProject } from "./projectCatalog";
+import type { SubagentsState } from "./useSubagents";
+import {
+  ComposerTaskDrawer,
+  ComposerTaskTriggers,
+  useComposerTaskDock,
+} from "./ComposerTaskDock";
 import {
   Composer,
   composerReferenceScope,
@@ -78,6 +84,8 @@ interface Props {
   openBlockingSideChat?: (sideId: string) => void | Promise<void>;
   quoteInSideChat?: (text: string) => void;
   focusRequest?: number;
+  subagents?: SubagentsState;
+  openSubagent?: (task: Subagent) => void;
   openSubagents?: () => void;
   openTurnChanges?: (changes: TurnChanges, path?: string) => void;
   openFile?: (path: string) => void;
@@ -133,6 +141,8 @@ const FOLLOW_THRESHOLD = 90;
 export function Conversation({
   composerPrediction,
   captureQueuedPredictionRetirement,
+  subagents,
+  openSubagent,
   openSubagents,
   openSideChat,
   openBlockingSideChat,
@@ -360,6 +370,14 @@ export function Conversation({
     (turnEntries.length > 1 || (hasEarlierHistory && turnEntries.length > 0));
   const [stopping, setStopping] = useState(false);
   const [inlineRefError, setInlineRefError] = useState("");
+  const messageActions = useSessionMessageActions({
+    hostId,
+    projectId,
+    projectRoot: project?.path,
+    events,
+    openFile,
+    reportError: setInlineRefError,
+  });
   const stopGeneration = useRef(0);
   const active = session && ["running", "waiting"].includes(session.status);
   const pendingQuestions = useMemo(
@@ -478,6 +496,8 @@ export function Conversation({
       height: el.scrollHeight,
     };
   }, [events, positionScope, positions]);
+  const liveTurnRef = useRef(Boolean(active || sendingInCurrentScope));
+  liveTurnRef.current = Boolean(active || sendingInCurrentScope);
   useLayoutEffect(() => {
     const el = scroller.current;
     if (!el) return;
@@ -486,7 +506,29 @@ export function Conversation({
     };
     scrollToLatest();
     if (typeof ResizeObserver === "undefined") return;
-    const observer = new ResizeObserver(scrollToLatest);
+    let prevScrollHeight = el.scrollHeight;
+    let prevClientHeight = el.clientHeight;
+    const observer = new ResizeObserver(() => {
+      const nextScrollHeight = el.scrollHeight;
+      const nextClientHeight = el.clientHeight;
+      const contentChanged = nextScrollHeight !== prevScrollHeight;
+      const viewportChanged = nextClientHeight !== prevClientHeight;
+      prevScrollHeight = nextScrollHeight;
+      prevClientHeight = nextClientHeight;
+      if (!follow.current) return;
+      // When only the scroll viewport resized while idle (e.g. Composer grew/shrank
+      // from adding or removing an annotation/quote chip), keep scrollTop anchored
+      // so the message being read or annotated does not jump.
+      if (
+        !contentChanged &&
+        viewportChanged &&
+        prevClientHeight > 0 &&
+        !liveTurnRef.current
+      ) {
+        return;
+      }
+      el.scrollTo({ top: nextScrollHeight });
+    });
     observer.observe(el);
     const content = el.querySelector(".messages, .welcome");
     if (content) observer.observe(content);
@@ -655,8 +697,6 @@ export function Conversation({
       !modelReady ||
       liveSessionState === "opening" ||
       liveSessionState === "restoring" ||
-      liveSessionState === "error" ||
-      liveSessionState === "unknown" ||
       session?.archived
     )
       return false;
@@ -733,6 +773,11 @@ export function Conversation({
     }
   }
   const hostName = hosts.find((host) => host.id === hostId)?.name ?? "主机";
+  const taskDock = useComposerTaskDock(
+    draftKey,
+    session ? subagents : undefined,
+    settingsOpen,
+  );
   useStatusIssues([
     {
       id: `connection:${hostId}`,
@@ -746,6 +791,7 @@ export function Conversation({
       error:
         session &&
         connected &&
+        !session.agent_close_pending &&
         liveSessionState &&
         ["error", "unknown"].includes(liveSessionState)
           ? agentSessionError || agentSessionLabels[liveSessionState]
@@ -888,28 +934,7 @@ export function Conversation({
                 scope={historyScope}
                 active={!settingsOpen && !preparingHistory}
               >
-                <MessageActionsProvider
-                  value={{
-                    openFile,
-                    localHost: hostId === "local",
-                    projectRoot: project?.path,
-                    readProjectFile: projectId
-                      ? (path, valid = () => true) =>
-                          loadSource(
-                            hostId,
-                            projectId,
-                            undefined,
-                            path,
-                            valid,
-                            true,
-                          )
-                      : undefined,
-                    loadExternalImage: projectId
-                      ? createExternalImageLoader(hostId, projectId)
-                      : undefined,
-                    reportError: setInlineRefError,
-                  }}
-                >
+                <MessageActionsProvider value={messageActions}>
                   <TurnTranscript
                     key={JSON.stringify([hostId, session?.id])}
                     events={events}
@@ -1061,12 +1086,9 @@ export function Conversation({
                                 !queueEditing &&
                                 !preparingHistory &&
                                 !session?.archived &&
-                                ![
-                                  "opening",
-                                  "restoring",
-                                  "error",
-                                  "unknown",
-                                ].includes(liveSessionState ?? "");
+                                !["opening", "restoring"].includes(
+                                  liveSessionState ?? "",
+                                );
                               let recoveryAction:
                                 TurnErrorRecoveryAction | undefined;
                               if (canAct) {
@@ -1190,7 +1212,15 @@ export function Conversation({
         )}
       </div>
       <div className="composer-wrap">
+        {session && (
+          <ComposerTaskDrawer
+            dock={taskDock}
+            onOpenSubagents={openSubagents}
+            onOpenSubagent={openSubagent}
+          />
+        )}
         <div className="composer-context">
+          {session && <ComposerTaskTriggers dock={taskDock} />}
           {!connected && (connecting || !connectionError) && text.trim() && (
             <WorkingStatus label="正在准备…" animated />
           )}
@@ -1359,11 +1389,25 @@ export function Conversation({
               agentId,
               projectPath,
             );
+            const restoredOffsetDelta = current.text
+              ? restored.text
+                ? current.text.length + 2
+                : current.text.length
+              : 0;
             const combined = [
               ...existing,
-              ...restored.references.filter(
-                (item) => !existing.some((old) => old.path === item.path),
-              ),
+              ...restored.references
+                .filter(
+                  (item) => !existing.some((old) => old.path === item.path),
+                )
+                .map((item) =>
+                  item.inlineOffset === undefined
+                    ? item
+                    : {
+                        ...item,
+                        inlineOffset: item.inlineOffset + restoredOffsetDelta,
+                      },
+                ),
             ];
             const combinedAnnotations = [
               ...(current.annotations ?? []),
@@ -1566,8 +1610,6 @@ export function Conversation({
                         !modelReady ||
                         liveSessionState === "opening" ||
                         liveSessionState === "restoring" ||
-                        liveSessionState === "error" ||
-                        liveSessionState === "unknown" ||
                         !hasContent ||
                         !projectName ||
                         !connected ||

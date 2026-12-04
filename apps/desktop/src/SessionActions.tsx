@@ -78,7 +78,15 @@ export function SessionActions({
   const menuView = view === "menu" || view === "copy";
   const active = ["running", "waiting"].includes(session.status);
   const sideActive = hasActiveSideChat(session);
-  const canClose = agentState === "open";
+  const hostConnected =
+    (session.hostId !== state.hostId || state.connected !== false) &&
+    (!state.hostConnectionStatus ||
+      state.hostConnectionStatus(session.hostId) === "connected");
+  const canClose =
+    agentState === "open" ||
+    (hostConnected &&
+      Boolean(session.agent_close_pending) &&
+      session.agent_session_open === true);
   const previousView = useRef(view);
 
   useLayoutEffect(() => {
@@ -261,7 +269,12 @@ export function SessionActions({
             {session.agent_close_pending && (
               <MenuRow
                 role="menuitem"
-                disabled={busy || active}
+                disabled={busy || active || session.agent_session_open === true}
+                title={
+                  session.agent_session_open === true
+                    ? "请先关闭当前对话，再核对历史关闭状态"
+                    : undefined
+                }
                 leading={<Check size={15} />}
                 onClick={() => {
                   setCloseId(session.agent_close_pending);
@@ -360,7 +373,7 @@ export function SessionActions({
               variant="primary"
               size="md"
               busy={busy}
-              disabled={busy}
+              disabled={busy || !title.trim()}
             >
               {busy ? "保存中…" : "保存"}
             </Button>

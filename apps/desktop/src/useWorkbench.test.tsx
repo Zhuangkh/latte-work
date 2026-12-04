@@ -3109,6 +3109,40 @@ it.each(["close_agent_session", "archive_session"] as const)(
     });
     const { result } = renderHook(useWorkbench);
     await act(async () => {});
+    const { subagentTranscriptCache } =
+      await import("./subagentTranscriptCache");
+    subagentTranscriptCache.applyPage({
+      hostId: "local",
+      sessionId: "s",
+      taskId: "sub-1",
+      connectionVersion: 0,
+      response: {
+        events: [],
+        prompt: "cached child",
+        incomplete: false,
+        has_more: false,
+        source_has_more: false,
+        source: "stream",
+        after: 1,
+      },
+      settledCompleted: true,
+    });
+    subagentTranscriptCache.applyPage({
+      hostId: "local",
+      sessionId: "other-session",
+      taskId: "sub-2",
+      connectionVersion: 0,
+      response: {
+        events: [],
+        prompt: "keep other session",
+        incomplete: false,
+        has_more: false,
+        source_has_more: false,
+        source: "stream",
+        after: 1,
+      },
+      settledCompleted: true,
+    });
     await act(async () =>
       result.current.openSession({ ...cursorSession(), hostId: "local" }),
     );
@@ -3120,6 +3154,11 @@ it.each(["close_agent_session", "archive_session"] as const)(
           : { method, session_id: "s" },
       ),
     );
+    expect(subagentTranscriptCache.get("local", "s", "sub-1")).toBeUndefined();
+    expect(
+      subagentTranscriptCache.get("local", "other-session", "sub-2"),
+    ).toBeDefined();
+    subagentTranscriptCache.clearAll();
     await act(async () => finish({ kind: "ok" }));
     expect(result.current.sessionId).toBe("");
     expect(

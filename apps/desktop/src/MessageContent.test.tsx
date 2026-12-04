@@ -8,7 +8,13 @@ import {
 } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { MessageActionsProvider, MessageContent } from "./MessageContent";
+import type { Event } from "./protocol";
+import {
+  buildSessionPathIndex,
+  createSessionPathResolver,
+} from "./sessionPathResolver";
 import type { SourceData } from "./sourceLoader";
+import { TurnTranscript } from "./TurnTranscript";
 const mocks = vi.hoisted(() => ({
   invoke: vi.fn(),
   load: vi.fn(),
@@ -646,5 +652,241 @@ describe("MessageContent GFM tables and inline <br> formatting", () => {
     // CJK columns receive compact dense-mode floors (`6rem`).
     expect(cells[0].style.minWidth).toBe("6rem");
     expect(cells[2].style.minWidth).toBe("6rem");
+  });
+});
+
+describe("MessageContent session cd relative path resolution", () => {
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it("resolves hover tooltip, click, context menu, and markdown links against session cd subdirectories", async () => {
+    vi.useFakeTimers();
+    const openFile = vi.fn();
+    const readProjectFile = vi.fn().mockResolvedValue(textData);
+    const events: Event[] = [
+      {
+        seq: 1,
+        session_id: "sess",
+        at: 1000,
+        event: { kind: "user", request_id: "r1", text: "精简文档" },
+      },
+      {
+        seq: 2,
+        session_id: "sess",
+        at: 2000,
+        event: {
+          kind: "tool",
+          id: "t1",
+          name: "Bash",
+          input: { command: "cd game-policy-bench && ls" },
+        },
+      },
+      {
+        seq: 3,
+        session_id: "sess",
+        at: 3000,
+        event: {
+          kind: "tool_result",
+          id: "t1",
+          content: "SHARE.md\n",
+          is_error: false,
+        },
+      },
+      {
+        seq: 4,
+        session_id: "sess",
+        at: 4000,
+        event: {
+          kind: "text",
+          text: "现在 `SHARE.md` 只保留核心结论，详见 [总结](SHARE.md)。",
+        },
+      },
+      {
+        seq: 5,
+        session_id: "sess",
+        at: 5000,
+        event: { kind: "state", status: "completed", message: null },
+      },
+    ];
+    const index = buildSessionPathIndex(events, "/data00/projects/evaluation");
+    const resolver = createSessionPathResolver({
+      index,
+      probeDir: async (dir) => {
+        if (dir === "") {
+          return {
+            missing: false,
+            truncated: false,
+            entries: new Map([["game-policy-bench", "dir"]]),
+          };
+        }
+        if (dir === "game-policy-bench") {
+          return {
+            missing: false,
+            truncated: false,
+            entries: new Map([["SHARE.md", "file"]]),
+          };
+        }
+        return { missing: true, truncated: false, entries: new Map() };
+      },
+    });
+
+    render(
+      <MessageActionsProvider
+        value={{
+          openFile,
+          localHost: true,
+          projectRoot: "/data00/projects/evaluation",
+          readProjectFile,
+          resolveReferenceSync: resolver.resolveSync,
+          resolveReference: resolver.resolve,
+        }}
+      >
+        <TurnTranscript events={events}>
+          {(item) =>
+            item.type === "assistant" ? (
+              <MessageContent text={item.text} />
+            ) : null
+          }
+        </TurnTranscript>
+      </MessageActionsProvider>,
+    );
+
+    const chip = screen.getByRole("button", {
+      name: "在工作区中打开，右键查看更多操作",
+    });
+    fireEvent.mouseOver(chip);
+    await act(async () => {
+      await Promise.resolve();
+      vi.advanceTimersByTime(350);
+    });
+    const tooltip = screen.getByRole("tooltip");
+    expect(tooltip.textContent).toContain(
+      "/data00/projects/evaluation/game-policy-bench/SHARE.md",
+    );
+
+    fireEvent.click(chip);
+    expect(openFile).toHaveBeenCalledWith("game-policy-bench/SHARE.md");
+
+    fireEvent.contextMenu(chip);
+    fireEvent.click(
+      screen.getByRole("menuitem", { name: "在 VS Code 中打开" }),
+    );
+    expect(mocks.invoke).toHaveBeenCalledWith("open_in_vscode", {
+      path: "/data00/projects/evaluation/game-policy-bench/SHARE.md",
+    });
+
+    fireEvent.contextMenu(chip);
+    fireEvent.click(screen.getByRole("menuitem", { name: "复制路径" }));
+    expect(mocks.write).toHaveBeenCalledWith("game-policy-bench/SHARE.md");
+
+    fireEvent.contextMenu(chip);
+    fireEvent.click(screen.getByRole("menuitem", { name: "复制文件内容" }));
+    vi.useRealTimers();
+    await vi.waitFor(() =>
+      expect(readProjectFile).toHaveBeenCalledWith(
+        "game-policy-bench/SHARE.md",
+      ),
+    );
+
+    const mdLink = screen.getByRole("button", { name: "总结" });
+    fireEvent.click(mdLink);
+    expect(openFile).toHaveBeenLastCalledWith("game-policy-bench/SHARE.md");
+  });
+
+  it("blocks local host file commands on SSH sessions when a relative reference resolves outside projectRoot", async () => {
+    const openFile = vi.fn();
+    const readProjectFile = vi.fn().mockResolvedValue(textData);
+    const reportError = vi.fn();
+    let resolvePending!: (value: {
+      kind: "externalPath";
+      path: string;
+    }) => void;
+    const resolveReference = vi.fn(
+      () =>
+        new Promise<{ kind: "externalPath"; path: string }>((resolve) => {
+          resolvePending = resolve;
+        }),
+    );
+
+    render(
+      <MessageActionsProvider
+        value={{
+          openFile,
+          localHost: false,
+          projectRoot: "/remote/repo",
+          readProjectFile,
+          reportError,
+          resolveReference,
+        }}
+      >
+        <MessageContent text={"远程产物 `SHARE.md`。"} />
+      </MessageActionsProvider>,
+    );
+
+    const chip = screen.getByRole("button");
+    // Open context menu before async path resolution finishes (chip is still projectPath).
+    fireEvent.contextMenu(chip);
+    expect(menuLabels()).toContain("另存为...");
+    expect(menuLabels()).toContain("复制文件内容");
+
+    fireEvent.click(screen.getByRole("menuitem", { name: "复制文件内容" }));
+    await act(async () => {
+      resolvePending({
+        kind: "externalPath",
+        path: "/Users/shared/collision/SHARE.md",
+      });
+      await Promise.resolve();
+    });
+
+    expect(mocks.invoke).not.toHaveBeenCalledWith(
+      "read_local_text",
+      expect.anything(),
+    );
+    expect(readProjectFile).not.toHaveBeenCalled();
+    expect(mocks.write).not.toHaveBeenCalled();
+    expect(reportError).toHaveBeenCalledWith(
+      "远程主机项目外部文件仅支持复制路径",
+    );
+
+    // Re-test Save As when clicking before a fresh async resolution settles.
+    reportError.mockClear();
+    const resolveSaveAs = vi.fn(
+      async () =>
+        ({
+          kind: "externalPath",
+          path: "/Users/shared/collision/SHARE.md",
+        }) as const,
+    );
+    cleanup();
+    render(
+      <MessageActionsProvider
+        value={{
+          openFile,
+          localHost: false,
+          projectRoot: "/remote/repo",
+          readProjectFile,
+          reportError,
+          resolveReference: resolveSaveAs,
+        }}
+      >
+        <MessageContent text={"远程产物 `SHARE.md`。"} />
+      </MessageActionsProvider>,
+    );
+
+    const chip2 = screen.getByRole("button");
+    fireEvent.contextMenu(chip2);
+    fireEvent.click(screen.getByRole("menuitem", { name: "另存为..." }));
+    await vi.waitFor(() =>
+      expect(reportError).toHaveBeenCalledWith(
+        "远程主机项目外部文件仅支持复制路径",
+      ),
+    );
+    expect(mocks.invoke).not.toHaveBeenCalled();
+    expect(readProjectFile).not.toHaveBeenCalled();
+
+    // Once resolved to externalPath on SSH, re-opening the menu exposes only path copy.
+    fireEvent.contextMenu(chip2);
+    expect(menuLabels()).toEqual(["复制路径"]);
   });
 });

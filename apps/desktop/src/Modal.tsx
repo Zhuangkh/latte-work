@@ -120,7 +120,7 @@ export function useModalBehavior(
         tabbable,
       );
     if (!element.contains(document.activeElement))
-      (candidates()[0] ?? element).focus();
+      (candidates()[0] ?? element).focus({ preventScroll: true });
     const key = (event: KeyboardEvent) => {
       if (
         stack.at(-1) !== element ||
@@ -139,7 +139,7 @@ export function useModalBehavior(
     };
     const focus = (event: FocusEvent) => {
       if (stack.at(-1) === element && !element.contains(event.target as Node))
-        (candidates()[0] ?? element).focus();
+        (candidates()[0] ?? element).focus({ preventScroll: true });
     };
     document.addEventListener("keydown", key);
     document.addEventListener("focusin", focus);
@@ -158,7 +158,7 @@ export function useModalBehavior(
       }
       const target = trigger.current;
       if (target?.isConnected && canFocus(target)) {
-        target.focus();
+        target.focus({ preventScroll: true });
         if (element.isConnected) {
           // React 19's flushMutationEffects restores priorFocusedElem at the end of
           // mutation commit when a persistent `hidden={!active}` dialog stays mounted.
@@ -169,7 +169,7 @@ export function useModalBehavior(
               (document.activeElement === document.body ||
                 element.contains(document.activeElement))
             ) {
-              target.focus();
+              target.focus({ preventScroll: true });
             }
           });
         }
@@ -195,7 +195,7 @@ export function useModalBehavior(
               region.querySelectorAll<HTMLElement>(focusable),
             ).find(tabbable);
             if (candidate || region === parent) {
-              (candidate ?? region).focus();
+              (candidate ?? region).focus({ preventScroll: true });
               return;
             }
           }

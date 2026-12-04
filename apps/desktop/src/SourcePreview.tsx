@@ -1,15 +1,15 @@
 import { useEffect, useRef, useState } from "react";
 import { FileText, Image, Plug, Wrench } from "lucide-react";
 import { message } from "./api";
-import { FileTextView } from "./FileTextView";
+import { FilePreviewError, FileTextView } from "./FileTextView";
 import {
   loadSource,
   systemPreview,
   previewPdf,
   type SourceData,
 } from "./sourceLoader";
-import { useStatusIssues } from "./statusNotices";
 import type { SourceItem } from "./useTaskSources";
+import { StateBlock } from "./ui";
 function usePreview(
   hostId: string,
   projectId: string,
@@ -172,19 +172,6 @@ export function SourcePreview({
     setSystemError("");
   }, [scope]);
   const data = preview.data;
-  useStatusIssues(
-    embedded
-      ? [
-          {
-            id: `reference-file:${hostId}:${projectId}:${projectPath ?? ""}:${source.path}`,
-            title: `${source.name} 未能读取`,
-            error: active ? (preview.error ?? "") : "",
-            pending: active && !data && !preview.error,
-            action: { label: "重试", run: () => refresh((v) => v + 1) },
-          },
-        ]
-      : [],
-  );
   async function nativePreview() {
     setBusy(true);
     setSystemError("");
@@ -237,12 +224,25 @@ export function SourcePreview({
           <p className="source-path">{source.path}</p>
         </>
       )}
-      {preview.error && (
-        <p role={embedded ? undefined : "alert"} className="notice failure">
-          {preview.error}
-        </p>
+      {embedded && !data && preview.error ? (
+        <FilePreviewError
+          error={preview.error}
+          onRetry={() => refresh((v) => v + 1)}
+        />
+      ) : (
+        preview.error && (
+          <p role={embedded ? undefined : "alert"} className="notice failure">
+            {preview.error}
+          </p>
+        )
       )}
-      {!data && !preview.error && <p className="muted">正在读取…</p>}
+      {!data &&
+        !preview.error &&
+        (embedded ? (
+          <StateBlock kind="loading">正在读取…</StateBlock>
+        ) : (
+          <p className="muted">正在读取…</p>
+        ))}
       {data?.directory ? (
         <div>
           {data.directory.map((entry) => (

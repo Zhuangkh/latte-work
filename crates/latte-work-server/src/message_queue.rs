@@ -113,7 +113,29 @@ impl Store {
             },
         ))
     }
+    pub fn resume_queue(&self, id: &str, promote_unconfirmed_close: bool) -> Result<()> {
+        let tx = self.db.unchecked_transaction()?;
+        tx.execute(
+            "INSERT INTO message_queue_state(session_id,paused,reason) VALUES (?1,0,NULL)
+             ON CONFLICT(session_id) DO UPDATE SET paused=0,reason=NULL",
+            [id],
+        )?;
+        if promote_unconfirmed_close {
+            Self::promote_unconfirmed_close_in_tx(&tx, id)?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+    #[cfg(test)]
     pub fn enqueue(&self, id: &str, turn: &SendTurn) -> Result<()> {
+        self.enqueue_and_promote(id, turn, false)
+    }
+    pub fn enqueue_and_promote(
+        &self,
+        id: &str,
+        turn: &SendTurn,
+        promote_unconfirmed_close: bool,
+    ) -> Result<()> {
         if turn.text.trim().is_empty()
             || turn.text.len() > 128 * 1024
             || turn.request_id.is_empty()
@@ -165,6 +187,9 @@ impl Store {
             "INSERT OR IGNORE INTO message_queue_state(session_id) VALUES (?1)",
             [id],
         )?;
+        if promote_unconfirmed_close {
+            Self::promote_unconfirmed_close_in_tx(&tx, id)?;
+        }
         tx.commit()?;
         Ok(())
     }
@@ -702,6 +727,66 @@ mod tests {
             ranks(),
             [7, 0],
             "reopening must not restore insertion order"
+        );
+    }
+
+    #[test]
+    fn enqueue_and_promote_rolls_back_atomically_when_close_promotion_fails() {
+        let root = tempfile::tempdir().unwrap();
+        let mut store = Store::open(&root.path().join("state.sqlite")).unwrap();
+        let project = store.add_project(root.path()).unwrap();
+        let session = store.create_session(project.id, "claude".into()).unwrap();
+        store
+            .record_unconfirmed_agent_close(&session.id, "close unconfirmed")
+            .unwrap();
+        let mut initial = store.session(&session.id).unwrap();
+        store.project_session_recovery(&mut initial).unwrap();
+        let close_token = initial.agent_close_pending.expect("close token");
+
+        store
+            .db
+            .execute_batch(
+                "CREATE TRIGGER fail_queue_bg_promotion
+                 BEFORE INSERT ON unconfirmed_background_writes
+                 BEGIN
+                     SELECT RAISE(ABORT, 'queue bg promotion failed');
+                 END;",
+            )
+            .unwrap();
+
+        let err = store
+            .enqueue_and_promote(&session.id, &turn("atomic-q-1", "hello".into()), true)
+            .unwrap_err();
+        assert!(err.to_string().contains("queue bg promotion failed"));
+        assert!(store.request_identity_absent("atomic-q-1").unwrap());
+        assert!(store.queued(&session.id).unwrap().is_empty());
+        assert_eq!(
+            store
+                .unconfirmed_agent_close(&session.id)
+                .unwrap()
+                .as_deref(),
+            Some("close unconfirmed")
+        );
+
+        store
+            .db
+            .execute_batch("DROP TRIGGER fail_queue_bg_promotion;")
+            .unwrap();
+        store
+            .enqueue_and_promote(&session.id, &turn("atomic-q-1", "hello".into()), true)
+            .unwrap();
+        assert_eq!(store.queued(&session.id).unwrap().len(), 1);
+        assert!(
+            store
+                .unconfirmed_agent_close(&session.id)
+                .unwrap()
+                .is_none()
+        );
+        let mut promoted = store.session(&session.id).unwrap();
+        store.project_session_recovery(&mut promoted).unwrap();
+        assert_eq!(
+            promoted.agent_close_pending.as_deref(),
+            Some(close_token.as_str())
         );
     }
 }

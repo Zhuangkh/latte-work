@@ -28,6 +28,7 @@ struct PendingRequest {
 struct BackgroundCommand {
     turn: String,
     process: Option<String>,
+    command: Option<String>,
 }
 #[derive(Default)]
 pub struct AppServer {
@@ -69,7 +70,7 @@ pub struct AppServer {
     /// Commands started but not yet terminal in the current turn. Codex keeps
     /// a resumable command alive across the turn that spawned it; registering
     /// it when the turn ends preserves the busy fence until its real exit.
-    in_flight_commands: HashMap<String, Option<String>>,
+    in_flight_commands: HashMap<String, (Option<String>, Option<String>)>,
     background_commands: HashMap<String, BackgroundCommand>,
     children: HashSet<String>,
     child_activity_turns: HashMap<String, String>,
@@ -86,6 +87,21 @@ fn field<'a>(value: &'a Value, key: &str) -> Result<&'a str> {
         .as_str()
         .filter(|s| !s.is_empty() && s.len() <= 1024)
         .with_context(|| format!("Agent 缺少有效的 {key}"))
+}
+fn command_label(item: &Value) -> Option<String> {
+    let raw = match &item["command"] {
+        Value::String(text) => text.trim().to_owned(),
+        Value::Array(args) => {
+            let strs: Vec<&str> = args.iter().take(8).filter_map(Value::as_str).collect();
+            if strs.len() >= 3 && matches!(strs[1], "-c" | "-lc" | "-ic") {
+                strs[2].trim().to_owned()
+            } else {
+                strs.join(" ").trim().to_owned()
+            }
+        }
+        _ => String::new(),
+    };
+    (!raw.is_empty()).then(|| raw.chars().take(512).collect())
 }
 fn command_process(item: &Value) -> Option<String> {
     // rawOutput retains the legacy snake_case fields in current AppServer schemas.
@@ -1061,21 +1077,39 @@ impl AppServer {
                 // is already bounded.
                 let finished_turn = self.turn.clone().context("Agent 后台命令缺少轮次身份")?;
                 let mut background_notices = Vec::new();
-                for (id, process) in self.in_flight_commands.drain() {
+                let mut background_updates = Vec::new();
+                for (id, (process, command)) in self.in_flight_commands.drain() {
                     if self.background_commands.contains_key(&id)
                         || self.background_commands.len() >= 512
                     {
                         continue;
                     }
+                    let existing_for_proc = process.as_ref().and_then(|proc_id| {
+                        self.background_commands
+                            .iter()
+                            .find(|(_, entry)| entry.process.as_ref() == Some(proc_id))
+                            .map(|(existing_id, _)| existing_id.clone())
+                    });
                     background_notices.push(format!(
                         "命令已转入后台继续运行，结果待确认（工具 ID：{id}，进程 ID：{}）",
                         process.as_deref().unwrap_or("未提供")
                     ));
+                    if existing_for_proc.is_none() {
+                        background_updates.push(latte_work_protocol::BackgroundTaskUpdate {
+                            id: id.clone(),
+                            tool_use_id: Some(id.clone()),
+                            title: command.clone(),
+                            command: command.clone(),
+                            status: Some(latte_work_protocol::SubagentStatus::Running),
+                            summary: None,
+                        });
+                    }
                     self.background_commands.insert(
                         id,
                         BackgroundCommand {
                             turn: finished_turn.clone(),
                             process,
+                            command,
                         },
                     );
                 }
@@ -1100,6 +1134,9 @@ impl AppServer {
                     None
                 };
                 let mut actions = Vec::new();
+                for update in background_updates {
+                    actions.push(Action::BackgroundTask(update));
+                }
                 for notice in background_notices {
                     actions.push(Action::Event(EventKind::Notice { text: notice }));
                 }
@@ -1287,7 +1324,7 @@ impl AppServer {
                 bail!("Agent 进行中命令数量超出限制");
             }
             self.in_flight_commands
-                .insert(id.clone(), command_process(item));
+                .insert(id.clone(), (command_process(item), command_label(item)));
         }
         if !self.tools.contains(&id) && !self.background_commands.contains_key(&id) {
             if self.tools.len() >= 4096 {
@@ -1326,7 +1363,19 @@ impl AppServer {
                     .or_else(|| self.turn.clone())
                     .context("Agent 后台命令缺少轮次身份")?;
                 // The background ledger owns this command now.
-                self.in_flight_commands.remove(&id);
+                let prev_in_flight = self.in_flight_commands.remove(&id);
+                let cmd_text = command_label(item)
+                    .or_else(|| prev_in_flight.and_then(|(_, cmd)| cmd))
+                    .or_else(|| {
+                        self.background_commands
+                            .get(&id)
+                            .and_then(|entry| entry.command.clone())
+                    });
+                let has_same_proc = process.as_ref().is_some_and(|proc_id| {
+                    self.background_commands.iter().any(|(other_id, entry)| {
+                        other_id != &id && entry.process.as_ref() == Some(proc_id)
+                    })
+                });
                 // item/completed ends the tool's foreground wait, not the
                 // process. Keep the Tool unresolved; a result would imply success
                 // in existing clients. Notices preserve output/identity without
@@ -1340,8 +1389,26 @@ impl AppServer {
                         item["aggregatedOutput"].as_str().unwrap_or_default()
                     ),
                 }));
-                self.background_commands
-                    .insert(id, BackgroundCommand { turn, process });
+                if !has_same_proc {
+                    actions.push(Action::BackgroundTask(
+                        latte_work_protocol::BackgroundTaskUpdate {
+                            id: id.clone(),
+                            tool_use_id: Some(id.clone()),
+                            title: cmd_text.clone(),
+                            command: cmd_text.clone(),
+                            status: Some(latte_work_protocol::SubagentStatus::Running),
+                            summary: None,
+                        },
+                    ));
+                }
+                self.background_commands.insert(
+                    id,
+                    BackgroundCommand {
+                        turn,
+                        process,
+                        command: cmd_text,
+                    },
+                );
                 return Ok(actions);
             }
             let status = item["status"].as_str();
@@ -1368,8 +1435,11 @@ impl AppServer {
                 item.clone()
             };
             if kind == "commandExecution" {
-                if matches!(item["status"].as_str(), Some("completed" | "failed")) {
-                    self.background_commands.remove(&id);
+                let mut settled_bg_ids = Vec::new();
+                if matches!(item["status"].as_str(), Some("completed" | "failed"))
+                    && self.background_commands.remove(&id).is_some()
+                {
+                    settled_bg_ids.push(id.clone());
                 }
                 // Native write_stdin/poll calls may have a new item ID. Only an
                 // explicit process exit releases matching background work; a
@@ -1378,10 +1448,33 @@ impl AppServer {
                     && item["exitCode"].as_i64().is_some()
                     && let Some(process) = command_process(item)
                 {
-                    self.background_commands
-                        .retain(|_, command| command.process.as_ref() != Some(&process));
+                    self.background_commands.retain(|bg_id, command| {
+                        if command.process.as_ref() == Some(&process) {
+                            settled_bg_ids.push(bg_id.clone());
+                            false
+                        } else {
+                            true
+                        }
+                    });
                     self.in_flight_commands
-                        .retain(|_, pending| pending.as_ref() != Some(&process));
+                        .retain(|_, (pending_proc, _)| pending_proc.as_ref() != Some(&process));
+                }
+                let final_status = if is_error {
+                    latte_work_protocol::SubagentStatus::Failed
+                } else {
+                    latte_work_protocol::SubagentStatus::Completed
+                };
+                for bg_id in settled_bg_ids {
+                    actions.push(Action::BackgroundTask(
+                        latte_work_protocol::BackgroundTaskUpdate {
+                            id: bg_id.clone(),
+                            tool_use_id: Some(bg_id),
+                            title: None,
+                            command: None,
+                            status: Some(final_status),
+                            summary: None,
+                        },
+                    ));
                 }
             }
             actions.push(Action::Event(EventKind::ToolResult {
@@ -2583,6 +2676,13 @@ mod tests {
             }
             let actions = message(&mut agent, command_message("turn", item));
             assert!(matches!(actions[0], Action::Event(EventKind::Tool { .. })));
+            assert!(actions.iter().any(|a| matches!(
+                a,
+                Action::BackgroundTask(update)
+                    if update.id == "command"
+                        && update.status == Some(latte_work_protocol::SubagentStatus::Running)
+                        && update.command.as_deref() == Some("python -m unittest discover")
+            )));
             assert!(actions.iter().any(|a| matches!(a, Action::Event(EventKind::Notice {text}) if text.contains("47462") && text.contains("regression output") && text.contains("结果待确认"))));
             assert!(!actions.iter().any(|a| matches!(
                 a,
@@ -2652,9 +2752,17 @@ mod tests {
                     command_item("poll", "completed", json!("47462"), json!(1)),
                 ),
             );
-            assert!(
-                matches!(actions.as_slice(), [Action::Event(EventKind::ToolResult {is_error:true, content, ..})] if content == "regression output")
-            );
+            assert!(actions.iter().any(|a| matches!(
+                a,
+                Action::BackgroundTask(update)
+                    if update.id == "command"
+                        && update.status == Some(latte_work_protocol::SubagentStatus::Failed)
+            )));
+            assert!(actions.iter().any(|a| matches!(
+                a,
+                Action::Event(EventKind::ToolResult { is_error: true, content, .. })
+                    if content == "regression output"
+            )));
             assert!(!agent.has_background_work());
             message(
                 &mut agent,
@@ -2749,9 +2857,20 @@ mod tests {
                 assert!(agent.has_background_work());
             }
             let actions = message(&mut agent, command_message("turn", item));
-            assert!(
-                matches!(actions.as_slice(), [Action::Event(EventKind::ToolResult {is_error, ..})] if *is_error == (exit != 0))
-            );
+            let expected_status = if exit == 0 {
+                latte_work_protocol::SubagentStatus::Completed
+            } else {
+                latte_work_protocol::SubagentStatus::Failed
+            };
+            assert!(actions.iter().any(|a| matches!(
+                a,
+                Action::BackgroundTask(update)
+                    if update.id == "command" && update.status == Some(expected_status)
+            )));
+            assert!(actions.iter().any(|a| matches!(
+                a,
+                Action::Event(EventKind::ToolResult { is_error, .. }) if *is_error == (exit != 0)
+            )));
             assert!(!agent.has_background_work());
             assert!(agent.can_reconfigure());
         }

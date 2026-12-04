@@ -55,6 +55,10 @@ import { appendEvents } from "./transcript";
 import { LIVE_POLL_MS } from "./usePollingSnapshot";
 import { HistoryCache } from "./historyCache";
 import {
+  clearSubagentHostCache,
+  clearSubagentSessionCache,
+} from "./subagentTranscriptCache";
+import {
   agentSessionKey,
   agentSessionState,
   type AgentSessionTransition,
@@ -409,7 +413,15 @@ export function useWorkbench() {
     null,
   );
   const [settingsTab, setSettingsTab] = useState<
-    "agents" | "providers" | "ssh" | "appearance" | "archived" | "browser"
+    | "agents"
+    | "providers"
+    | "skills"
+    | "browser"
+    | "ssh"
+    | "archived"
+    | "appearance"
+    | "shortcuts"
+    | "about"
   >("agents");
   const foregroundPage = useRef(modal);
   foregroundPage.current = modal;
@@ -636,8 +648,10 @@ export function useWorkbench() {
       .then(({ hello: r, projects: hostProjects, reused }) => {
         if (disposed) return;
         const oldServer = seenServers.current.get(host.id);
-        if (oldServer && oldServer !== r.server_id)
+        if (oldServer && oldServer !== r.server_id) {
           historyCache.clearHost(host.id);
+          clearSubagentHostCache(host.id, r.server_id);
+        }
         if (
           lostHosts.current.delete(host.id) ||
           (oldServer && oldServer !== r.server_id)
@@ -1176,6 +1190,19 @@ export function useWorkbench() {
       (action.method === "archive_session" &&
         action.archived &&
         result.kind === "session" &&
+        result.session.archived) ||
+      (action.method === "confirm_agent_closed" &&
+        result.kind === "session" &&
+        result.session.agent_session_open === false)
+    ) {
+      clearSubagentSessionCache(targetHostId, action.session_id);
+    }
+    if (
+      (action.method === "close_agent_session" &&
+        (result.kind === "ok" || result.kind === "side_chat_closed")) ||
+      (action.method === "archive_session" &&
+        action.archived &&
+        result.kind === "session" &&
         result.session.archived &&
         result.session.agent_session_open === false)
     ) {
@@ -1475,6 +1502,17 @@ export function useWorkbench() {
         return;
       if (
         (event.metaKey || event.ctrlKey) &&
+        event.key === "," &&
+        (!modal || modal === "skills") &&
+        !document.querySelector('[role="dialog"]')
+      ) {
+        event.preventDefault();
+        setSettingsReturnToProject(false);
+        setModal("settings");
+        return;
+      }
+      if (
+        (event.metaKey || event.ctrlKey) &&
         event.key.toLowerCase() === "n" &&
         (!modal || modal === "skills") &&
         !document.querySelector('[role="dialog"]')
@@ -1584,19 +1622,47 @@ export function useWorkbench() {
           : undefined,
       );
       if (pendingSend.current?.id === id) pendingSend.current = undefined;
+      const sessionKey = agentSessionKey(hostId, target.id);
+      setAgentSessionTransitions((old) => {
+        if (old[sessionKey]?.phase !== "error") return old;
+        const next = { ...old };
+        delete next[sessionKey];
+        return next;
+      });
+      setPinCache((old) =>
+        old[hostId]
+          ? {
+              ...old,
+              [hostId]: old[hostId].map((s) =>
+                s.id === target.id
+                  ? {
+                      ...s,
+                      ...(admission.kind === "accepted" && !admission.duplicate
+                        ? { status: "running", model, effort, permission_mode }
+                        : {}),
+                    }
+                  : s,
+              ),
+            }
+          : old,
+      );
       if (
         selection.current.hostId !== hostId ||
         selection.current.projectId !== projectId
       )
         return true;
-      if (admission.kind === "accepted" && !admission.duplicate)
-        setSessions((previous) =>
-          previous.map((s) =>
-            s.id === target.id
-              ? { ...s, status: "running", model, effort, permission_mode }
-              : s,
-          ),
-        );
+      setSessions((previous) =>
+        previous.map((s) =>
+          s.id === target.id
+            ? {
+                ...s,
+                ...(admission.kind === "accepted" && !admission.duplicate
+                  ? { status: "running", model, effort, permission_mode }
+                  : {}),
+              }
+            : s,
+        ),
+      );
       setError("");
       return true;
     } catch (e) {
@@ -1677,6 +1743,7 @@ export function useWorkbench() {
     lostHosts.current.delete(id);
     refreshedHosts.current.delete(id);
     historyCache.clearHost(id);
+    clearSubagentHostCache(id);
     setHosts(updated);
     setHostErrors((old) => {
       const next = { ...old };
@@ -1805,6 +1872,9 @@ export function useWorkbench() {
       ownedWorkspaceKeys,
     });
     if (closedSessionIds.length) {
+      for (const sid of closedSessionIds) {
+        clearSubagentSessionCache(targetHostId, sid);
+      }
       const closedIds = new Set(closedSessionIds);
       const closedKeys = new Set(
         closedSessionIds.map((sid) => JSON.stringify([targetHostId, sid])),

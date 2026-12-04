@@ -7,8 +7,11 @@ import {
   waitFor,
 } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
+import { LinkHandling } from "./LinkHandling";
+import { MessageActionsProvider } from "./MessageContent";
 import { UserMessage } from "./UserMessage";
-import { legacyReferenceMarker } from "./referenceMessage";
+import { legacyReferenceMarker, referencePrompt } from "./referenceMessage";
+import { readWorkspace } from "./workspaceState";
 const mocks = vi.hoisted(() => ({ copyText: vi.fn(), load: vi.fn() }));
 vi.mock("./clipboard", () => ({ copyText: mocks.copyText }));
 vi.mock("./sourceLoader", () => ({ loadSource: mocks.load }));
@@ -88,4 +91,163 @@ it("shows persisted legacy image attachments as thumbnails and keeps paths only 
   );
   fireEvent.click(screen.getByRole("button", { name: "复制消息" }));
   await waitFor(() => expect(mocks.copyText).toHaveBeenCalledWith(text));
+});
+
+it("renders Markdown links as compact globe pills, preserves soft line breaks, opens via LinkHandling, and copies raw text", async () => {
+  mocks.copyText.mockResolvedValue(undefined);
+  const urlA =
+    "https://seed.bytedance.net/evaluation/arena/5e9pwrtkqs6acf5f5b?evaluation_task_sid=fw9m9yatxf6b0d7273&tab=evaluation_task&task_tab=instance_detail";
+  const urlB =
+    "https://seed.bytedance.net/evaluation/arena/5e9pwrtkqs6acf5f5b?evaluation_task_sid=u913teqdm6b0d70b7&tab=evaluation_task&task_tab=instance_detail";
+  const text = `carbon: [${urlA}](${urlA})\n对照6.2-astra: [${urlB}](${urlB})\n\n但为什么两个模型表现不一样呢？ astra 你也看看`;
+  const workspaceId = "user-msg-link-test";
+  const view = render(
+    <LinkHandling workspaceId={workspaceId}>
+      <UserMessage text={text} at={Date.now()} />
+    </LinkHandling>,
+  );
+
+  const bubble = view.container.querySelector(".user-message")!;
+  expect(bubble.classList.contains("user-message-markdown")).toBe(true);
+  const links = view.container.querySelectorAll<HTMLAnchorElement>(
+    "a.user-message-link",
+  );
+  expect(links).toHaveLength(2);
+  expect(links[0].getAttribute("href")).toBe(urlA);
+  expect(links[0].querySelector("svg")).toBeTruthy();
+  expect(links[0].querySelector(".user-message-link-label")?.textContent).toBe(
+    urlA,
+  );
+  expect(links[1].getAttribute("href")).toBe(urlB);
+  // Raw `[url](url)` brackets must not leak into rendered text
+  expect(bubble.textContent).not.toContain(`](${urlA})`);
+  // Single newline between `carbon:` and `对照6.2-astra:` becomes `<br>`
+  expect(bubble.querySelectorAll("br")).toHaveLength(1);
+
+  fireEvent.click(links[0]);
+  expect(readWorkspace(workspaceId).tabs).toMatchObject([
+    {
+      kind: "browser",
+      url: urlA,
+    },
+  ]);
+
+  fireEvent.click(screen.getByRole("button", { name: "复制消息" }));
+  await waitFor(() => expect(mocks.copyText).toHaveBeenCalledWith(text));
+});
+
+it("renders bare URLs adjacent to Chinese punctuation and lightweight Markdown while keeping plain text unwrapped", () => {
+  const plainView = render(<UserMessage text={"普通纯文本\n第二行"} at={1} />);
+  const plainBubble = plainView.container.querySelector(".user-message")!;
+  expect(plainBubble.classList.contains("user-message-markdown")).toBe(false);
+  cleanup();
+
+  const wikiUrl = "https://en.wikipedia.org/wiki/Rust_(programming_language)";
+  const richText = [
+    `链接：https://example.com/arena?id=42，请参考 (${wikiUrl})。`,
+    "",
+    "1. 检查 **重点逻辑** 与 `config.toml`",
+    "```ts",
+    "const x = 1;",
+    "```",
+  ].join("\n");
+  const view = render(<UserMessage text={richText} at={2} />);
+  const links = view.container.querySelectorAll<HTMLAnchorElement>(
+    "a.user-message-link",
+  );
+  expect(links).toHaveLength(2);
+  expect(links[0].getAttribute("href")).toBe("https://example.com/arena?id=42");
+  expect(links[1].getAttribute("href")).toBe(wikiUrl);
+  expect(view.container.textContent).toContain("，请参考 (");
+  expect(view.container.querySelector("strong")?.textContent).toBe("重点逻辑");
+  expect(view.container.querySelector("ol li")).toBeTruthy();
+  const codeBlock = view.container.querySelector<HTMLElement>(
+    "pre.user-message-codeblock",
+  );
+  expect(codeBlock?.dataset.language).toBe("ts");
+  expect(codeBlock?.textContent).toBe("const x = 1;");
+});
+
+it("renders @ file and directory references inline inside the user message bubble while keeping uploaded images in attachments", async () => {
+  const openFile = vi.fn();
+  const prefix = "\n现在需要对 gemini genai stream 协议的实现与 ";
+  const suffix = " 做一轮真实的测试。";
+  const prompt = referencePrompt(`${prefix}${suffix}`, [
+    {
+      name: "game-policy-bench",
+      path: "game-policy-bench",
+      directory: true,
+      inlineOffset: 0,
+    },
+    {
+      name: "app.ts",
+      path: "src/app.ts",
+      directory: false,
+      inlineOffset: prefix.length,
+    },
+  ]);
+
+  const view = render(
+    <MessageActionsProvider value={{ openFile }}>
+      <UserMessage text={prompt} at={Date.now()} />
+    </MessageActionsProvider>,
+  );
+
+  expect(view.container.querySelector(".user-message-attachments")).toBeNull();
+  const bubble = view.container.querySelector(".user-message")!;
+  const chips = bubble.querySelectorAll<HTMLElement>(".user-inline-reference");
+  expect(chips).toHaveLength(2);
+  expect(chips[0].textContent).toBe("引用game-policy-bench");
+  expect(chips[1].textContent).toBe("引用app.ts");
+  expect(bubble.querySelectorAll("br")).toHaveLength(1);
+  expect(bubble.textContent).toBe(
+    "引用game-policy-bench\n现在需要对 gemini genai stream 协议的实现与 引用app.ts 做一轮真实的测试。",
+  );
+
+  fireEvent.click(chips[1]);
+  expect(openFile).toHaveBeenCalledWith("src/app.ts");
+  cleanup();
+
+  URL.createObjectURL = vi.fn(() => "blob:shot");
+  URL.revokeObjectURL = vi.fn();
+  mocks.load.mockResolvedValue({
+    bytes: new Uint8Array([137, 80, 78, 71]),
+    mime: "image/png",
+    size: 4,
+    truncated: false,
+  });
+  const mixedPrompt = referencePrompt("请对比  和截图", [
+    {
+      name: "shot.png",
+      path: "/host/cache/shot.png",
+      directory: false,
+      attachmentKind: "image",
+      mimeType: "image/png",
+    },
+    {
+      name: "config.ts",
+      path: "src/config.ts",
+      directory: false,
+      inlineOffset: 4,
+    },
+  ]);
+  const mixedView = render(
+    <UserMessage
+      text={mixedPrompt}
+      at={Date.now()}
+      hostId="local"
+      projectId="p"
+      sessionId="s"
+      connected
+    />,
+  );
+  await screen.findByRole("img", { name: "shot.png" });
+  expect(
+    mixedView.container.querySelector(".user-message-attachments"),
+  ).toBeTruthy();
+  expect(
+    mixedView.container
+      .querySelector(".user-message")
+      ?.querySelectorAll(".user-inline-reference"),
+  ).toHaveLength(1);
 });

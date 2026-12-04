@@ -424,7 +424,27 @@ impl OpenCode {
         if kind == "shell.exited" {
             let id = string(data, "id")?;
             if let Some((tool, child)) = self.background_shells.remove(id) {
-                return Ok(vec![shell_result(tool, child, data)]);
+                let code = data["exit"].as_i64();
+                let ok = data["status"].as_str() == Some("exited") && code == Some(0);
+                let mut out = Vec::new();
+                if child.is_none() {
+                    out.push(Action::BackgroundTask(
+                        latte_work_protocol::BackgroundTaskUpdate {
+                            id: format!("shell:{id}"),
+                            tool_use_id: Some(tool.clone()),
+                            title: None,
+                            command: None,
+                            status: Some(if ok {
+                                SubagentStatus::Completed
+                            } else {
+                                SubagentStatus::Failed
+                            }),
+                            summary: None,
+                        },
+                    ));
+                }
+                out.push(shell_result(tool, child, data));
+                return Ok(out);
             }
             // The native event can arrive before the ACP tool result.
             if self.shell_exits.len() < MAX_TOOLS {
@@ -1613,6 +1633,30 @@ impl OpenCode {
                         self.background_shells
                             .insert(shell.into(), (id.into(), child.map(str::to_owned)));
                         self.possible_followup = true;
+                        if child.is_none() {
+                            let raw_input = &update["rawInput"];
+                            let cmd = raw_input["command"]
+                                .as_str()
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .map(|s| s.chars().take(512).collect::<String>());
+                            let title = raw_input["description"]
+                                .as_str()
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .map(|s| s.chars().take(512).collect::<String>())
+                                .or_else(|| cmd.clone());
+                            actions.push(Action::BackgroundTask(
+                                latte_work_protocol::BackgroundTaskUpdate {
+                                    id: format!("shell:{shell}"),
+                                    tool_use_id: Some(id.into()),
+                                    title,
+                                    command: cmd,
+                                    status: Some(SubagentStatus::Running),
+                                    summary: None,
+                                },
+                            ));
+                        }
                         actions.push(event(EventKind::Notice {
                             text: format!(
                                 "命令已转入后台，结果待确认（工具 ID：{id}，Shell ID：{shell}）"

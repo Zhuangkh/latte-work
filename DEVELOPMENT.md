@@ -448,14 +448,30 @@ handoff reuses a source file and preserves its other hosts, so a fresh quit
 record can be written while recovery is in progress, including beyond the first page. A reachable
 local daemon's durable unknown-close state retains the quit journal while allowing
 the connection to open for manual verification; transport failures remain errors.
-Before reaping Claude, the host sends the native `end_session` request to stop
-new work and let the CLI clean up its background tasks. Close confirmation
-requires the matching acknowledgement, expected exit (code `0`, or code `1`
-after an observed error/interrupted parent `result`, matching Claude CLI `-p`
-teardown), and a full drain of task lifecycle events through EOF. This includes
-task starts that had not reached the actor when the close began. A crash before
-the acknowledgement or an unexpected exit leaves the close pending even when
-the process has exited and the observed task set is empty.
+Before reaping Claude on an explicit session close, archive or Quit, the host
+sends the native `end_session` request to stop new work and let the CLI clean up
+its background tasks. Explicit close confirmation requires the matching
+acknowledgement, expected exit (code `0`, or code `1` after an observed
+error/interrupted parent `result`, matching Claude CLI `-p` teardown), and a full
+drain of task lifecycle events through EOF. This includes task starts that had
+not reached the actor when the close began. By contrast, abnormal turn
+interruptions (CLI crash, unexpected EOF, protocol error) and explicit turn Stop
+or Stop-timeout resets reap the owned OS process group and registered auxiliary
+jobs, settling as `Failed` or `Stopped` so the conversation can be resumed
+directly; whenever a turn had started on a drain-requiring adapter and native
+task drain was not confirmed, the host records durable
+`unconfirmed_background_writes` (`agent_close_pending`, rotating to a fresh
+confirmation token on every new unconfirmed exit so stale dialogs cannot clear
+newer exits) together with an event-sequence interval in
+`unconfirmed_write_windows` so any overlapping turn snapshot on any session
+marks `background_pending` (persisting the undo fence even after closure is
+later confirmed) while Undo, Archive, project-path moves and Quit remain fenced
+until the user verifies and confirms closure. Likewise, when an inactive
+session retains `unconfirmed_agent_closes` from an earlier unconfirmed close
+(with no live actor or auxiliary owner), durable message admission or queue
+admission (and never a rejected pre-admission attempt) promotes that record
+into `unconfirmed_background_writes` inside the same SQLite transaction while
+passive open, Undo, Archive and Quit stay fenced until confirmed.
 The host still reaps the Agent process group within a deadline. An App
 reclaim fences stale closes from an earlier App instance. New requests are blocked
 while quitting; admitted requests cannot send new work after claiming a resource
@@ -816,8 +832,10 @@ suite, which `make test-native` runs inside the CI gate.
 
 The additive `subagent` event and `subagents` request use the same local/SSH protocol.
 The server persists a latest child-task projection atomically with each event so a
-bounded history window cannot hide a still-running child. Snapshots return up to
-128 recent records, with live tasks first and an explicit truncation flag.
+bounded history window cannot hide a still-running child. Snapshots stream all child
+records in frame-bounded `rowid`-keyset pages (`offset` / `next_offset`) with
+per-page `truncated` flags for single-page client compatibility, while the client
+aggregates all pages and sorts active and newest tasks first.
 Only the Claude adapter interprets native Agent/Task calls, task_started,
 task_progress, task_notification and task_updated patches. Tool-use IDs merge
 foreground calls with native task IDs; background launch acknowledgements do not

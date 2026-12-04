@@ -2102,7 +2102,10 @@ it("takes a queued message into the composer, retains existing draft, annotation
         "Existing draft\n\nQueued instruction",
         restoredAnnotations,
       ),
-      [old, added],
+      [
+        { ...old, inlineOffset: 34 },
+        { ...added, inlineOffset: 34 },
+      ],
     ),
     null,
     null,
@@ -2123,6 +2126,7 @@ it("retains draft and restored references when taking a queued message with an a
     name: "queued.rs",
     path: "src/queued.rs",
     directory: false,
+    inlineOffset: 7,
   };
   const queuedExternalRef = {
     name: "input.pdf",
@@ -2192,7 +2196,11 @@ it("retains draft and restored references when taking a queued message with an a
         "Existing draft\n\nQueued instruction",
         restoredAnnotations,
       ),
-      [old, queuedProjectRef, queuedExternalRef],
+      [
+        { ...old, inlineOffset: 34 },
+        { ...queuedProjectRef, inlineOffset: 23 },
+        { ...queuedExternalRef, inlineOffset: 34 },
+      ],
     ),
     null,
     null,
@@ -2900,4 +2908,128 @@ it("displays, removes, guards slash commands, and submits side-chat quotes added
     ),
   );
   await waitFor(() => expect(p.drafts.get(draftKey).quotes).toBeUndefined());
+});
+
+it("keeps scrollTop anchored when adding or clearing annotations resizes the viewport on an idle turn", async () => {
+  const resizeCallbacks = new Set<() => void>();
+  vi.stubGlobal(
+    "ResizeObserver",
+    class {
+      constructor(private callback: () => void) {
+        resizeCallbacks.add(callback);
+      }
+      observe() {}
+      disconnect() {
+        resizeCallbacks.delete(this.callback);
+      }
+    },
+  );
+  const rectangle = {
+    left: 100,
+    right: 200,
+    top: 250,
+    bottom: 270,
+    width: 100,
+    height: 20,
+  } as DOMRect;
+  Range.prototype.getBoundingClientRect = () => rectangle;
+  Range.prototype.getClientRects = () => [rectangle] as unknown as DOMRectList;
+
+  try {
+    const p = props();
+    const events: Event[] = [
+      {
+        seq: 1,
+        at: 1,
+        session_id: "a",
+        event: { kind: "user", text: "问题", request_id: "r" },
+      },
+      {
+        seq: 2,
+        at: 2,
+        session_id: "a",
+        event: { kind: "text", text: "这是一段需要**重点核对**的分析结论。" },
+      },
+      {
+        seq: 3,
+        at: 3,
+        session_id: "a",
+        event: { kind: "state", status: "completed", message: null },
+      },
+    ];
+    let currentScrollHeight = 2000;
+    let currentClientHeight = 600;
+    let currentScrollTop = 1400;
+
+    const view = render(
+      <Conversation {...p} session={session("a")} events={events} />,
+    );
+    const el = view.container.querySelector(
+      ".conversation-scroll",
+    ) as HTMLDivElement;
+    const scrollToSpy = vi.fn(({ top }: { top?: number }) => {
+      if (typeof top === "number") {
+        currentScrollTop = Math.min(
+          top,
+          Math.max(0, currentScrollHeight - currentClientHeight),
+        );
+      }
+    });
+    Object.defineProperties(el, {
+      scrollHeight: { configurable: true, get: () => currentScrollHeight },
+      clientHeight: { configurable: true, get: () => currentClientHeight },
+      scrollTop: {
+        configurable: true,
+        get: () => currentScrollTop,
+        set: (val: number) => {
+          currentScrollTop = val;
+        },
+      },
+      scrollTo: { configurable: true, value: scrollToSpy },
+    });
+
+    await act(async () => {
+      await new Promise(requestAnimationFrame);
+      await new Promise(requestAnimationFrame);
+    });
+    await waitFor(() => expect(el.getAttribute("aria-busy")).toBe("false"));
+    // Prime ResizeObserver baseline at (scrollHeight=2000, clientHeight=600)
+    act(() => resizeCallbacks.forEach((cb) => cb()));
+
+    // User scrolls 60px above bottom (still within FOLLOW_THRESHOLD = 90, so follow === true)
+    currentScrollTop = 1340;
+    fireEvent.scroll(el);
+    scrollToSpy.mockClear();
+
+    // Select text and save an annotation -> Composer grows by 34px, shrinking clientHeight 600 -> 566
+    const target = screen.getByText("重点核对");
+    const range = document.createRange();
+    range.selectNodeContents(target);
+    window.getSelection()!.removeAllRanges();
+    window.getSelection()!.addRange(range);
+    fireEvent.mouseUp(target);
+    fireEvent.click(screen.getByRole("menuitem", { name: "添加注释" }));
+    fireEvent.click(screen.getByRole("button", { name: "提交注释" }));
+    currentClientHeight = 566;
+    act(() => resizeCallbacks.forEach((cb) => cb()));
+
+    expect(scrollToSpy).not.toHaveBeenCalled();
+    expect(currentScrollTop).toBe(1340);
+
+    // Clear annotations -> Composer shrinks back, growing clientHeight 566 -> 600
+    fireEvent.click(screen.getByRole("button", { name: "移除全部注释" }));
+    await act(async () => {});
+    currentClientHeight = 600;
+    act(() => resizeCallbacks.forEach((cb) => cb()));
+
+    expect(scrollToSpy).not.toHaveBeenCalled();
+    expect(currentScrollTop).toBe(1340);
+
+    // Genuine message content growth (e.g. async diagram/image load) still scrolls when following
+    currentScrollHeight = 2120;
+    act(() => resizeCallbacks.forEach((cb) => cb()));
+    expect(scrollToSpy).toHaveBeenCalledWith({ top: 2120 });
+  } finally {
+    vi.unstubAllGlobals();
+  }
 });

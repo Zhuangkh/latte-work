@@ -187,12 +187,12 @@ export function ProviderSettings({
   if (draft) {
     return (
       <SettingsPane
-        title="模型"
+        title="模型提供商"
         className="provider-settings"
         onClose={onClose}
         closeDisabled={closeDisabled || busy}
         subview={{
-          parentTitle: "模型",
+          parentTitle: "模型提供商",
           title: draft.id
             ? `编辑 ${draft.name || "Provider"}`
             : "添加 Provider",
@@ -546,8 +546,8 @@ export function ProviderSettings({
 
   return (
     <SettingsPane
-      title="模型"
-      description="配置模型服务，并在连接与 Agent 中关联使用。"
+      title="模型提供商"
+      description="配置模型提供商服务，并在「智能体」中关联使用。"
       className="provider-settings"
       onClose={onClose}
       closeDisabled={closeDisabled || busy}

@@ -327,11 +327,11 @@ export function AgentSettings({
 
     return (
       <SettingsPane
-        title="连接与 Agent"
+        title="智能体"
         onClose={onClose}
         closeDisabled={closeDisabled || busy}
         subview={{
-          parentTitle: "连接与 Agent",
+          parentTitle: "智能体",
           title: `${editingAgent.name}（${host.name}）`,
           backDisabled: busy,
           onBack: () => {
@@ -448,7 +448,7 @@ export function AgentSettings({
 
   return (
     <SettingsPane
-      title="连接与 Agent"
+      title="智能体"
       description="选择运行主机，查看已安装的 Code Agent，并按需配置关联 Provider 与环境变量。"
       onClose={onClose}
       closeDisabled={closeDisabled || busy}

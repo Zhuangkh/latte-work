@@ -3,7 +3,10 @@ import { cleanup, fireEvent, screen, waitFor } from "@testing-library/react";
 import { renderWithStatus as render } from "./test/renderWithStatus";
 import { afterEach, expect, it, vi } from "vitest";
 import { TaskOverview } from "./TaskOverview";
-import { clearSelectedGitRepositoriesForTests } from "./gitRepositories";
+import {
+  clearSelectedGitRepositoriesForTests,
+  setSelectedGitRepository,
+} from "./gitRepositories";
 const mocks = vi.hoisted(() => ({ request: vi.fn() }));
 vi.mock("./api", () => ({ request: mocks.request, message: String }));
 afterEach(() => {
@@ -272,4 +275,50 @@ it("stays silent on non-Git projects and summarizes child repositories when pres
   expect(screen.getByText("-2")).toBeTruthy();
   expect(screen.getByText("continue · 分支 · 共 2 个仓库")).toBeTruthy();
   expect(screen.getByRole("button", { name: "状态提示" })).toBeTruthy();
+
+  // Explicitly selected worktrees strip internal .oh-my-code/worktree prefixes and expose full hover title.
+  const evalProject = {
+    id: "eval",
+    name: "Evaluation",
+    path: "/evaluation",
+  };
+  const worktreePath =
+    ".oh-my-code/worktree/dspbench-report-app/feat-mean-score-snapshot-20261029";
+  setSelectedGitRepository("local", evalProject, worktreePath);
+  mocks.request.mockImplementation(async (_host, req) => {
+    if (req.method === "git_review" && req.repo_path === worktreePath)
+      return {
+        kind: "git_review",
+        review: {
+          entries: Array.from({ length: 109 }, (_, i) => ({
+            path: `f-${i}.ts`,
+            binary: false,
+          })),
+          added: 29308,
+          removed: 0,
+          truncated: false,
+        },
+      };
+    throw new Error(`unexpected ${JSON.stringify(req)}`);
+  });
+  view.rerender(
+    <TaskOverview
+      hostId="local"
+      project={evalProject}
+      connected
+      subagents={state}
+      openChanges={vi.fn()}
+      openSubagents={vi.fn()}
+      openInfo={vi.fn()}
+    />,
+  );
+  await screen.findByText("109 个文件");
+  expect(screen.getByText("+29308")).toBeTruthy();
+  expect(screen.getByText("-0")).toBeTruthy();
+  const label = screen.getByText(
+    "dspbench-report-app/feat-mean-score-snapshot-20261029 · 分支",
+  );
+  expect(label.getAttribute("title")).toBe(
+    "dspbench-report-app/feat-mean-score-snapshot-20261029 · 分支",
+  );
 });

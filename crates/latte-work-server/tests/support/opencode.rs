@@ -536,6 +536,7 @@ async fn opencode_child_transcript_is_separate_and_prevents_idle_close() {
         &mut client,
         Request::Subagents {
             session_id: id.clone(),
+            offset: None,
         },
     )
     .await
@@ -747,6 +748,7 @@ async fn opencode_routes_native_command_child_approval_and_preserves_tool_identi
         &mut client,
         Request::Subagents {
             session_id: id.clone(),
+            offset: None,
         },
     )
     .await

@@ -74,6 +74,7 @@ function collector(projectPath?: string, state = newState()) {
     product = false,
     directory = false,
     attachmentName?: string,
+    fromProse = false,
   ) => {
     let path = artifactPath(value);
     if (
@@ -84,6 +85,13 @@ function collector(projectPath?: string, state = newState()) {
       path = path.slice(projectPath.replace(/\/$/, "").length + 1);
     if (!path || !isTaskResourceFile(path, directory, attachmentName)) return;
     path = path.replace(/^\.\//, "");
+    if (fromProse && !path.startsWith("/") && !files.has(path)) {
+      const suffix = `/${path}`;
+      const matched = [...files.keys()]
+        .reverse()
+        .find((existing) => existing.endsWith(suffix));
+      if (matched) path = matched;
+    }
     const entry: InfoFile = {
       path,
       name: title || files.get(path)?.name || path.split("/").at(-1) || path,
@@ -140,7 +148,7 @@ function collector(projectPath?: string, state = newState()) {
       (_match, title: string, target: string) => {
         const value = target.replace(/^<|>$/g, "");
         if (webLink(value)) link(value, title);
-        else file(value, title);
+        else file(value, title, false, false, undefined, true);
         return "";
       },
     );
@@ -156,7 +164,8 @@ function collector(projectPath?: string, state = newState()) {
       link(url);
     }
     for (const match of rest.matchAll(/`((?:\/|\.\/)[^`\n]+)`/g))
-      if (/\/[^/]+\.[^/]+$/.test(match[1])) file(match[1]);
+      if (/\/[^/]+\.[^/]+$/.test(match[1]))
+        file(match[1], undefined, false, false, undefined, true);
   };
   // Streaming fragments are contiguous text events, so assemble before parsing links.
   let body = "",

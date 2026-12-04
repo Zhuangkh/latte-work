@@ -174,3 +174,136 @@ it("restores focus on Escape and closes when focus or pointer leaves the popover
   act(() => screen.getByRole("button", { name: "Other" }).focus());
   expect(screen.queryByRole("dialog")).toBeNull();
 });
+
+it("supports dismissing a single notice and clearing all notices while resurfacing after recovery, changed detail, or fresh retry", () => {
+  const noticeA: StatusNotice = {
+    id: "notice:a",
+    level: "error",
+    title: "远程主机 A 无法连接",
+    detail: "Connection refused",
+  };
+  const noticeB: StatusNotice = {
+    id: "notice:b",
+    level: "warning",
+    title: "完整历史暂不可用",
+    detail: "Please update server",
+  };
+  const issueC: StatusIssue = {
+    id: "issue:c",
+    title: "Report 未能打开",
+    error: "文件不存在",
+    retryToken: 0,
+  };
+  const view = render(
+    <>
+      <StatusCenter />
+      <Source notices={[noticeA, noticeB]} />
+      <Issues issues={[issueC]} />
+    </>,
+  );
+  expect(screen.getByRole("button", { name: "状态提示（3）" })).toBeTruthy();
+  const panel = open();
+  expect(document.activeElement).toBe(
+    panel.getByRole("button", { name: "关闭状态提示" }),
+  );
+  expect(panel.getByRole("button", { name: "全部清理" })).toBeTruthy();
+
+  // Dismiss single notice A; re-rendering identical props keeps it dismissed.
+  fireEvent.click(panel.getByRole("button", { name: `清除 ${noticeA.title}` }));
+  expect(screen.getByRole("button", { name: "状态提示（2）" })).toBeTruthy();
+  expect(panel.queryByText(noticeA.title)).toBeNull();
+  expect(panel.getByText(noticeB.title)).toBeTruthy();
+  expect(document.activeElement).toBe(
+    panel.getByRole("button", { name: "关闭状态提示" }),
+  );
+
+  view.rerender(
+    <>
+      <StatusCenter />
+      <Source notices={[noticeA, noticeB]} />
+      <Issues issues={[issueC]} />
+    </>,
+  );
+  expect(screen.getByRole("button", { name: "状态提示（2）" })).toBeTruthy();
+
+  // Changed error detail for notice A resurfaces it.
+  const updatedA = { ...noticeA, detail: "Host key verification failed" };
+  view.rerender(
+    <>
+      <StatusCenter />
+      <Source notices={[updatedA, noticeB]} />
+      <Issues issues={[issueC]} />
+    </>,
+  );
+  expect(screen.getByRole("button", { name: "状态提示（3）" })).toBeTruthy();
+  expect(panel.getByText("Host key verification failed")).toBeTruthy();
+
+  // Clear all notices at once.
+  fireEvent.click(panel.getByRole("button", { name: "全部清理" }));
+  expect(screen.getByRole("button", { name: "状态提示" })).toBeTruthy();
+  expect(panel.queryByRole("button", { name: "全部清理" })).toBeNull();
+  expect(panel.getByText("当前没有状态提示")).toBeTruthy();
+  expect(document.activeElement).toBe(
+    panel.getByRole("button", { name: "关闭状态提示" }),
+  );
+
+  // Resolving noticeB and failing again later resurfaces noticeB while updatedA stays dismissed.
+  view.rerender(
+    <>
+      <StatusCenter />
+      <Source notices={[updatedA]} />
+      <Issues issues={[issueC]} />
+    </>,
+  );
+  view.rerender(
+    <>
+      <StatusCenter />
+      <Source notices={[updatedA, noticeB]} />
+      <Issues issues={[issueC]} />
+    </>,
+  );
+  expect(screen.getByRole("button", { name: "状态提示（1）" })).toBeTruthy();
+  expect(panel.getByText(noticeB.title)).toBeTruthy();
+
+  // Background automatic polling (pending: false -> true -> false without retryToken change) keeps issueC dismissed.
+  view.rerender(
+    <>
+      <StatusCenter />
+      <Source notices={[updatedA, noticeB]} />
+      <Issues
+        issues={[{ ...issueC, error: "", pending: true, retryToken: 0 }]}
+      />
+    </>,
+  );
+  expect(screen.getByRole("button", { name: "状态提示（1）" })).toBeTruthy();
+  view.rerender(
+    <>
+      <StatusCenter />
+      <Source notices={[updatedA, noticeB]} />
+      <Issues issues={[{ ...issueC, pending: false, retryToken: 0 }]} />
+    </>,
+  );
+  expect(screen.getByRole("button", { name: "状态提示（1）" })).toBeTruthy();
+  expect(panel.queryByText(issueC.title)).toBeNull();
+
+  // An explicit user-initiated retry (retryToken increments 0 -> 1) that settles with the same error resurfaces issueC.
+  view.rerender(
+    <>
+      <StatusCenter />
+      <Source notices={[updatedA, noticeB]} />
+      <Issues
+        issues={[{ ...issueC, error: "", pending: true, retryToken: 1 }]}
+      />
+    </>,
+  );
+  expect(screen.getByRole("button", { name: "状态提示（1）" })).toBeTruthy();
+  view.rerender(
+    <>
+      <StatusCenter />
+      <Source notices={[updatedA, noticeB]} />
+      <Issues issues={[{ ...issueC, pending: false, retryToken: 1 }]} />
+    </>,
+  );
+  expect(screen.getByRole("button", { name: "状态提示（2）" })).toBeTruthy();
+  expect(panel.getByText(issueC.title)).toBeTruthy();
+});

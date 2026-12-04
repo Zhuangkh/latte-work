@@ -5,7 +5,7 @@ import { Image as ImageIcon, ImageOff, LoaderCircle } from "lucide-react";
 import { message } from "./api";
 import { imageRead } from "./AttachmentImage";
 import { classifyLinkHref } from "./inlineReferences";
-import { MessageActionsContext } from "./messageActions";
+import { MessageActionsContext, MessageTurnContext } from "./messageActions";
 import type { SourceData } from "./sourceLoader";
 
 // Same allowlist as attachment thumbnails: server MIME sniffing never offers
@@ -48,6 +48,7 @@ function MessageLocalImage({
   imageKey: string;
 }) {
   const actions = useContext(MessageActionsContext);
+  const turnKey = useContext(MessageTurnContext);
   // Project paths read through the existing bounded project reader; absolute
   // paths outside the project go through the display-only message-image
   // reader, which never touches the per-project reference grants.
@@ -57,8 +58,14 @@ function MessageLocalImage({
   // instead of retriggering the load effect. The boolean form also re-arms
   // the effect if a reader appears later, so loading cannot stall forever.
   const loaderRef = useRef(loader);
+  const projectLoaderRef = useRef(actions.readProjectFile);
+  const externalLoaderRef = useRef(actions.loadExternalImage);
+  const resolveRef = useRef(actions.resolveReference);
   useEffect(() => {
     loaderRef.current = loader;
+    projectLoaderRef.current = actions.readProjectFile;
+    externalLoaderRef.current = actions.loadExternalImage;
+    resolveRef.current = actions.resolveReference;
   });
   const hasLoader = loader !== undefined;
   const projectScope = granted ? (actions.projectRoot ?? null) : null;
@@ -114,7 +121,21 @@ function MessageLocalImage({
     const valid = () => !disposed;
     release();
     setState({ loading: true });
-    void imageRead(() => loaderRef.current!(path, valid), valid)
+    void imageRead(async () => {
+      if (granted && resolveRef.current) {
+        const resolved = await resolveRef.current(
+          { kind: "projectPath", path },
+          turnKey,
+        );
+        if (resolved.kind === "externalPath") {
+          if (!externalLoaderRef.current)
+            throw new Error("当前视图无法加载图片");
+          return externalLoaderRef.current(resolved.path, valid);
+        }
+        return projectLoaderRef.current!(resolved.path, valid);
+      }
+      return loaderRef.current!(path, valid);
+    }, valid)
       .then((data: SourceData) => {
         if (disposed) return;
         if (!isPreviewableImage(data))

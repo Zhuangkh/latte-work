@@ -146,7 +146,7 @@ import {
 | `--radius-island` | `12px` | `StageIsland`, `.sidebar-preview`, `Composer`, user message bubble |
 | `--radius-card` / `--radius-track` | `10px` | `Card`, `CardList`, `DataTable`, `EmptyState`, `ApprovalCard`, `Popover`, `.composer-menu`, `Segmented` track |
 | `--radius-control` | `8px` | **All** buttons, icon buttons, inputs, `SearchInput`, `Select`, `NoticeBanner`, `NavRow`, `MenuRow`, `FloatingPill`, `.activity-well`, workspace tabs, segmented thumbs |
-| `--radius-badge` | `5px` | `<Kbd>`, `<Badge>`, inline `<code>`, `.composer-link-pill`, tool status tags |
+| `--radius-badge` | `5px` | `<Kbd>`, `<Badge>`, inline `<code>`, `.composer-link-pill`, `.annotation-marker`, `.annotation-index`, tool status tags |
 | `--radius-pill` | `999px` | Reserved strictly for `Switch` tracks, status dots, and circular swatches |
 
 Do not introduce arbitrary intermediate radii (`3px`, `18px`, `20px`, `24px`, or
@@ -195,6 +195,14 @@ the subpixel:
       intent="danger"` (muted at rest, crimson on hover), and inline row
       confirmations always follow left-to-right `[取消 (subtle)] [确认移除/删除 (danger)]`
       ordering matching Dialog footers.
+    - **Busy vs Inert Disabled States (`aria-busy="true"` vs `:disabled`)**:
+      Inert `:disabled` controls flatten via explicit token mixes (`opacity: 1`,
+      `transition: none`) rather than group `opacity < 1` transitions so flex
+      reflows inside frosted dialogs never leave WKWebView backing-store strips;
+      actively submitting `busy` buttons (`aria-busy="true"`) wrap their spinner
+      inside `.ui-btn-spinner` and preserve their semantic `primary` / `danger` /
+      `subtle` fill at calm active intensity instead of collapsing into
+      `--color-disabled-bg`.
 
 - **Toolbar Non-Wrap Priority**: Inside `.ui-page-actions > .ui-filter-bar` (e.g.
   `SkillsSettings`), `.ui-search-wrap` uses `flex: 0 1 220px` (`min-width: 150px`)
@@ -283,16 +291,21 @@ To keep every page visually calm, dense, and cohesive:
 
 1. **Modal Settings Shell & Zero Modal-on-Modal (`SettingsPage` + `SettingsPane`)**:
    - `SettingsPage` renders as a centered two-column `14px` modal
-     (`width: min(920px, 100vw - 48px)`, `height: min(640px, 100dvh - 64px)`,
-     `208px` `NavRow` category rail + `SettingsPane` content column) over the
-     inert workbench (`Modal.tsx` focus/inert stack).
-   - Categories: `连接与 Agent`, `SSH 连接`, `模型`, `浏览器`, `外观`, `已归档的聊天`.
+     (`width: min(940px, 100vw - 48px)`, `height: min(660px, 100dvh - 64px)`,
+     `216px` grouped `NavRow` category rail with a top `SearchInput size="sm"`
+     filter + `SettingsPane` content column) over the inert workbench
+     (`Modal.tsx` focus/inert stack, opened via the Sidebar Settings action or `CmdOrCtrl+,`).
+   - Grouped categories:
+     - **AI Capabilities**: `agents`, `providers`, `skills`
+     - **General**: `browser`, `ssh`, `archived`
+     - **Interface**: `appearance`, `shortcuts`
+     - **About**: `about`
    - **Never stack a child form `<Dialog>` atop `SettingsPage`** (except transient
-     system/SSH password prompts). Entity-list pages (`SSHSettings`,
-     `ProviderSettings`) start on a collapsed `<CardList>` summary view and
-     transition in-place into a **Drill-down Subview** (`52px` sticky breadcrumb
-     header `‹ SSH 连接 / 编辑 Devbox` + scrollable `.settings-subview-form` +
-     `54px` sticky footer `[取消] [保存]`).
+     system/SSH password prompts and skill detail/import dialogs). Entity-list
+     pages (`SSHSettings`, `ProviderSettings`, `AgentSettings`) start on a collapsed
+     `<CardList>` summary view and transition in-place into a **Drill-down Subview**
+     (`52px` sticky breadcrumb header `< Parent / Edit Item` + scrollable
+     `.settings-subview-form` + `54px` sticky Save/Cancel footer).
    - `AgentSettings` renders each detected CLI agent as a compact `<ItemRow>` with
      an inline row-tail Provider `<Select size="sm">` and a collapsible `ENV`
      drawer button (`环境变量` / `ENV · N`) inside the same `<CardList>`.
@@ -350,16 +363,17 @@ To keep every page visually calm, dense, and cohesive:
        headings or code.
     4. `--color-text-faint`: Non-textual decorative chrome (`$` prompt sigils,
        `/` separators, resting chevrons, diff line-number gutters; `>= 2.55:1`).
-  - **Surgical Point Anchors & Calm Neutral Composer Focus**: `--color-primary` is
-    reserved for quiet semantic anchors — Markdown hyperlinks, Composer
-    `caret-color`, active sidebar session/nav capsule (`2.5px × 14px`), selected
-    project folder icon, `TurnNavigator` `aria-current="location"` bar,
-    `BrandLogo` working pupil glint, and the Welcome empty-state ambient
-    spotlight. Because `Composer` stays focused throughout most sessions,
-    `:focus-within` (`--shadow-composer-focus`) steps cleanly along the neutral
-    graphite border ramp (`1px` crisp neutral hairline + subtle elevation, zero
-    colored outer glow) so focused input never collides visually with elevated
-    permission warnings (`--color-warning`).
+  - **Surgical Point Anchors & Soft Composer Focus Halo**: `--color-primary` is
+    reserved for high-signal semantic anchors — Markdown hyperlinks, Composer
+    `:focus-within` soft halo (`--shadow-composer-focus`: `1px` `32%–34%`
+    accent-mixed ring + `1.5px` ultra-low-alpha whisper ring + `8px` diffused
+    optical bloom) + `caret-color`,
+    active sidebar session/nav capsule (`2.5px × 14px`), selected project folder
+    icon, `TurnNavigator` `aria-current="location"` bar, `BrandLogo` working
+    pupil glint, and the Welcome empty-state ambient spotlight. Because default
+    Glacier Slate Blue (`#7CA6F2` / `#2B5CD9`) is decoupled from warning amber
+    (`--color-warning` `#E8B658`), the focused Composer remains unmistakable
+    without colliding with elevated permission warnings.
   - **Light-Mode White-on-White & Ink Polarity**: In light themes, `StageIsland`,
     `Card`, `CardList`, `Disclosure`, `Composer`, and form controls
     (`--color-control-bg`) remain crisp canvas white (`#FFFFFF` in default light)
@@ -458,7 +472,10 @@ var(--color-border)`) `.activity-well` containers:
     section (labeled `错误输出` when `status === "failed"`).
 - **Diff Well (`.activity-well--diff`)**: Header with `file_path` + tabular
   `<DiffStat>` (`+add -del` or `差异已简化` warning badge) above `.activity-diff-lines`
-  with `38px` tabular line-number gutter and `2.5px` emerald/coral left bars.
+  with GitHub-style dual `38px + 38px` old/new tabular line-number gutters
+  (`--color-diff-add-gutter-bg` / `--color-diff-del-gutter-bg`), a `22px`
+  non-selectable `+` / `-` sign column, `2.5px` emerald/coral left bars, and
+  distinct green/crimson row fills + `<CodeSyntax>` lexical highlighting.
 - **Code / Search Well (`.activity-well--code`)**: Header with target path/pattern
   + `行范围` metadata above bounded monospace output.
 - **Approval Alignment Contract**: Resolved `<ApprovalCard presentation="record">`
@@ -527,6 +544,23 @@ var(--color-border)`) `.activity-well` containers:
     centered in `.composer-context` with `display: inline-flex; align-items:
     center; height: 28px; padding: 0 10px; line-height: 1` and zero vertical
     baseline drift.
+- **Composer Active Task Dock (`ComposerTaskDock.tsx`)**:
+  - Left-aligned inside `.composer-context` (`height: var(--control-height-sm)`
+    `28px`, `border-radius: var(--radius-control)` `8px` — never `999px` pills),
+    rendering `子智能体` and `后台任务` subtle tactile triggers **only** while
+    `running` or `paused` items exist in that category (collapsed by default;
+    zero idle chrome; unconfirmed/disconnected items downgrade to `unknown` and
+    do not claim live activity).
+  - Each trigger displays `<StatusSignal>` (`running` 3-dot emerald pulse or
+    `waiting` amber pause) + label + tabular count (`tabular-nums`) + rotating
+    `13px` chevron.
+  - Clicking a trigger expands a `10px` `<Card className="composer-task-drawer">`
+    (`--color-card`, `--shadow-card`, `34px` header + `1px` hairline-divided
+    rows up to `max-height: 184px`) **directly above** `.composer-context` so the
+    clicked trigger never shifts beneath the cursor, showing live `1s`-ticking
+    elapsed durations (`--font-ui` + `tabular-nums`), raw shell commands in
+    `--font-code`, click-to-open subagent detail navigation, `Escape` focus
+    restoration, and automatic collapse as soon as active tasks finish.
 
 ### Rich WYSIWYG Markdown Composer & Ultra-Compact `@` / `/` Menus
 
@@ -541,16 +575,24 @@ var(--color-border)`) `.activity-well` containers:
       render as compact atomic inline pills with a `Globe` icon + label (`🌐 文档`).
     - **Inline Command & Skill Pills (`.composer-command-pill`)**: Completed
       slash commands and skills (`/doc-coauthoring`, `/compact`, `/agents`,
-      `/model`, `/effort`, `/side`) render as borderless sky-blue atomic inline
-      tokens (`14px` semantic command/skill SVG icon + bare command/skill `name`
-      without leading `/`), while serializing losslessly back to `/name` on
-      submit or copy.
+      `/model`, `/effort`, `/side`) render as sky-blue atomic inline tokens
+      (`14px` semantic command/skill SVG icon with `align-self: center` +
+      baseline-aligned bare command/skill `name` using `overflow: clip` and an
+      inset `1px` selection ring so adjacent CJK/Latin text shares an exact
+      baseline without top-border clipping), reveal a `350ms`-delayed hover
+      card displaying the command/skill badge, title, description, argument
+      hint, and resolved skill directory when available, and serialize
+      losslessly back to `/name` on submit or copy.
     - **GFM Tables & Code Blocks**: Live bordered Markdown tables (`th` in
       `--color-well`) and fenced `.composer-md-codeblock` blocks displaying their
       `data-language` label in the top-left header strip.
     - **Inline `@` Reference Chips (`.composer-inline-reference`)**: Atomic
       file/directory/image chips interleaved seamlessly with prose and Markdown
       blocks.
+- **Sent User Message Lightweight Markdown (`UserMessage` + `UserMessageMarkdown`)**:
+  - Plain-text prompts render directly inside `.user-message` without extra DOM wrappers; prompts containing `@` inline file/directory references, Markdown links, bare `http(s)` URLs, inline/fenced code, emphasis, lists, blockquotes, or GFM tables render via `.user-message-markdown` while preserving single-newline (`\n`) soft breaks and exact raw-text copy via `CopyButton`.
+  - Inline `@` file and directory references persist their character `offset` inside the reference manifest and render in-place inside `.user-message` via `.composer-inline-reference.user-inline-reference` (matching Composer's inline reference chip, with click-to-open and right-click file actions when available), while uploaded/pasted external attachments continue rendering in `.user-message-attachments`.
+  - Web links (`[label](https://...)` and bare `https://...` autolinks, including URLs adjacent to Chinese fullwidth punctuation) render as interactive `<WebLink className="user-message-link">` pills (`Globe` icon + single-line `text-overflow: ellipsis` `.user-message-link-label` matching `.composer-link-pill` + full URL tooltip and right-click `LinkMenu`).
 - **Ultra-Compact `28px` `@` Reference & `/` Command Menus (`.composer-menu`)**:
   - **High-Density Chrome-Free List**: `10px` elevated popover (`padding: 4px`,
     `gap: 1px`, zero horizontal row dividers, zero redundant top title bar or
@@ -568,3 +610,26 @@ var(--color-border)`) `.activity-well` containers:
     - `Enter`: Immediately selects and attaches the highlighted file, directory
       chip, or slash command.
     - `Escape`: Dismisses the menu while preserving typed text.
+
+### Interactive Diagram Whiteboard (`DiagramWhiteboard`, `asciiDiagram`, `mermaidDiagram`)
+
+- **Dual-Engine Diagram Recognition in `MessageContent`**:
+  - **2D Box-Drawing Architecture Diagrams (`ascii`)**: Automatically detects
+    closed Unicode/ASCII 2D boxes and multi-line connector-arrow topologies in
+    unlabeled/`text`/`ascii` code blocks (while leaving directory `tree` outputs,
+    Markdown pipe tables, and typed source code as plain `<CodeBlock>`), mapping
+    East Asian wide code points to 2 columns and normalizing CJK width-drifted
+    right borders into rounded vector cards, double-line buses, arrowheads, and
+    `[Node]` chips.
+  - **Lazy Theme-Synced `mermaid` Diagrams**: Splits `mermaid` into an on-demand
+    async chunk, enforces `securityLevel: "strict"` + pure SVG `<text>`
+    (`htmlLabels: false`) + DOM SVG sanitization, and re-renders live on
+    `latte-work:appearance` theme switches.
+- **Shadow-Isolated Dot-Grid Canvas & Fullscreen Lightbox**:
+  - Mounts rendered SVGs inside an open `ShadowRoot` while keeping `<pre hidden>`
+    in the light DOM so CSS `<style>` rules stay isolated and `annotations.ts`
+    character-offset prose ranges remain 100% invariant across board/source
+    toggles, zooming, panning, and async Mermaid streaming.
+  - Supports pointer drag-to-pan, cursor-anchored `Cmd/Ctrl + Wheel` (or trackpad
+    pinch) zoom, floating zoom, fit-to-view, and fullscreen HUD controls, and a
+    focus-trapped fullscreen `<Modal>` preview.

@@ -53,7 +53,9 @@ export function Button({
       {...props}
     >
       {busy ? (
-        <LoaderCircle size={iconPx} className="spin" aria-hidden="true" />
+        <span className="ui-btn-spinner" aria-hidden="true">
+          <LoaderCircle size={iconPx} className="spin" />
+        </span>
       ) : (
         leading
       )}
@@ -104,7 +106,9 @@ export function IconButton({
       {...props}
     >
       {busy ? (
-        <LoaderCircle size={iconPx} className="spin" aria-hidden="true" />
+        <span className="ui-btn-spinner" aria-hidden="true">
+          <LoaderCircle size={iconPx} className="spin" />
+        </span>
       ) : (
         children
       )}

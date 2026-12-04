@@ -594,7 +594,14 @@ async fn denies_permissions_and_bounds_paths_and_failures() {
         ));
         let pid = agent_pid(project.path());
         send(&mut c, &id, text, text).await;
-        wait(&mut c, &id, Status::Unknown).await;
+        let events = wait(&mut c, &id, Status::Failed).await;
+        assert!(events.iter().any(|e| matches!(
+            e.event,
+            EventKind::State {
+                status: Status::Failed,
+                ..
+            }
+        )));
         assert_gone(pid).await;
         let Response::Session { session } = ask(
             &mut c,
@@ -609,10 +616,17 @@ async fn denies_permissions_and_bounds_paths_and_failures() {
         let close_id = session
             .agent_close_pending
             .expect("native close evidence is missing");
-        assert!(
-            matches!(ask(&mut c, Request::ConfirmAgentClosed { session_id: id.clone(), close_id }).await,
-            Response::Session { session } if session.agent_close_pending.is_none())
-        );
+        assert!(matches!(
+            ask(
+                &mut c,
+                Request::ConfirmAgentClosed {
+                    session_id: id.clone(),
+                    close_id,
+                }
+            )
+            .await,
+            Response::Session { session } if session.agent_close_pending.is_none()
+        ));
     }
 }
 #[tokio::test]
@@ -3539,18 +3553,11 @@ async fn quit_drains_late_task_starts_and_preserves_unconfirmed_shutdown() {
 }
 
 #[tokio::test]
-async fn claude_crash_before_task_started_leaves_detached_process_and_fences_reopen() {
-    use latte_work_protocol::lifecycle::Resource;
+async fn claude_crash_reaps_owned_group_preserves_failure_and_allows_direct_continuation() {
     let host = Host::start().await;
     let project = tempfile::tempdir().unwrap();
     let mut client = host.client().await;
     let id = session(&mut client, project.path()).await;
-    let server_id = client.server_id().to_owned();
-    let resources = vec![Resource::AgentSession(id.clone())];
-    client
-        .claim_resources("app".into(), resources.clone())
-        .await
-        .unwrap();
     send(
         &mut client,
         &id,
@@ -3558,7 +3565,7 @@ async fn claude_crash_before_task_started_leaves_detached_process_and_fences_reo
         "background-detached-crash",
     )
     .await;
-    wait(&mut client, &id, Status::Unknown).await;
+    wait(&mut client, &id, Status::Failed).await;
     let pid = Pid::from_raw(
         std::fs::read_to_string(project.path().join("crashed-background-pid"))
             .unwrap()
@@ -3570,7 +3577,7 @@ async fn claude_crash_before_task_started_leaves_detached_process_and_fences_reo
         "detached fixture must survive the native crash"
     );
 
-    let Response::Session { session } = ask(
+    let Response::Session { session: crashed } = ask(
         &mut client,
         Request::Session {
             session_id: id.clone(),
@@ -3580,42 +3587,697 @@ async fn claude_crash_before_task_started_leaves_detached_process_and_fences_reo
     else {
         panic!("session");
     };
-    let close_id = session
+    let close_id = crashed
         .agent_close_pending
-        .expect("crash has no closing receipt");
-    assert!(matches!(ask(&mut client, Request::OpenAgentSession {
-        session_id: id.clone(), provider: None,
-    }).await, Response::Error { message, .. } if message.contains("待确认")));
-    assert!(
-        client
-            .close_owned_resources(server_id, "app".into(), resources)
-            .await
-            .is_err()
-    );
-    assert!(process_is_running(pid));
+        .expect("detached child without native drain must retain unconfirmed background evidence");
 
-    // Only the test owns this PID. Model the user's explicit verification
-    // before releasing the durable fence.
-    kill(pid, Signal::SIGTERM).unwrap();
-    let deadline = Instant::now() + Duration::from_secs(3);
-    while process_is_running(pid) {
-        assert!(Instant::now() < deadline);
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-    assert!(matches!(ask(&mut client, Request::ConfirmAgentClosed {
-        session_id: id.clone(), close_id,
-    }).await, Response::Session { session } if session.agent_close_pending.is_none()));
+    let resource = latte_work_protocol::lifecycle::Resource::AgentSession(id.clone());
+    let server_id = client.server_id().to_owned();
+    client
+        .claim_resources("app".into(), vec![resource.clone()])
+        .await
+        .unwrap();
+
+    // Continuing the conversation works directly without manual close confirmation,
+    // while keeping background-write uncertainty fenced on the resumed turn, Undo,
+    // Archive, and Quit.
+    assert!(matches!(
+        ask(
+            &mut client,
+            Request::UndoTurnChanges {
+                session_id: id.clone(),
+                request_id: "crash-with-detached-shell".into(),
+            }
+        )
+        .await,
+        Response::Error { .. }
+    ));
     assert!(matches!(
         ask(
             &mut client,
             Request::OpenAgentSession {
-                session_id: id,
+                session_id: id.clone(),
                 provider: None,
             }
         )
         .await,
         Response::Ok
     ));
+    send(&mut client, &id, "resume-after-crash", "hello").await;
+    wait(&mut client, &id, Status::Completed).await;
+
+    let Response::LastTurnChanges {
+        changes: Some(resumed_changes),
+    } = ask(
+        &mut client,
+        Request::LastTurnChanges {
+            session_id: id.clone(),
+            offset: None,
+            path: None,
+        },
+    )
+    .await
+    else {
+        panic!("last turn changes");
+    };
+    assert_eq!(resumed_changes.request_id, "resume-after-crash");
+    assert!(
+        resumed_changes.background_pending,
+        "turn executed while detached writer was unconfirmed must record background_pending"
+    );
+    assert!(matches!(
+        ask(
+            &mut client,
+            Request::UndoTurnChanges {
+                session_id: id.clone(),
+                request_id: "resume-after-crash".into(),
+            }
+        )
+        .await,
+        Response::Error { .. }
+    ));
+    assert!(matches!(
+        ask(
+            &mut client,
+            Request::ArchiveSession {
+                session_id: id.clone(),
+                archived: true,
+            }
+        )
+        .await,
+        Response::Error { .. }
+    ));
+    let mut quit_client = host.client().await;
+    assert!(
+        quit_client
+            .close_owned_resources(server_id.clone(), "app".into(), vec![resource.clone()])
+            .await
+            .is_err(),
+        "Quit must stay fenced while detached background writer is unconfirmed"
+    );
+
+    kill(pid, Signal::SIGTERM).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while process_is_running(pid) {
+        assert!(Instant::now() < deadline);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    assert!(matches!(
+        ask(
+            &mut client,
+            Request::ConfirmAgentClosed {
+                session_id: id.clone(),
+                close_id,
+            }
+        )
+        .await,
+        Response::Session { session } if session.agent_close_pending.is_none()
+    ));
+    // Even after confirming closure, the turn that ran concurrently with the
+    // unconfirmed detached process keeps its background_pending fence.
+    assert!(matches!(
+        ask(
+            &mut client,
+            Request::UndoTurnChanges {
+                session_id: id.clone(),
+                request_id: "resume-after-crash".into(),
+            }
+        )
+        .await,
+        Response::Error { .. }
+    ));
+    quit_client
+        .close_owned_resources(server_id, "app".into(), vec![resource])
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn rejected_send_at_64_session_cap_preserves_unconfirmed_close_record() {
+    let host = Host::start().await;
+    let project = tempfile::tempdir().unwrap();
+    let mut client = host.client().await;
+    let Response::Project { project: proj } = ask(
+        &mut client,
+        Request::AddProject {
+            path: project.path().to_string_lossy().into_owned(),
+            name: None,
+        },
+    )
+    .await
+    else {
+        panic!("project");
+    };
+
+    // Retain 64 live session actors on the host.
+    let mut retained_ids = Vec::with_capacity(64);
+    for _ in 0..64 {
+        let Response::Session { session: s } = ask(
+            &mut client,
+            Request::CreateSession {
+                project_id: proj.id.clone(),
+                agent: "claude".into(),
+            },
+        )
+        .await
+        else {
+            panic!("create session");
+        };
+        assert!(matches!(
+            ask(
+                &mut client,
+                Request::OpenAgentSession {
+                    session_id: s.id.clone(),
+                    provider: None,
+                }
+            )
+            .await,
+            Response::Ok
+        ));
+        retained_ids.push(s.id);
+    }
+
+    // Create 65th session with a durable unconfirmed close token and no live actor.
+    let Response::Session { session: target } = ask(
+        &mut client,
+        Request::CreateSession {
+            project_id: proj.id,
+            agent: "claude".into(),
+        },
+    )
+    .await
+    else {
+        panic!("target session");
+    };
+    let db = rusqlite::Connection::open(host.directory.path().join("state.sqlite")).unwrap();
+    db.execute(
+        "INSERT INTO unconfirmed_agent_closes(session_id,reason,close_id) VALUES (?1,'close unconfirmed','preserved-close-64')",
+        [&target.id],
+    )
+    .unwrap();
+
+    for method_queued in [false, true] {
+        let req = if method_queued {
+            Request::SendQueued {
+                session_id: target.id.clone(),
+                request_id: "rejected-queued".into(),
+                text: "hello".into(),
+                model: None,
+                provider: Some(latte_work_protocol::TurnProvider::Cli),
+                effort: None,
+                permission_mode: None,
+            }
+        } else {
+            Request::Send {
+                session_id: target.id.clone(),
+                request_id: "rejected-send".into(),
+                text: "hello".into(),
+                model: None,
+                provider: None,
+                effort: None,
+                permission_mode: None,
+            }
+        };
+        assert!(
+            matches!(ask(&mut client, req).await, Response::Error { message, .. } if message.contains("64")),
+            "65th session send must fail at the 64-actor cap"
+        );
+    }
+
+    let Response::Session { session: after } = ask(
+        &mut client,
+        Request::Session {
+            session_id: target.id.clone(),
+        },
+    )
+    .await
+    else {
+        panic!("session after rejected send");
+    };
+    assert_eq!(
+        after.agent_close_pending.as_deref(),
+        Some("preserved-close-64"),
+        "rejected send must not erase or rotate unconfirmed_agent_closes"
+    );
+    let raw_close_id: Option<String> = db
+        .query_row(
+            "SELECT close_id FROM unconfirmed_agent_closes WHERE session_id=?1",
+            [&target.id],
+            |r| r.get(0),
+        )
+        .ok();
+    assert_eq!(raw_close_id.as_deref(), Some("preserved-close-64"));
+
+    for id in retained_ids {
+        let _ = ask(
+            &mut client,
+            Request::CloseAgentSession {
+                session_id: id,
+                only_if_idle: Some(false),
+            },
+        )
+        .await;
+    }
+}
+
+#[tokio::test]
+async fn cancel_timeout_propagates_stopped_persistence_failure() {
+    let host = Host::start_with_environment(&[(
+        "LATTE_FIXTURE_INTERRUPT_DELAY",
+        std::ffi::OsStr::new("15"),
+    )])
+    .await;
+    let project = tempfile::tempdir().unwrap();
+    let mut client = host.client().await;
+    let id = session(&mut client, project.path()).await;
+    // Delay native interrupt past 10s so Cancel exercises the Stop-timeout path.
+    send(&mut client, &id, "hang-stop-db-fail", "hang").await;
+    wait(&mut client, &id, Status::Running).await;
+
+    let db = rusqlite::Connection::open(host.directory.path().join("state.sqlite")).unwrap();
+    db.execute_batch(
+        "CREATE TRIGGER fail_stopped_persist
+         BEFORE UPDATE OF data ON sessions
+         WHEN instr(NEW.data, '\"status\":\"stopped\"') > 0
+         BEGIN
+             SELECT RAISE(ABORT, 'disk full on stopped');
+         END;",
+    )
+    .unwrap();
+
+    let cancel_res = ask(
+        &mut client,
+        Request::Cancel {
+            session_id: id.clone(),
+        },
+    )
+    .await;
+    assert!(
+        matches!(&cancel_res, Response::Error { message, .. } if message.contains("disk full on stopped")),
+        "Cancel must return an error when Stopped state persistence fails, got: {cancel_res:?}"
+    );
+    db.execute_batch("DROP TRIGGER fail_stopped_persist;")
+        .unwrap();
+}
+
+#[tokio::test]
+async fn sibling_session_turn_overlapping_unconfirmed_exit_stays_undo_fenced_after_confirmation() {
+    let host = Host::start().await;
+    let project = tempfile::tempdir().unwrap();
+    let mut client = host.client().await;
+    let Response::Project { project: proj } = ask(
+        &mut client,
+        Request::AddProject {
+            path: project.path().to_string_lossy().into_owned(),
+            name: None,
+        },
+    )
+    .await
+    else {
+        panic!("project");
+    };
+    let Response::Session { session: session_a } = ask(
+        &mut client,
+        Request::CreateSession {
+            project_id: proj.id.clone(),
+            agent: "claude".into(),
+        },
+    )
+    .await
+    else {
+        panic!("session A");
+    };
+    let Response::Session { session: session_b } = ask(
+        &mut client,
+        Request::CreateSession {
+            project_id: proj.id,
+            agent: "claude".into(),
+        },
+    )
+    .await
+    else {
+        panic!("session B");
+    };
+
+    // Session B starts first and pauses waiting for tool approval.
+    send(&mut client, &session_b.id, "b-overlap-turn", "approve").await;
+    let b_events = wait(&mut client, &session_b.id, Status::Waiting).await;
+    let approval_id = b_events
+        .iter()
+        .find_map(|e| match &e.event {
+            EventKind::Approval { request_id, .. } => Some(request_id.clone()),
+            _ => None,
+        })
+        .expect("approval request id");
+
+    // Session A crashes leaving an unconfirmed detached background writer.
+    send(
+        &mut client,
+        &session_a.id,
+        "a-crash-turn",
+        "background-detached-crash",
+    )
+    .await;
+    wait(&mut client, &session_a.id, Status::Failed).await;
+    let detached_pid = Pid::from_raw(
+        std::fs::read_to_string(project.path().join("crashed-background-pid"))
+            .unwrap()
+            .parse()
+            .unwrap(),
+    );
+
+    // Simulate external/detached file creation while A's background writes are unconfirmed.
+    let parallel_note = project.path().join("parallel-note.txt");
+    std::fs::write(&parallel_note, "from unconfirmed background window\n").unwrap();
+
+    // Approve B so B finishes and freezes its turn snapshot while A is unconfirmed.
+    assert!(matches!(
+        ask(
+            &mut client,
+            Request::Approve {
+                session_id: session_b.id.clone(),
+                request_id: approval_id,
+                allow: true,
+            }
+        )
+        .await,
+        Response::Ok
+    ));
+    wait(&mut client, &session_b.id, Status::Completed).await;
+
+    let Response::LastTurnChanges {
+        changes: Some(b_changes),
+    } = ask(
+        &mut client,
+        Request::LastTurnChanges {
+            session_id: session_b.id.clone(),
+            offset: None,
+            path: None,
+        },
+    )
+    .await
+    else {
+        panic!("B turn changes");
+    };
+    assert!(
+        b_changes.background_pending,
+        "sibling session turn overlapping A's unconfirmed exit must persist background_pending=true"
+    );
+
+    // Reap A's detached child and confirm A closed.
+    let _ = kill(detached_pid, Signal::SIGTERM);
+    assert_gone(detached_pid.as_raw()).await;
+    let Response::Session { session: a_state } = ask(
+        &mut client,
+        Request::Session {
+            session_id: session_a.id.clone(),
+        },
+    )
+    .await
+    else {
+        panic!("session A state");
+    };
+    let close_a = a_state.agent_close_pending.expect("A close_id");
+    assert!(matches!(
+        ask(
+            &mut client,
+            Request::ConfirmAgentClosed {
+                session_id: session_a.id.clone(),
+                close_id: close_a,
+            }
+        )
+        .await,
+        Response::Session { session } if session.agent_close_pending.is_none()
+    ));
+
+    // Even after A is confirmed, reverting B's overlapping turn must stay blocked and keep parallel-note.txt!
+    assert!(matches!(
+        ask(
+            &mut client,
+            Request::UndoTurnChanges {
+                session_id: session_b.id.clone(),
+                request_id: "b-overlap-turn".into(),
+            }
+        )
+        .await,
+        Response::Error { .. }
+    ));
+    assert!(
+        parallel_note.exists(),
+        "parallel-note.txt must never be deleted by reverting B's overlapping turn"
+    );
+}
+
+#[tokio::test]
+async fn consecutive_unconfirmed_exits_rotate_close_id_and_reject_stale_confirmation() {
+    let host = Host::start().await;
+    let project = tempfile::tempdir().unwrap();
+    let mut client = host.client().await;
+    let id = session(&mut client, project.path()).await;
+
+    send(&mut client, &id, "crash-1", "background-detached-crash").await;
+    wait(&mut client, &id, Status::Failed).await;
+    let pid_1 = Pid::from_raw(
+        std::fs::read_to_string(project.path().join("crashed-background-pid"))
+            .unwrap()
+            .parse()
+            .unwrap(),
+    );
+    let _ = kill(pid_1, Signal::SIGTERM);
+    assert_gone(pid_1.as_raw()).await;
+
+    let Response::Session { session: s1 } = ask(
+        &mut client,
+        Request::Session {
+            session_id: id.clone(),
+        },
+    )
+    .await
+    else {
+        panic!("s1");
+    };
+    let close_1 = s1.agent_close_pending.expect("first close_id");
+
+    // Second abnormal exit on the same session without confirming the first.
+    send(&mut client, &id, "crash-2", "background-detached-crash").await;
+    wait(&mut client, &id, Status::Failed).await;
+    let pid_2 = Pid::from_raw(
+        std::fs::read_to_string(project.path().join("crashed-background-pid"))
+            .unwrap()
+            .parse()
+            .unwrap(),
+    );
+    let _ = kill(pid_2, Signal::SIGTERM);
+    assert_gone(pid_2.as_raw()).await;
+
+    let Response::Session { session: s2 } = ask(
+        &mut client,
+        Request::Session {
+            session_id: id.clone(),
+        },
+    )
+    .await
+    else {
+        panic!("s2");
+    };
+    let close_2 = s2.agent_close_pending.expect("second close_id");
+    assert_ne!(
+        close_1, close_2,
+        "second unconfirmed exit must rotate close_id"
+    );
+
+    // Confirming with the stale first close_id must fail and keep close_2 pending.
+    assert!(matches!(
+        ask(
+            &mut client,
+            Request::ConfirmAgentClosed {
+                session_id: id.clone(),
+                close_id: close_1,
+            }
+        )
+        .await,
+        Response::Error { .. }
+    ));
+    let Response::Session {
+        session: still_pending,
+    } = ask(
+        &mut client,
+        Request::Session {
+            session_id: id.clone(),
+        },
+    )
+    .await
+    else {
+        panic!("still_pending");
+    };
+    assert_eq!(
+        still_pending.agent_close_pending.as_deref(),
+        Some(close_2.as_str())
+    );
+
+    assert!(matches!(
+        ask(
+            &mut client,
+            Request::ConfirmAgentClosed {
+                session_id: id.clone(),
+                close_id: close_2,
+            }
+        )
+        .await,
+        Response::Session { session } if session.agent_close_pending.is_none()
+    ));
+}
+
+#[tokio::test]
+async fn failed_close_promotion_rolls_back_admission_and_allows_clean_retry_across_send_and_queue()
+{
+    let host = Host::start().await;
+    let project = tempfile::tempdir().unwrap();
+    let mut client = host.client().await;
+    let id = session(&mut client, project.path()).await;
+
+    let db = rusqlite::Connection::open(host.directory.path().join("state.sqlite")).unwrap();
+    db.execute(
+        "INSERT INTO unconfirmed_agent_closes(session_id,reason,close_id) VALUES (?1,'close unconfirmed','atomic-close-token')",
+        [&id],
+    )
+    .unwrap();
+    db.execute_batch(
+        "CREATE TRIGGER fail_bg_promotion
+         BEFORE INSERT ON unconfirmed_background_writes
+         BEGIN
+             SELECT RAISE(ABORT, 'bg promotion failed');
+         END;",
+    )
+    .unwrap();
+
+    // Direct Send fails during close promotion -> request & Running status must NOT commit.
+    let failed_send = send(&mut client, &id, "atomic-req-1", "hello").await;
+    assert!(
+        matches!(&failed_send, Response::Error { message, .. } if message.contains("bg promotion failed")),
+        "expected atomic rollback error, got: {failed_send:?}"
+    );
+    let Response::Session {
+        session: rolled_back,
+    } = ask(
+        &mut client,
+        Request::Session {
+            session_id: id.clone(),
+        },
+    )
+    .await
+    else {
+        panic!("rolled_back");
+    };
+    assert!(!rolled_back.status.active());
+    assert_eq!(
+        rolled_back.agent_close_pending.as_deref(),
+        Some("atomic-close-token")
+    );
+
+    // Remove fault and retry with the exact same request_id -> must launch Agent and complete!
+    db.execute_batch("DROP TRIGGER fail_bg_promotion;").unwrap();
+    let retry_send = send(&mut client, &id, "atomic-req-1", "hello").await;
+    assert!(
+        matches!(retry_send, Response::Accepted { duplicate: false }),
+        "retrying after rolled-back admission must be accepted as fresh, got: {retry_send:?}"
+    );
+    wait(&mut client, &id, Status::Completed).await;
+
+    // Also verify Subagents per-page `truncated` flag and active-first Page 1 for 513 items:
+    // items 0..512 are Completed, item 512 is Running (with an older timestamp than Completed items).
+    for n in 0..513 {
+        let is_running = n == 512;
+        let status = if is_running {
+            latte_work_protocol::SubagentStatus::Running
+        } else {
+            latte_work_protocol::SubagentStatus::Completed
+        };
+        let ts = if is_running { 0.5 } else { (n + 1) as f64 };
+        db.execute(
+            "INSERT INTO subagents(session_id,id,native_id,tool_use_id,active,at,data) VALUES (?1,?2,?2,NULL,?3,?4,?5)",
+            rusqlite::params![
+                &id,
+                format!("wire-sub-{n}"),
+                i32::from(is_running),
+                ts,
+                serde_json::to_string(&latte_work_protocol::Subagent {
+                    id: format!("wire-sub-{n}"),
+                    native_id: format!("wire-sub-{n}"),
+                    tool_use_id: None,
+                    title: format!("Task {n}"),
+                    agent_type: None,
+                    status,
+                    summary: None,
+                    last_tool: None,
+                    started_at: Some(0.5),
+                    updated_at: ts,
+                })
+                .unwrap()
+            ],
+        )
+        .unwrap();
+    }
+    let Response::Subagents {
+        tasks: p1,
+        truncated: t1,
+        next_offset: next1,
+        ..
+    } = ask(
+        &mut client,
+        Request::Subagents {
+            session_id: id.clone(),
+            offset: None,
+        },
+    )
+    .await
+    else {
+        panic!("subagents page 1");
+    };
+    assert_eq!(p1.len(), 512);
+    assert_eq!(
+        p1[0].id, "wire-sub-512",
+        "Page 1 must surface the running 513th subagent first for legacy single-page clients"
+    );
+    assert_eq!(p1[0].status, latte_work_protocol::SubagentStatus::Running);
+    assert!(
+        t1,
+        "first page of 513 must set truncated=true for legacy single-page clients"
+    );
+    assert!(next1.is_some());
+
+    // Promote the single remaining Page-2 item (`wire-sub-0`) to active=1 between pages;
+    // snapshot cursor must still return all 513 distinct subagents without duplicates.
+    db.execute(
+        "UPDATE subagents SET active=1, at=9999.0 WHERE session_id=?1 AND id='wire-sub-0'",
+        rusqlite::params![&id],
+    )
+    .unwrap();
+
+    let Response::Subagents {
+        tasks: p2,
+        truncated: t2,
+        next_offset: next2,
+        ..
+    } = ask(
+        &mut client,
+        Request::Subagents {
+            session_id: id,
+            offset: next1,
+        },
+    )
+    .await
+    else {
+        panic!("subagents page 2");
+    };
+    assert_eq!(p2.len(), 1);
+    assert_eq!(p2[0].id, "wire-sub-0");
+    assert!(!t2, "final page must clear truncated=false");
+    assert!(next2.is_none());
+    let unique: std::collections::HashSet<_> =
+        p1.iter().chain(p2.iter()).map(|t| t.id.as_str()).collect();
+    assert_eq!(unique.len(), 513);
 }
 
 #[tokio::test]
@@ -4000,6 +4662,7 @@ async fn native_child_transcript_is_cached_without_reopening_an_agent_or_replayi
         &mut client,
         Request::Subagents {
             session_id: id.clone(),
+            offset: None,
         },
     )
     .await
@@ -4213,6 +4876,7 @@ async fn subagent_process_history_survives_reconnect_without_entering_parent_tra
             &mut client,
             Request::Subagents {
                 session_id: id.clone(),
+                offset: None,
             },
         )
         .await
@@ -5364,7 +6028,7 @@ async fn opening_old_provider_history_resolves_model_without_replaying_prompt() 
         ask(
             &mut client,
             Request::Send {
-                provider: Some(TurnProvider::Cli),
+                provider: Some(latte_work_protocol::TurnProvider::Cli),
                 session_id: id.clone(),
                 request_id: "old-alias".into(),
                 text: "identity".into(),
@@ -5545,6 +6209,7 @@ async fn persisted_handback_report_is_read_without_reopening_or_replaying_agent(
         &mut client,
         Request::Subagents {
             session_id: id.clone(),
+            offset: None,
         },
     )
     .await
@@ -5649,11 +6314,12 @@ async fn subagents_native_commands_snapshot_reconnect_and_close_share_one_protoc
         &mut client,
         Request::Subagents {
             session_id: id.clone(),
+            offset: None,
         },
     )
     .await;
     assert!(
-        matches!(snapshot, Response::Subagents {tasks, truncated:false} if tasks.len()==1 && tasks[0].status == SubagentStatus::Running && tasks[0].native_id == "native-child" && tasks[0].last_tool.as_deref()==Some("Read") && tasks[0].agent_type.as_deref()==Some("Explore"))
+        matches!(snapshot, Response::Subagents {tasks, truncated:false, next_offset: None, ..} if tasks.len()==1 && tasks[0].status == SubagentStatus::Running && tasks[0].native_id == "native-child" && tasks[0].last_tool.as_deref()==Some("Read") && tasks[0].agent_type.as_deref()==Some("Explore"))
     );
     drop(client);
     let mut client = host.client().await;
@@ -5665,11 +6331,11 @@ async fn subagents_native_commands_snapshot_reconnect_and_close_share_one_protoc
             .any(|event| matches!(&event.event, EventKind::User {text,..} if text=="/agents"))
     );
     assert!(
-        matches!(ask(&mut client, Request::Subagents {session_id:id.clone()}).await, Response::Subagents {tasks,..} if tasks.len()==1 && tasks[0].status==SubagentStatus::Stopped && tasks[0].summary.as_deref()==Some("Stopped by native command") && tasks[0].agent_type.as_deref()==Some("Explore"))
+        matches!(ask(&mut client, Request::Subagents {session_id:id.clone(), offset: None}).await, Response::Subagents {tasks,..} if tasks.len()==1 && tasks[0].status==SubagentStatus::Stopped && tasks[0].summary.as_deref()==Some("Stopped by native command") && tasks[0].agent_type.as_deref()==Some("Explore"))
     );
     let another = session(&mut client, folder.path()).await;
     assert!(
-        matches!(ask(&mut client, Request::Subagents {session_id:another}).await, Response::Subagents {tasks,..} if tasks.is_empty())
+        matches!(ask(&mut client, Request::Subagents {session_id:another, offset: None}).await, Response::Subagents {tasks,..} if tasks.is_empty())
     );
     send(&mut client, &id, "background-child", "background").await;
     wait(&mut client, &id, Status::Completed).await;
@@ -5682,8 +6348,52 @@ async fn subagents_native_commands_snapshot_reconnect_and_close_share_one_protoc
     )
     .await;
     assert!(
-        matches!(ask(&mut client, Request::Subagents {session_id:id}).await, Response::Subagents {tasks,..} if tasks.iter().all(|task| !task.status.active()) && tasks.iter().any(|task| task.native_id=="bg-task" && task.status==SubagentStatus::Stopped))
+        matches!(ask(&mut client, Request::Subagents {session_id:id, offset: None}).await, Response::Subagents {tasks,..} if tasks.iter().all(|task| !task.status.active()) && tasks.iter().any(|task| task.native_id=="bg-task" && task.status==SubagentStatus::Stopped))
     );
+
+    let bg_session = session(&mut client, folder.path()).await;
+    send(&mut client, &bg_session, "bg-bash", "background-detached").await;
+    wait(&mut client, &bg_session, Status::Completed).await;
+    assert!(matches!(
+        ask(
+            &mut client,
+            Request::Subagents {
+                session_id: bg_session.clone(),
+                offset: None,
+            },
+        )
+        .await,
+        Response::Subagents {
+            tasks,
+            background_tasks: Some(bg_tasks),
+            ..
+        } if tasks.is_empty()
+            && bg_tasks.len() == 1
+            && bg_tasks[0].native_id == "bg-task"
+            && bg_tasks[0].status == SubagentStatus::Running
+    ));
+    ask(
+        &mut client,
+        Request::CloseAgentSession {
+            session_id: bg_session.clone(),
+            only_if_idle: Some(false),
+        },
+    )
+    .await;
+    assert!(matches!(
+        ask(
+            &mut client,
+            Request::Subagents {
+                session_id: bg_session,
+                offset: None,
+            },
+        )
+        .await,
+        Response::Subagents {
+            background_tasks: Some(bg_tasks),
+            ..
+        } if bg_tasks.is_empty()
+    ));
 }
 
 #[tokio::test]
@@ -7451,7 +8161,7 @@ async fn message_queue_accepts_next_turn_while_native_subagent_runs() {
     );
     assert_eq!(agent_pid(project.path()), pid);
     assert!(
-        matches!(ask(&mut client,Request::Subagents {session_id:id.clone()}).await,Response::Subagents {tasks,..} if tasks.iter().any(|task|task.status==latte_work_protocol::SubagentStatus::Running))
+        matches!(ask(&mut client,Request::Subagents {session_id:id.clone(), offset: None}).await,Response::Subagents {tasks,..} if tasks.iter().any(|task|task.status==latte_work_protocol::SubagentStatus::Running))
     );
     assert!(matches!(
         ask(
@@ -9091,11 +9801,64 @@ async fn claude_close_accepts_exit_one_only_after_interrupted_turn_not_healthy_t
         .await,
         Response::Error { .. }
     ));
+    let Response::Session { session: closed } = ask(
+        &mut c,
+        Request::Session {
+            session_id: id.clone(),
+        },
+    )
+    .await
+    else {
+        panic!("session");
+    };
+    assert_eq!(closed.agent_session_open, Some(false));
+    let pending_close_id = closed
+        .agent_close_pending
+        .expect("unconfirmed close evidence retained");
+    // Sending a new user message directly reactivates the session without manual close confirmation,
+    // while retaining durable background-write evidence until confirmed.
+    send(&mut c, &id, "resume-after-unconfirmed-close", "hello").await;
+    wait(&mut c, &id, Status::Completed).await;
     assert!(matches!(
         ask(&mut c, Request::Session { session_id: id }).await,
         Response::Session { session }
-            if session.agent_session_open == Some(false) && session.agent_close_pending.is_some()
+            if session.agent_session_open == Some(true)
+                && session.agent_close_pending.as_deref() == Some(pending_close_id.as_str())
     ));
+    // Stopping a turn whose reset exits non-zero without a result frame never sets close_pending.
+    let id = session(&mut c, root.path()).await;
+    queue_send(&mut c, &id, "head", "native-queue-head").await;
+    native_queue_ready(&mut c, &id).await;
+    queue_send(&mut c, &id, "buffered", "native-message-buffered").await;
+    assert!(matches!(
+        dispatch_queue(&mut c, &id, "buffered", false).await,
+        Response::MessageQueue { .. }
+    ));
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !std::fs::read_to_string(root.path().join("native-inputs"))
+        .unwrap_or_default()
+        .contains("native-message-buffered")
+    {
+        assert!(Instant::now() < deadline, "buffered input not read");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(matches!(
+        ask(
+            &mut c,
+            Request::Cancel {
+                session_id: id.clone(),
+            }
+        )
+        .await,
+        Response::Ok
+    ));
+    wait(&mut c, &id, Status::Stopped).await;
+    assert!(matches!(
+        ask(&mut c, Request::Session { session_id: id.clone() }).await,
+        Response::Session { session } if session.agent_close_pending.is_none()
+    ));
+    send(&mut c, &id, "after-stop-exit-one", "hello").await;
+    wait(&mut c, &id, Status::Completed).await;
 
     // 3. Turn 1 interrupted with error result, then Turn 2 starts on the same
     // process and closes with exit 1 without emitting a Turn 2 error result:
@@ -9156,10 +9919,27 @@ async fn claude_close_accepts_exit_one_only_after_interrupted_turn_not_healthy_t
         .await,
         Response::Error { .. }
     ));
+    let Response::Session { session: closed } = ask(
+        &mut c,
+        Request::Session {
+            session_id: id.clone(),
+        },
+    )
+    .await
+    else {
+        panic!("session");
+    };
+    assert_eq!(closed.agent_session_open, Some(false));
+    let pending_close_id = closed
+        .agent_close_pending
+        .expect("unconfirmed close evidence retained");
+    send(&mut c, &id, "resume-turn-3", "hello").await;
+    wait(&mut c, &id, Status::Completed).await;
     assert!(matches!(
         ask(&mut c, Request::Session { session_id: id }).await,
         Response::Session { session }
-            if session.agent_session_open == Some(false) && session.agent_close_pending.is_some()
+            if session.agent_session_open == Some(true)
+                && session.agent_close_pending.as_deref() == Some(pending_close_id.as_str())
     ));
 }
 
@@ -10421,6 +11201,7 @@ async fn update_project_directory_guards_terminals_and_preserves_claude_resume_f
         &mut c,
         Request::Subagents {
             session_id: sid.clone(),
+            offset: None,
         },
     )
     .await
@@ -11357,4 +12138,175 @@ async fn terminal_opens_in_active_agent_worktree_across_all_agents_and_falls_bac
         &canonical_workspace,
     )
     .await;
+}
+
+#[tokio::test]
+async fn receipt_tracked_claude_background_tasks_gate_session_close_confirmation() {
+    let host = Host::start().await;
+    let root = tempfile::tempdir().unwrap();
+    let mut c = host.client().await;
+
+    // 1. Receipt-only background task with no terminal notification on end_session
+    //    must keep agent_close_pending set even when end_session acks and exits 0.
+    let unconfirmed_sid = session(&mut c, root.path()).await;
+    send(
+        &mut c,
+        &unconfirmed_sid,
+        "bg-1",
+        "receipt-background-unconfirmed",
+    )
+    .await;
+    wait(&mut c, &unconfirmed_sid, Status::Completed).await;
+    assert!(matches!(
+        ask(
+            &mut c,
+            Request::Subagents {
+                session_id: unconfirmed_sid.clone(),
+                offset: None,
+            }
+        )
+        .await,
+        Response::Subagents {
+            background_tasks: Some(ref bg),
+            ..
+        } if bg.len() == 1 && bg[0].native_id == "bg-receipt"
+    ));
+    assert!(matches!(
+        ask(
+            &mut c,
+            Request::CloseAgentSession {
+                session_id: unconfirmed_sid.clone(),
+                only_if_idle: Some(false),
+            }
+        )
+        .await,
+        Response::Error { .. }
+    ));
+    assert!(matches!(
+        ask(
+            &mut c,
+            Request::Session {
+                session_id: unconfirmed_sid.clone(),
+            }
+        )
+        .await,
+        Response::Session { session }
+            if session.agent_session_open == Some(false) && session.agent_close_pending.is_some()
+    ));
+
+    // 2. Receipt-only background task settled via <task-notification> user XML during
+    //    end_session close drain confirms session close cleanly.
+    let confirmed_sid = session(&mut c, root.path()).await;
+    send(
+        &mut c,
+        &confirmed_sid,
+        "bg-2",
+        "receipt-background-xml-close",
+    )
+    .await;
+    wait(&mut c, &confirmed_sid, Status::Completed).await;
+    assert!(matches!(
+        ask(
+            &mut c,
+            Request::CloseAgentSession {
+                session_id: confirmed_sid.clone(),
+                only_if_idle: Some(false),
+            }
+        )
+        .await,
+        Response::Ok
+    ));
+    assert!(matches!(
+        ask(
+            &mut c,
+            Request::Session {
+                session_id: confirmed_sid.clone(),
+            }
+        )
+        .await,
+        Response::Session { session }
+            if session.agent_session_open == Some(false) && session.agent_close_pending.is_none()
+    ));
+    assert!(matches!(
+        ask(
+            &mut c,
+            Request::Subagents {
+                session_id: confirmed_sid,
+                offset: None,
+            }
+        )
+        .await,
+        Response::Subagents {
+            background_tasks: Some(ref bg),
+            ..
+        } if bg.is_empty()
+    ));
+
+    // 3. Background launch arriving ONLY after end_session starts must still be
+    //    registered during close drain and preserve agent_close_pending.
+    let late_close_sid = session(&mut c, root.path()).await;
+    send(
+        &mut c,
+        &late_close_sid,
+        "bg-3",
+        "receipt-background-late-during-close",
+    )
+    .await;
+    wait(&mut c, &late_close_sid, Status::Completed).await;
+    assert!(matches!(
+        ask(
+            &mut c,
+            Request::CloseAgentSession {
+                session_id: late_close_sid.clone(),
+                only_if_idle: Some(false),
+            }
+        )
+        .await,
+        Response::Error { .. }
+    ));
+    assert!(matches!(
+        ask(
+            &mut c,
+            Request::Session {
+                session_id: late_close_sid,
+            }
+        )
+        .await,
+        Response::Session { session }
+            if session.agent_session_open == Some(false) && session.agent_close_pending.is_some()
+    ));
+
+    // 4. Ordinary tool_result output containing <task-notification> text during close
+    //    must not spoof terminal task settlement.
+    let spoof_sid = session(&mut c, root.path()).await;
+    send(
+        &mut c,
+        &spoof_sid,
+        "bg-4",
+        "receipt-background-tool-log-spoof",
+    )
+    .await;
+    wait(&mut c, &spoof_sid, Status::Completed).await;
+    assert!(matches!(
+        ask(
+            &mut c,
+            Request::CloseAgentSession {
+                session_id: spoof_sid.clone(),
+                only_if_idle: Some(false),
+            }
+        )
+        .await,
+        Response::Error { .. }
+    ));
+    assert!(matches!(
+        ask(
+            &mut c,
+            Request::Session {
+                session_id: spoof_sid,
+            }
+        )
+        .await,
+        Response::Session { session }
+            if session.agent_session_open == Some(false) && session.agent_close_pending.is_some()
+    ));
 }

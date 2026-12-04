@@ -54,6 +54,39 @@ export function normalizeGitRepoPath(
   return repoPath && repoPath !== "." ? repoPath : undefined;
 }
 
+export function formatGitRepositoryLabel(
+  repoPath?: string | null,
+): string | undefined {
+  const normalized = normalizeGitRepoPath(repoPath);
+  if (!normalized) return undefined;
+  for (const prefix of [
+    ".oh-my-code/worktree/",
+    ".oh-my-code/worktrees/",
+    ".claude/worktrees/",
+    ".claude/worktree/",
+    ".worktrees/",
+    ".worktree/",
+  ]) {
+    if (normalized.startsWith(prefix) && normalized.length > prefix.length) {
+      return normalized.slice(prefix.length);
+    }
+  }
+  for (const infix of [
+    "/.oh-my-code/worktree/",
+    "/.oh-my-code/worktrees/",
+    "/.claude/worktrees/",
+    "/.claude/worktree/",
+    "/.worktrees/",
+    "/.worktree/",
+  ]) {
+    const idx = normalized.indexOf(infix);
+    if (idx > 0 && idx + infix.length < normalized.length) {
+      return `${normalized.slice(0, idx)}/${normalized.slice(idx + infix.length)}`;
+    }
+  }
+  return normalized;
+}
+
 export function getSelectedGitRepository(
   hostId: string,
   project?: Pick<Project, "id" | "path">,

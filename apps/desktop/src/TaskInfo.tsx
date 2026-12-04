@@ -24,6 +24,7 @@ import {
 import { request } from "./api";
 import type { Event, GitReview, Project } from "./protocol";
 import {
+  formatGitRepositoryLabel,
   isEmptyRepositoryReviewError,
   isNotGitRepositoryError,
   isRemovedGitRepositoryError,
@@ -204,7 +205,10 @@ export function TaskInfo({
       });
       if (response.kind !== "git_review")
         throw new Error("无法读取变更，请检查 Server 版本");
-      return { review: response.review, repoLabel: repoArg };
+      return {
+        review: response.review,
+        repoLabel: formatGitRepositoryLabel(repoArg),
+      };
     } catch (error) {
       if (!isNotGitRepositoryError(error) && !repoArg) throw error;
       let discovered: {
@@ -385,18 +389,21 @@ export function TaskInfo({
                       : `${review.entries.length} 个文件`}
           </span>
         </button>
-        {review && (
-          <div className="overview-change-stats">
-            <span className="change-totals">
-              <b>+{review.added}</b>
-              <em>-{review.removed}</em>
-            </span>
-            <small>
-              {changeState?.repoLabel ? `${changeState.repoLabel} · ` : ""}
-              {review.truncated ? "部分记录" : "分支"}
-            </small>
-          </div>
-        )}
+        {review &&
+          (() => {
+            const summary = `${changeState?.repoLabel ? `${changeState.repoLabel} · ` : ""}${
+              review.truncated ? "部分记录" : "分支"
+            }`;
+            return (
+              <div className="overview-change-stats">
+                <span className="change-totals">
+                  <b>+{review.added}</b>
+                  <em>-{review.removed}</em>
+                </span>
+                <small title={summary}>{summary}</small>
+              </div>
+            );
+          })()}
       </Section>
       <Section
         title="子智能体"

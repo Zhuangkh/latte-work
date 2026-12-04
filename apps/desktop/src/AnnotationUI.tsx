@@ -361,7 +361,7 @@ export function AnnotationSummary({
     setEditingId(null);
     queueMicrotask(() => {
       if (trigger.current?.isConnected && !isHiddenOrInert(trigger.current))
-        trigger.current.focus();
+        trigger.current.focus({ preventScroll: true });
     });
   };
   const focusRowEditButton = (id: string) => {
@@ -371,7 +371,7 @@ export function AnnotationSummary({
           "button[data-edit-id]",
         ) ?? [],
       ).find((el) => el.dataset.editId === id);
-      button?.focus();
+      button?.focus({ preventScroll: true });
     });
   };
   const removeItem = (id: string) => {
@@ -409,7 +409,7 @@ export function AnnotationSummary({
           aria-haspopup="dialog"
           disabled={disabled}
           onClick={() => {
-            trigger.current?.focus();
+            trigger.current?.focus({ preventScroll: true });
             setAnchor(trigger.current!.getBoundingClientRect());
           }}
         >
@@ -447,7 +447,7 @@ export function AnnotationSummary({
               const isEditing = editingId === entry.id && !!onSave;
               return (
                 <li key={entry.id}>
-                  <span className="annotation-index">{index + 1}.</span>
+                  <span className="annotation-index">{index + 1}</span>
                   <div className="annotation-copy">
                     <span>所选文本：</span>
                     <blockquote>{entry.quote}</blockquote>
@@ -666,6 +666,16 @@ function clipRectsForScope(
     .filter((r) => r.width > 0 && r.height > 0);
 }
 
+function rangeAnchorRect(range: Range): Rect {
+  const box = range.getBoundingClientRect();
+  if (box.width || box.height) return box;
+  const first =
+    typeof range.getClientRects === "function"
+      ? range.getClientRects()[0]
+      : undefined;
+  return first ?? box;
+}
+
 export function AnnotatedMessage({
   text,
   message,
@@ -690,6 +700,19 @@ export function AnnotatedMessage({
   const gesture = useRef<{ x: number; y: number; range: Range | null } | null>(
     null,
   );
+  const draggingRef = useRef(false);
+  const lastMouseUpEventRef = useRef<Event | null>(null);
+  const cleanupSettleRef = useRef<(() => void) | null>(null);
+  const cleanupWindowUpRef = useRef<(() => void) | null>(null);
+  function stopSettling() {
+    cleanupSettleRef.current?.();
+    cleanupSettleRef.current = null;
+  }
+  function stopWindowMouseUp() {
+    draggingRef.current = false;
+    cleanupWindowUpRef.current?.();
+    cleanupWindowUpRef.current = null;
+  }
   function clearSelection() {
     const selected = window.getSelection();
     if (
@@ -704,6 +727,18 @@ export function AnnotatedMessage({
   } | null>(null);
   const [editing, setEditing] = useState(false);
   const [notice, setNotice] = useState("");
+  const liveStateRef = useRef({ enabled, editing, message });
+  liveStateRef.current = { enabled, editing, message };
+  useEffect(
+    () => () => {
+      stopSettling();
+      stopWindowMouseUp();
+    },
+    [],
+  );
+  useEffect(() => {
+    if (editing) stopSettling();
+  }, [editing]);
   const [marks, setMarks] = useState<
     {
       entry: Annotation;
@@ -715,6 +750,8 @@ export function AnnotatedMessage({
     }[]
   >([]);
   const close = () => {
+    stopSettling();
+    stopWindowMouseUp();
     setSelection(null);
     setEditing(false);
     releaseClick.current = null;
@@ -730,6 +767,8 @@ export function AnnotatedMessage({
   };
   useEffect(() => {
     if (!enabled) {
+      stopSettling();
+      stopWindowMouseUp();
       releaseClick.current = null;
       gesture.current = null;
       setSelection(null);
@@ -739,7 +778,10 @@ export function AnnotatedMessage({
   }, [enabled]);
   useEffect(() => {
     if (!selection || editing) return;
-    const dismiss = () => setSelection(null);
+    const dismiss = () => {
+      stopSettling();
+      setSelection(null);
+    };
     const key = (e: KeyboardEvent) => {
       if (e.key === "Escape") dismiss();
     };
@@ -751,15 +793,30 @@ export function AnnotatedMessage({
         dismiss();
     };
     const changed = () => {
+      if (draggingRef.current) return;
       const selected = body.current
         ? selectedAnnotation(body.current, message)
         : null;
+      if (!selected) {
+        dismiss();
+        return;
+      }
       if (
-        !selected ||
         selected.source.start !== selection.entry.source.start ||
         selected.source.end !== selection.entry.source.end
-      )
-        dismiss();
+      ) {
+        const nextRange = body.current
+          ? annotationRange(body.current, selected)
+          : null;
+        if (!nextRange) {
+          dismiss();
+          return;
+        }
+        setSelection({
+          entry: selected,
+          anchor: rangeAnchorRect(nextRange),
+        });
+      }
     };
     window.addEventListener("scroll", dismiss, true);
     window.addEventListener("resize", dismiss);
@@ -822,7 +879,7 @@ export function AnnotatedMessage({
               ? origin.bottom
               : Infinity,
       };
-      const maxLeft = Math.max(0, container.clientWidth - 24);
+      const maxLeft = Math.max(0, container.clientWidth - 18);
       const occupied: { left: number; top: number }[] = [];
       const buildMark = (
         entry: Annotation,
@@ -854,17 +911,17 @@ export function AnnotatedMessage({
         const anchorRect = rects.at(-1)!;
         const markerLeft = Math.max(
           0,
-          Math.min(anchorRect.left + anchorRect.width - 6, maxLeft),
+          Math.min(anchorRect.left + anchorRect.width - 5, maxLeft),
         );
-        let markerTop = anchorRect.top - 18;
+        let markerTop = anchorRect.top - 9;
         while (
           occupied.some(
             (pos) =>
-              Math.abs(pos.left - markerLeft) < 26 &&
-              Math.abs(pos.top - markerTop) < 26,
+              Math.abs(pos.left - markerLeft) < 18 &&
+              Math.abs(pos.top - markerTop) < 18,
           )
         )
-          markerTop += 26;
+          markerTop += 18;
         occupied.push({ left: markerLeft, top: markerTop });
         return [
           {
@@ -906,7 +963,79 @@ export function AnnotatedMessage({
       root.removeEventListener("scroll", schedule, true);
     };
   }, [entries, message, pendingEntry, text]);
-  function select(event?: React.MouseEvent<HTMLDivElement>) {
+  function startPostReleaseSettle() {
+    stopSettling();
+    if (!liveStateRef.current.enabled || liveStateRef.current.editing) return;
+    const syncSettled = () => {
+      const {
+        enabled: isEnabled,
+        editing: isEditing,
+        message: msgId,
+      } = liveStateRef.current;
+      if (!isEnabled || isEditing || draggingRef.current || !body.current) {
+        return;
+      }
+      const next = selectedAnnotation(body.current, msgId);
+      if (!next) {
+        const selected = window.getSelection();
+        if (
+          selected &&
+          body.current.contains(selected.anchorNode) &&
+          selected.toString().length > MAX_QUOTE
+        ) {
+          setNotice(`每条注释最多引用 ${MAX_QUOTE} 字，请缩小选区。`);
+        }
+        return;
+      }
+      const nextRange = annotationRange(body.current, next);
+      if (!nextRange) return;
+      setNotice("");
+      setSelection((prev) =>
+        prev &&
+        prev.entry.source.start === next.source.start &&
+        prev.entry.source.end === next.source.end
+          ? prev
+          : { entry: next, anchor: rangeAnchorRect(nextRange) },
+      );
+    };
+    const cancel = () => stopSettling();
+    const cancelOnPointerDown = (event: PointerEvent) => {
+      if (
+        !(event.target instanceof Element) ||
+        !event.target.closest(".annotation-selection-menu")
+      ) {
+        stopSettling();
+      }
+    };
+    const cancelOnEscape = (event: KeyboardEvent) => {
+      if (event.key === "Escape") stopSettling();
+    };
+    const frame = requestAnimationFrame(syncSettled);
+    const timer = setTimeout(() => {
+      syncSettled();
+      stopSettling();
+    }, 180);
+    document.addEventListener("selectionchange", syncSettled);
+    document.addEventListener("pointerdown", cancelOnPointerDown);
+    document.addEventListener("keydown", cancelOnEscape);
+    window.addEventListener("scroll", cancel, true);
+    window.addEventListener("blur", cancel);
+    cleanupSettleRef.current = () => {
+      cancelAnimationFrame(frame);
+      clearTimeout(timer);
+      document.removeEventListener("selectionchange", syncSettled);
+      document.removeEventListener("pointerdown", cancelOnPointerDown);
+      document.removeEventListener("keydown", cancelOnEscape);
+      window.removeEventListener("scroll", cancel, true);
+      window.removeEventListener("blur", cancel);
+    };
+  }
+  function select(event?: MouseEvent) {
+    if (event) {
+      if (lastMouseUpEventRef.current === event) return;
+      lastMouseUpEventRef.current = event;
+    }
+    stopWindowMouseUp();
     const started = gesture.current;
     gesture.current = null;
     releaseClick.current = null;
@@ -922,6 +1051,7 @@ export function AnnotatedMessage({
           ? `每条注释最多引用 ${MAX_QUOTE} 字，请缩小选区。`
           : "",
       );
+      if (event) startPostReleaseSettle();
       return;
     }
     setNotice("");
@@ -952,7 +1082,8 @@ export function AnnotatedMessage({
         range.intersectsNode(control)
       )
         releaseClick.current = control;
-      setSelection({ entry, anchor: range.getBoundingClientRect() });
+      setSelection({ entry, anchor: rangeAnchorRect(range) });
+      if (event) startPostReleaseSettle();
     }
   }
   return (
@@ -973,23 +1104,36 @@ export function AnnotatedMessage({
         }}
         onMouseDownCapture={(event) => {
           releaseClick.current = null;
+          stopSettling();
+          stopWindowMouseUp();
+          if (event.button !== 0) {
+            gesture.current = null;
+            return;
+          }
           const selected = window.getSelection();
-          gesture.current =
-            event.button === 0
-              ? {
-                  x: event.clientX,
-                  y: event.clientY,
-                  range: selected?.rangeCount
-                    ? selected.getRangeAt(0).cloneRange()
-                    : null,
-                }
-              : null;
+          gesture.current = {
+            x: event.clientX,
+            y: event.clientY,
+            range: selected?.rangeCount
+              ? selected.getRangeAt(0).cloneRange()
+              : null,
+          };
+          draggingRef.current = true;
+          const onWindowMouseUp = (upEvent: MouseEvent) => {
+            select(upEvent);
+          };
+          window.addEventListener("mouseup", onWindowMouseUp);
+          cleanupWindowUpRef.current = () => {
+            window.removeEventListener("mouseup", onWindowMouseUp);
+          };
         }}
         onKeyDownCapture={() => {
           releaseClick.current = null;
           gesture.current = null;
+          stopSettling();
+          stopWindowMouseUp();
         }}
-        onMouseUp={select}
+        onMouseUp={(event) => select(event.nativeEvent)}
         onClickCapture={(event) => {
           // Suppress only the release click of the gesture that selected this
           // control's caption. An old selection cannot disable other actions.
@@ -1015,14 +1159,7 @@ export function AnnotatedMessage({
         <div className="annotation-marks">
           {marks.map(
             ({ entry, number, rects, markerLeft, markerTop, pending }) => (
-              <div key={entry.id}>
-                {rects.map((rect, index) => (
-                  <span
-                    key={index}
-                    className="annotation-highlight"
-                    style={rect}
-                  />
-                ))}
+              <div key={entry.id} className="annotation-mark-group">
                 {pending ? (
                   <span
                     className="annotation-marker annotation-marker-pending"
@@ -1039,7 +1176,7 @@ export function AnnotatedMessage({
                     title={entry.comment || entry.quote}
                     style={{ left: markerLeft, top: markerTop }}
                     onClick={(e) => {
-                      e.currentTarget.focus();
+                      e.currentTarget.focus({ preventScroll: true });
                       setSelection({
                         entry,
                         anchor: e.currentTarget.getBoundingClientRect(),
@@ -1050,6 +1187,13 @@ export function AnnotatedMessage({
                     {number}
                   </button>
                 )}
+                {rects.map((rect, index) => (
+                  <span
+                    key={index}
+                    className="annotation-highlight"
+                    style={rect}
+                  />
+                ))}
               </div>
             ),
           )}
@@ -1066,7 +1210,7 @@ export function AnnotatedMessage({
           <AnnotationEditor
             entry={selection.entry}
             anchor={selection.anchor}
-            gap={pendingEntry ? 28 : 8}
+            gap={pendingEntry ? 18 : 8}
             onSave={(entry) => {
               const error = onSave(entry);
               if (!error) clearSelection();

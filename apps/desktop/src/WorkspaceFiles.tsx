@@ -1,6 +1,7 @@
 import { useAppClose } from "./appLifecycle";
 import { SourcePreview } from "./SourcePreview";
 import {
+  FilePreviewError,
   FileTextView,
   isMarkdownFile,
   isRichPreviewFile,
@@ -11,7 +12,6 @@ import type { FileEntry, Project } from "./protocol";
 import { request, message } from "./api";
 import { ChangesView } from "./ChangesView";
 import { WorkspaceFileTree } from "./WorkspaceFileTree";
-import { useStatusIssues } from "./statusNotices";
 import { useFileTreeWidth } from "./useFileTreeWidth";
 import {
   Badge,
@@ -172,15 +172,6 @@ export function WorkspaceFiles({
     active,
     richPreview,
   ]);
-  useStatusIssues([
-    {
-      id: `file:${hostId}:${project.id}:${project.path}:${file || path}`,
-      title: `${file || path || project.name} 未能读取`,
-      error: active && tab === "files" && file && !richPreview ? error : "",
-      pending: active && tab === "files" && !!file && !richPreview && loading,
-      action: { label: "重试", run: () => refresh((value) => value + 1) },
-    },
-  ]);
 
   if (tab === "diff")
     return <ChangesView hostId={hostId} project={project} active={active} />;
@@ -308,7 +299,12 @@ export function WorkspaceFiles({
             />
           ) : loading ? (
             <StateBlock kind="loading">正在读取…</StateBlock>
-          ) : error ? null : (
+          ) : error ? (
+            <FilePreviewError
+              error={error}
+              onRetry={() => refresh((value) => value + 1)}
+            />
+          ) : (
             <FileTextView
               key={`${project.path}:${file}`}
               content={content}

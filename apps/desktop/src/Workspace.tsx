@@ -28,7 +28,7 @@ import {
   Maximize2,
   MessageCircle,
 } from "lucide-react";
-import type { Project } from "./protocol";
+import type { Event, Project } from "./protocol";
 import { request, message } from "./api";
 import { WorkspaceFiles } from "./WorkspaceFiles";
 import { SubagentsPanel } from "./SubagentsPanel";
@@ -169,6 +169,8 @@ export function Workspace({
   conversationActions,
   statusCenter,
   sessionId,
+  parentEvents,
+  openFile,
   lastTurnVersion,
   conversationTitle = "对话",
   sidebarOpen = true,
@@ -191,6 +193,8 @@ export function Workspace({
   conversationActions?: React.ReactNode;
   statusCenter?: React.ReactNode;
   sessionId?: string;
+  parentEvents?: readonly Event[];
+  openFile?: (path: string) => void;
   lastTurnVersion?: string;
   conversationTitle?: string;
   sidebarOpen?: boolean;
@@ -252,6 +256,8 @@ export function Workspace({
             conversationActions={selected ? conversationActions : undefined}
             statusCenter={selected ? statusCenter : undefined}
             sessionId={selected ? sessionId : page.sessionId}
+            parentEvents={selected ? parentEvents : undefined}
+            openFile={selected ? openFile : undefined}
             lastTurnVersion={selected ? lastTurnVersion : undefined}
             conversationTitle={conversationTitle}
             sidebarOpen={sidebarOpen}
@@ -284,6 +290,8 @@ function WorkspacePage({
   conversationActions,
   statusCenter,
   sessionId,
+  parentEvents,
+  openFile,
   lastTurnVersion,
   conversationTitle,
   sidebarOpen,
@@ -311,6 +319,8 @@ function WorkspacePage({
   conversationActions?: React.ReactNode;
   statusCenter?: React.ReactNode;
   sessionId?: string;
+  parentEvents?: readonly Event[];
+  openFile?: (path: string) => void;
   lastTurnVersion?: string;
   conversationTitle: string;
   sidebarOpen: boolean;
@@ -837,7 +847,10 @@ function WorkspacePage({
                 taskId={tab.kind === "subagent" ? tab.taskId : undefined}
                 hostId={hostId}
                 sessionId={sessionId}
+                projectId={project?.id}
                 projectPath={project?.path}
+                parentEvents={parentEvents}
+                openFile={openFile}
                 connected={connected}
                 active={
                   active &&

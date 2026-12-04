@@ -97,6 +97,7 @@ describe("Latte UI Kit (src/ui)", () => {
     const busyBtn = screen.getByRole("button", { name: "连接中" });
     expect(busyBtn.getAttribute("aria-busy")).toBe("true");
     expect((busyBtn as HTMLButtonElement).disabled).toBe(true);
+    expect(busyBtn.querySelector(".ui-btn-spinner > svg.spin")).not.toBeNull();
 
     const icon = screen.getByRole("button", { name: "展开侧栏" });
     expect(icon.dataset.active).toBe("true");

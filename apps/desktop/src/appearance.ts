@@ -473,7 +473,7 @@ export function themeTokens(theme: ThemeConfig): Record<string, string> {
   const focusRing = dark
     ? shiftLightness(bg, 0.21 * scale, 0.72)
     : shiftLightness(bg, -0.24 * scale, 0.72);
-  const composerFocusBorder = mix(borderStrong, focusRing, 0.35);
+  const composerFocusRing = mix(focusRing, accent, dark ? 0.34 : 0.32);
   const action = dark ? mix(fg, bg, 0.06) : fg;
   const actionHover = dark ? fg : mix(fg, bg, 0.14);
   const btnBg = dark ? shiftLightness(bg, 0.04 * scale, 0.72) : "#ffffff";
@@ -546,6 +546,16 @@ export function themeTokens(theme: ThemeConfig): Record<string, string> {
     "--color-success": dark ? "#55C88A" : "#1E7A46",
     "--color-warning": dark ? "#E8B658" : "#946000",
     "--color-danger": dark ? "#F08888" : "#C03939",
+    "--color-diff-add-bg": dark ? "#2EA0432E" : "#2DA44E21",
+    "--color-diff-add-gutter-bg": dark ? "#2EA04352" : "#2DA44E3D",
+    "--color-diff-add-gutter-fg": dark ? "#B4F1C2CC" : "#1A5C30CC",
+    "--color-diff-add-sign": dark ? "#3FB950" : "#1A7F37",
+    "--color-diff-del-bg": dark ? "#F851492B" : "#FA45491C",
+    "--color-diff-del-gutter-bg": dark ? "#F8514952" : "#FA454938",
+    "--color-diff-del-gutter-fg": dark ? "#FFBEBACC" : "#821B22CC",
+    "--color-diff-del-sign": dark ? "#FF7B72" : "#CF222E",
+    "--color-diff-hunk-bg": dark ? "#388BFD1F" : "#0969DA14",
+    "--color-diff-hunk-gutter-bg": dark ? "#388BFD38" : "#0969DA29",
     "--color-unread": dark ? "#6EA4FF" : "#2563EB",
     "--color-backdrop": dark ? "#0000008c" : "#00000038",
     "--color-selection": accent + (dark ? "38" : "29"),
@@ -563,8 +573,8 @@ export function themeTokens(theme: ThemeConfig): Record<string, string> {
       ? `0 0 0 1px ${border}, inset 0 1px 0 rgba(255, 255, 255, 0.035), 0 6px 20px -6px rgba(0, 0, 0, 0.24)`
       : `0 0 0 1px ${border}, 0 6px 20px -8px rgba(0, 0, 0, 0.06)`,
     "--shadow-composer-focus": dark
-      ? `0 0 0 1px ${composerFocusBorder}, inset 0 1px 0 rgba(255, 255, 255, 0.045), 0 10px 28px -6px rgba(0, 0, 0, 0.36)`
-      : `0 0 0 1px ${composerFocusBorder}, 0 10px 28px -8px rgba(0, 0, 0, 0.08)`,
+      ? `0 0 0 1px ${composerFocusRing}, 0 0 0 1.5px ${accent}12, 0 0 8px 0 ${accent}14, inset 0 1px 0 rgba(255, 255, 255, 0.05), 0 10px 28px -6px rgba(0, 0, 0, 0.36)`
+      : `0 0 0 1px ${composerFocusRing}, 0 0 0 1.5px ${accent}10, 0 0 8px 0 ${accent}0e, 0 10px 28px -8px rgba(0, 0, 0, 0.09)`,
     "--shadow-dialog": dark
       ? `0 20px 48px -12px rgba(0, 0, 0, 0.5), 0 0 0 1px ${border}`
       : `0 20px 48px -12px rgba(0, 0, 0, 0.14), 0 0 0 1px ${border}`,

@@ -32,6 +32,7 @@ import {
   openSideChatTab,
   sideChatId,
   openTurnChanges,
+  openSubagent,
   openSubagents,
   updateWorkspace,
   CONVERSATION_MIN_WIDTH,
@@ -43,6 +44,19 @@ export default function App() {
   const skillsOpen = workbench.modal === "skills";
   const [skillsBusy, setSkillsBusy] = useState(false);
   const [mainComposerFocus, setMainComposerFocus] = useState(0);
+  const openProjectFile = useCallback(
+    (path: string) =>
+      path.endsWith("/")
+        ? openWorkspaceResource(workbench.workspaceId, "files", {
+            path: path.replace(/\/+$/, ""),
+            file: "",
+          })
+        : openWorkspaceResource(workbench.workspaceId, "files", {
+            file: path,
+            markdownPreview: isMarkdownFile(path),
+          }),
+    [workbench.workspaceId],
+  );
   const drafts = useRef(new DraftStore()).current;
   const historyScope = JSON.stringify([
     workbench.hostId,
@@ -92,25 +106,37 @@ export default function App() {
     interactionLocked: sidebarInteraction || statusOpen,
     toggle: toggleSidebar,
   });
+  const merged = panel && workbench.workspace.expanded && !skillsOpen;
+  const conversationHidden = merged && !workbench.workspace.conversationActive;
+  const conversationVisible =
+    !conversationHidden && !workbench.modal && !dialogOpen;
+  const subagentWorkspaceVisible =
+    workbench.workspace.visible &&
+    !(workbench.workspace.expanded && workbench.workspace.conversationActive) &&
+    !workbench.modal &&
+    !dialogOpen &&
+    workbench.workspace.tabs.some(
+      (tab) =>
+        tab.id === workbench.workspace.current &&
+        (tab.kind === "subagents" ||
+          tab.kind === "subagent" ||
+          tab.kind === "taskInfo"),
+    );
+  const sessionBusy =
+    !!session &&
+    (session.status === "running" ||
+      session.status === "waiting" ||
+      !!session.agent_session_busy);
   const subagents = useSubagents(
     hostId,
     session?.id,
     connected,
     events,
     workbench.hostConnectionVersions?.[hostId] ?? 0,
-    workbench.workspace.visible &&
-      !(
-        workbench.workspace.expanded && workbench.workspace.conversationActive
-      ) &&
-      !workbench.modal &&
-      !dialogOpen &&
-      workbench.workspace.tabs.some(
-        (tab) =>
-          tab.id === workbench.workspace.current &&
-          (tab.kind === "subagents" ||
-            tab.kind === "subagent" ||
-            tab.kind === "taskInfo"),
-      ),
+    subagentWorkspaceVisible || (conversationVisible && sessionBusy),
+    workbench.serverId,
+    conversationVisible,
+    session,
   );
   const lastTurn = latestTurnChanges(events);
   const lastTurnVersion = lastTurn
@@ -122,7 +148,6 @@ export default function App() {
       ])
     : undefined;
   const showSubagents = () => openSubagents(workbench.workspaceId);
-  const merged = panel && workbench.workspace.expanded && !skillsOpen;
   const statusNotices = workbench.hosts.flatMap<StatusNotice>((target) => {
     const detail = workbench.hostErrors[target.id];
     if (detail)
@@ -164,7 +189,7 @@ export default function App() {
       title: `${agent.name} 暂不可用`,
       detail: agent.detail,
       action: {
-        label: "连接与 Agent 设置",
+        label: "智能体设置",
         run: () => {
           workbench.setSettingsTab("agents");
           workbench.setModal("settings");
@@ -200,7 +225,6 @@ export default function App() {
   ) : (
     statusCenter
   );
-  const conversationHidden = merged && !workbench.workspace.conversationActive;
   useEffect(() => {
     workbench.setPredictionVisible(
       !conversationHidden &&
@@ -391,6 +415,8 @@ export default function App() {
               captureQueuedPredictionRetirement={
                 workbench.captureQueuedPredictionRetirement
               }
+              subagents={subagents}
+              openSubagent={(task) => openSubagent(workbench.workspaceId, task)}
               openSubagents={showSubagents}
               openSideChat={canOpenSide ? showSide : undefined}
               openBlockingSideChat={
@@ -412,12 +438,7 @@ export default function App() {
                     path,
                   );
               }}
-              openFile={(path) =>
-                openWorkspaceResource(workbench.workspaceId, "files", {
-                  file: path,
-                  markdownPreview: isMarkdownFile(path),
-                })
-              }
+              openFile={openProjectFile}
               openModelSettings={() => {
                 workbench.setSettingsReturnToProject(false);
                 workbench.setSettingsTab("providers");
@@ -528,6 +549,8 @@ export default function App() {
           />
           <Workspace
             sessionId={session?.id}
+            parentEvents={events}
+            openFile={openProjectFile}
             canOpenSideChat={canOpenSide}
             closeSideChat={
               session
@@ -547,12 +570,14 @@ export default function App() {
                     <SideChat
                       key={JSON.stringify([hostId, session.id, tab.id])}
                       parent={session}
+                      parentEvents={events}
                       sideId={sideChatId(tab.id)!}
                       workspaceId={workbench.workspaceId}
                       isDraft={tab.draft}
                       hostId={hostId}
                       serverId={workbench.serverId}
                       projectPath={project?.path}
+                      openFile={openProjectFile}
                       drafts={drafts}
                       active={active && !workbench.modal && !dialogOpen}
                       connected={connected}
@@ -687,7 +712,27 @@ export default function App() {
         </StageIsland>
         <HostDialogs state={workbench} />
       </div>
-      <SettingsPage state={workbench} active={workbench.modal === "settings"} />
+      <SettingsPage
+        state={workbench}
+        active={workbench.modal === "settings"}
+        onCreateSkill={(targetHostId) => {
+          if (!workbench.hosts.some((target) => target.id === targetHostId)) {
+            setError("技能所在主机已移除");
+            return;
+          }
+          workbench.setModal(null);
+          const target =
+            workbench.projects.find(
+              (p) => p.hostId === targetHostId && p.id === workbench.projectId,
+            ) ?? workbench.projects.find((p) => p.hostId === targetHostId);
+          void workbench
+            .createSession(target, targetHostId)
+            .then(() => {
+              drafts.update("new-task", { skillCreator: true });
+            })
+            .catch((cause) => setError(message(cause)));
+        }}
+      />
       {workbench.standaloneSideChat && (
         <SideChatRecoveryDialog
           key={`${workbench.standaloneSideChat.hostId}:${workbench.standaloneSideChat.sideId}`}

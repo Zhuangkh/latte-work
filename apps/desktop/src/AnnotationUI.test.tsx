@@ -751,3 +751,183 @@ it("offers Add to main conversation alongside Add annotation when addToMainChat 
     }),
   );
 });
+
+it("restores focus with preventScroll and never mutates annotated-message padding width when adding or deleting annotations", async () => {
+  const focusCalls: Array<{ target: HTMLElement; options?: FocusOptions }> = [];
+  const origFocus = HTMLElement.prototype.focus;
+  vi.spyOn(HTMLElement.prototype, "focus").mockImplementation(function (
+    this: HTMLElement,
+    options?: FocusOptions,
+  ) {
+    focusCalls.push({ target: this, options });
+    origFocus.call(this, options);
+  });
+
+  function Harness() {
+    const [entries, setEntries] = useState<Annotation[]>([]);
+    return (
+      <AnnotatedMessage
+        text={"[顶部链接](https://example.com)\n\n这是一段可注释的长回复正文。"}
+        message={2}
+        entries={entries}
+        enabled
+        onSave={(entry) => {
+          setEntries((prev) => [
+            ...prev.filter((e) => e.id !== entry.id),
+            entry,
+          ]);
+          return null;
+        }}
+        onRemove={(id) => setEntries((prev) => prev.filter((e) => e.id !== id))}
+      />
+    );
+  }
+
+  const view = render(<Harness />);
+  const article = view.container.querySelector(
+    ".annotated-message",
+  ) as HTMLElement;
+  const body = view.container.querySelector(".annotation-body") as HTMLElement;
+  const baselinePadding = window.getComputedStyle(article).paddingRight;
+  expect(baselinePadding).not.toBe("24px");
+
+  // Simulate browser focusing tabIndex=-1 .annotation-body during mouse selection
+  origFocus.call(body, { preventScroll: true });
+  select(screen.getByText("这是一段可注释的长回复正文。"));
+  fireEvent.click(screen.getByRole("menuitem", { name: "添加注释" }));
+  expect(window.getComputedStyle(article).paddingRight).toBe(baselinePadding);
+
+  focusCalls.length = 0;
+  fireEvent.click(screen.getByRole("button", { name: "提交注释" }));
+  await act(async () => {});
+
+  expect(focusCalls.some((c) => c.target === body)).toBe(true);
+  for (const call of focusCalls) {
+    expect(call.options).toEqual({ preventScroll: true });
+  }
+
+  // Open from marker and delete it so trigger disconnects and cleanup runs
+  const marker = screen.getByRole("button", { name: "编辑注释 1" });
+  fireEvent.click(marker);
+  focusCalls.length = 0;
+  fireEvent.click(screen.getByRole("button", { name: "删除注释" }));
+  await act(async () => {});
+
+  expect(focusCalls.length).toBeGreaterThan(0);
+  for (const call of focusCalls) {
+    expect(call.options).toEqual({ preventScroll: true });
+  }
+});
+
+it("shows and updates the selection action menu on fast mouse release outside the message or when native selection settles asynchronously", async () => {
+  const sideChat = vi.fn();
+  const save = vi.fn().mockReturnValue(null);
+  render(
+    <>
+      <AnnotatedMessage
+        text="快速划词测试段落"
+        message={5}
+        entries={[]}
+        enabled
+        onSave={save}
+        onRemove={vi.fn()}
+        askInSideChat={sideChat}
+      />
+      <div data-testid="outside-gutter">外侧留白</div>
+    </>,
+  );
+  const textNode = screen.getByText("快速划词测试段落").firstChild!;
+  const paragraph = screen.getByText("快速划词测试段落");
+  const outsideGutter = screen.getByTestId("outside-gutter");
+
+  // 1. Fast swipe starts inside `.annotation-body` and releases outside in the gutter
+  fireEvent.mouseDown(paragraph, { button: 0, clientX: 10, clientY: 10 });
+  const range1 = document.createRange();
+  range1.setStart(textNode, 0);
+  range1.setEnd(textNode, 4);
+  window.getSelection()!.removeAllRanges();
+  window.getSelection()!.addRange(range1);
+  fireEvent.mouseUp(outsideGutter, { button: 0, clientX: 300, clientY: 10 });
+
+  expect(screen.getByRole("menuitem", { name: "添加注释" })).toBeTruthy();
+  expect(
+    screen.getByRole("menuitem", { name: "在侧边聊天中提问" }),
+  ).toBeTruthy();
+
+  // 2. Queued post-mouseup `selectionchange` refines the range from [0, 4] -> [0, 6]
+  // instead of dismissing the menu
+  const refinedRange = document.createRange();
+  refinedRange.setStart(textNode, 0);
+  refinedRange.setEnd(textNode, 6);
+  window.getSelection()!.removeAllRanges();
+  window.getSelection()!.addRange(refinedRange);
+  act(() => {
+    document.dispatchEvent(new Event("selectionchange"));
+  });
+
+  fireEvent.click(screen.getByRole("menuitem", { name: "在侧边聊天中提问" }));
+  expect(sideChat).toHaveBeenCalledWith("快速划词测试");
+
+  // 3. Ultra-fast press-release where selection is still collapsed during synchronous mouseup
+  // and commits on the async `selectionchange` task right after mouseup
+  window.getSelection()!.removeAllRanges();
+  fireEvent.mouseDown(paragraph, { button: 0, clientX: 20, clientY: 10 });
+  fireEvent.mouseUp(paragraph, { button: 0, clientX: 120, clientY: 10 });
+  expect(screen.queryByRole("menuitem", { name: "添加注释" })).toBeNull();
+
+  const lateRange = document.createRange();
+  lateRange.setStart(textNode, 2);
+  lateRange.setEnd(textNode, 8);
+  window.getSelection()!.addRange(lateRange);
+  act(() => {
+    document.dispatchEvent(new Event("selectionchange"));
+  });
+
+  expect(screen.getByRole("menuitem", { name: "添加注释" })).toBeTruthy();
+  fireEvent.click(screen.getByRole("menuitem", { name: "在侧边聊天中提问" }));
+  expect(sideChat).toHaveBeenLastCalledWith("划词测试段落");
+});
+
+it("anchors compact 5px-radius token-styled superscript keycap markers at the highlight corner without raw royal-blue fills", () => {
+  const sample = "原有 5 个未提交测试改动保持不变";
+  const quote = "未提交测试改动";
+  const start = sample.indexOf(quote);
+  const view = render(
+    <AnnotatedMessage
+      text={sample}
+      message={2}
+      entries={[
+        {
+          id: "m1",
+          quote,
+          comment: "核对这项",
+          source: { message: 2, start, end: start + quote.length },
+        },
+      ]}
+      enabled
+      onSave={() => null}
+      onRemove={vi.fn()}
+    />,
+  );
+  const group = view.container.querySelector(".annotation-mark-group");
+  const highlight = view.container.querySelector(
+    ".annotation-highlight",
+  ) as HTMLElement;
+  const marker = view.container.querySelector(
+    "button.annotation-marker",
+  ) as HTMLElement;
+  expect(group).toBeTruthy();
+  expect(highlight).toBeTruthy();
+  expect(marker).toBeTruthy();
+
+  const style = window.getComputedStyle(marker);
+  expect(style.height).toBe("16px");
+  expect(style.borderRadius).toBe("var(--radius-badge)");
+  expect(style.backgroundColor).not.toBe("#2f6fed");
+  expect(style.backgroundColor).not.toBe("rgb(47, 111, 237)");
+
+  // Corner superscript sits 9px above the highlight's top edge rather than 18px into the previous line.
+  expect(parseFloat(marker.style.top)).toBe(
+    parseFloat(highlight.style.top) - 9,
+  );
+});

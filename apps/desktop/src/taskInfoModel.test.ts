@@ -457,3 +457,28 @@ it("treats unclosed and repeated fence markers as code instead of rescanning the
     { url: "https://example.com/visible", title: "Visible" },
   ]);
 });
+
+it("resolves shorthand relative prose links to confirmed subdirectory files instead of duplicating at root", () => {
+  const history = events(
+    {
+      kind: "tool",
+      id: "w1",
+      name: "Write",
+      input: { file_path: "/project/game-policy-bench/SHARE.md" },
+    },
+    { kind: "tool_result", id: "w1", content: "ok", is_error: false },
+    { kind: "text", text: "已更新 [结论汇总](SHARE.md)。" },
+  );
+  const info = taskInfo(history, "s", "/project");
+  expect(info.files).toEqual([
+    { path: "game-policy-bench/SHARE.md", name: "结论汇总", directory: false },
+  ]);
+  expect(info.products).toEqual([
+    {
+      kind: "file",
+      path: "game-policy-bench/SHARE.md",
+      name: "结论汇总",
+      directory: false,
+    },
+  ]);
+});

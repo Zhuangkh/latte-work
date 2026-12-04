@@ -147,6 +147,11 @@ describe("ToolRow mid-stream failure", () => {
 });
 
 describe("ToolRow and ToolGroup semantic presentation", () => {
+  const diffCodeLines = (root: HTMLElement) =>
+    [...root.querySelectorAll(".activity-diff-code")].map(
+      (el) => el.textContent,
+    );
+
   it("renders Bash prompt and Edit diff wells without raw JSON input headers, and scopes failure styling to status badge", () => {
     const failedBash: ToolActivity = {
       key: 10,
@@ -180,7 +185,7 @@ describe("ToolRow and ToolGroup semantic presentation", () => {
     };
     rerender(<ToolRow tool={editTool} />);
     expect(screen.getByText("已编辑")).toBeTruthy();
-    expect(screen.getByText("const newVal = 2;")).toBeTruthy();
+    expect(diffCodeLines(container)).toContain("const newVal = 2;");
     expect(screen.queryByText(/old_string/)).toBeNull();
 
     rerender(
@@ -210,15 +215,15 @@ describe("ToolRow and ToolGroup semantic presentation", () => {
       status: "completed",
     };
 
-    const { rerender } = render(<ToolRow tool={largeWrite} />);
-    expect(screen.getByText("write-line-80")).toBeTruthy();
-    expect(screen.queryByText("write-line-101")).toBeNull();
+    const { container, rerender } = render(<ToolRow tool={largeWrite} />);
+    expect(diffCodeLines(container)).toContain("write-line-80");
+    expect(diffCodeLines(container)).not.toContain("write-line-101");
     expect(screen.getByText(/已折叠其余 21 行变更预览/)).toBeTruthy();
 
     fireEvent.click(screen.getByRole("button", { name: "查看完整输入" }));
-    expect(screen.getByText("write-line-101")).toBeTruthy();
+    expect(diffCodeLines(container)).toContain("write-line-101");
     fireEvent.click(screen.getByRole("button", { name: "收起完整输入" }));
-    expect(screen.queryByText("write-line-101")).toBeNull();
+    expect(diffCodeLines(container)).not.toContain("write-line-101");
 
     fireEvent.click(screen.getByRole("button", { name: "查看结果" }));
     expect(
@@ -257,9 +262,11 @@ describe("ToolRow and ToolGroup semantic presentation", () => {
       status: "completed",
     };
 
-    const { rerender } = render(<ToolRow tool={editWithReplaceAll} />);
+    const { container, rerender } = render(
+      <ToolRow tool={editWithReplaceAll} />,
+    );
     expect(screen.getByText("全部替换")).toBeTruthy();
-    expect(screen.getByText("ctx-51-updated")).toBeTruthy();
+    expect(diffCodeLines(container)).toContain("ctx-51-updated");
     expect(screen.queryByText(/ctx-1\\n/)).toBeNull();
     expect(screen.queryByText(/"replace_all": true/)).toBeNull();
 
@@ -289,12 +296,128 @@ describe("ToolRow and ToolGroup semantic presentation", () => {
         }}
       />,
     );
-    expect(screen.getByText("ctx-2-updated")).toBeTruthy();
-    expect(screen.getByText("ctx-100-updated")).toBeTruthy();
+    expect(diffCodeLines(container)).toContain("ctx-2-updated");
+    expect(diffCodeLines(container)).toContain("ctx-100-updated");
     expect(screen.getByText("⋯")).toBeTruthy();
-    expect(screen.queryByText("ctx-50")).toBeNull();
+    expect(
+      container.querySelector(".activity-diff-sep-code")?.textContent,
+    ).toBe("@@ -98,4 +98,4 @@");
+    expect(diffCodeLines(container)).not.toContain("ctx-50");
     expect(screen.getAllByText("+2").length).toBeGreaterThanOrEqual(1);
     expect(screen.getAllByText("-2").length).toBeGreaterThanOrEqual(1);
+  });
+
+  it("renders GitHub-style dual old/new line numbers, +/- markers, and lexical syntax highlighting for Edit, MultiEdit, and Write", () => {
+    const { container, rerender } = render(
+      <ToolRow
+        tool={{
+          key: 45,
+          type: "tool",
+          name: "Edit",
+          input: {
+            file_path: "/repo/src/probe.ts",
+            old_string: [
+              "const header = true;",
+              'const r3 = ToolResponse.of("old");',
+              "return r3;",
+            ].join("\n"),
+            new_string: [
+              "const header = true;",
+              'const mk = MetaKey.of("probe.example/key");',
+              "const r3 = ToolResponse.of(mk);",
+              "return r3;",
+            ].join("\n"),
+          },
+          status: "completed",
+        }}
+      />,
+    );
+
+    const rows = [...container.querySelectorAll(".activity-diff-line")].map(
+      (row) => ({
+        kind: row.classList.contains("is-add")
+          ? "add"
+          : row.classList.contains("is-del")
+            ? "del"
+            : "ctx",
+        oldNo:
+          row.querySelector(".activity-diff-gutter--old")?.textContent ?? "",
+        newNo:
+          row.querySelector(".activity-diff-gutter--new")?.textContent ?? "",
+        sign: row.querySelector(".activity-diff-sign")?.textContent ?? "",
+        code: row.querySelector(".activity-diff-code")?.textContent ?? "",
+      }),
+    );
+
+    expect(rows).toEqual([
+      {
+        kind: "ctx",
+        oldNo: "1",
+        newNo: "1",
+        sign: " ",
+        code: "const header = true;",
+      },
+      {
+        kind: "del",
+        oldNo: "2",
+        newNo: "",
+        sign: "-",
+        code: 'const r3 = ToolResponse.of("old");',
+      },
+      {
+        kind: "add",
+        oldNo: "",
+        newNo: "2",
+        sign: "+",
+        code: 'const mk = MetaKey.of("probe.example/key");',
+      },
+      {
+        kind: "add",
+        oldNo: "",
+        newNo: "3",
+        sign: "+",
+        code: "const r3 = ToolResponse.of(mk);",
+      },
+      {
+        kind: "ctx",
+        oldNo: "3",
+        newNo: "4",
+        sign: " ",
+        code: "return r3;",
+      },
+    ]);
+    expect(
+      [...container.querySelectorAll(".activity-diff-code .syntax-type")].map(
+        (el) => el.textContent,
+      ),
+    ).toEqual(["ToolResponse", "MetaKey", "ToolResponse"]);
+
+    rerender(
+      <ToolRow
+        tool={{
+          key: 46,
+          type: "tool",
+          name: "MultiEdit",
+          input: {
+            file_path: "/repo/src/multi_edit.rs",
+            edits: [
+              { old_string: "let a = 1;", new_string: "let a = 2;" },
+              {
+                old_string: "let b = 3;",
+                new_string: "let b = 4;\nlet c = 5;",
+              },
+            ],
+          },
+          status: "completed",
+        }}
+      />,
+    );
+    expect(
+      container.querySelector(".activity-diff-sep-gutter")?.textContent,
+    ).toBe("⋯");
+    expect(
+      container.querySelector(".activity-diff-sep-code")?.textContent,
+    ).toBe("@@ -1,1 +1,2 @@");
   });
 
   it("preserves kept middle blocks beyond 512 edits, labels budget-exceeded fallbacks as simplified, and caps Edit diff DOM at 80 lines when expanding raw input", () => {

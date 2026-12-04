@@ -1181,12 +1181,28 @@ async fn dispatch_admitted(
             session_id,
             close_id,
         } => {
-            if s.runs
-                .lock()
-                .map_err(|_| anyhow::anyhow!("执行状态锁异常"))?
-                .contains_key(&session_id)
-            {
-                bail!("原生会话仍由 Server 管理，请先关闭后再确认");
+            let managed = {
+                let runs = s
+                    .runs
+                    .lock()
+                    .map_err(|_| anyhow::anyhow!("执行状态锁异常"))?;
+                runs.get(&session_id).map(|run| {
+                    run.session_open.load(std::sync::atomic::Ordering::SeqCst)
+                        || !run.safe_to_close.load(std::sync::atomic::Ordering::SeqCst)
+                })
+            };
+            if let Some(open_or_busy) = managed {
+                if open_or_busy {
+                    bail!("原生会话仍由 Server 管理，请先关闭后再确认");
+                }
+                runtime::close(&s.database, &s.runs, &session_id, true).await?;
+                if s.runs
+                    .lock()
+                    .map_err(|_| anyhow::anyhow!("执行状态锁异常"))?
+                    .contains_key(&session_id)
+                {
+                    bail!("原生会话仍由 Server 管理，请先关闭后再确认");
+                }
             }
             Response::Session {
                 session: db(&s.database, |d| {
@@ -1532,10 +1548,21 @@ async fn dispatch_admitted(
                 composer_prediction,
             })
         })?,
-        Request::Subagents { session_id } => db(&s.database, |d| {
+        Request::Subagents { session_id, offset } => db(&s.database, |d| {
             d.session(&session_id)?;
-            let (tasks, truncated) = d.subagents(&session_id)?;
-            Ok(Response::Subagents { tasks, truncated })
+            let page_offset = offset.unwrap_or(0);
+            let (tasks, next_offset, reset) = d.subagents_page(&session_id, page_offset)?;
+            let background_tasks = (page_offset == 0 || reset)
+                .then(|| d.active_background_tasks(&session_id))
+                .transpose()?;
+            let truncated = next_offset.is_some();
+            Ok(Response::Subagents {
+                tasks,
+                truncated,
+                next_offset,
+                reset: reset.then_some(true),
+                background_tasks,
+            })
         })?,
         Request::SubagentHistory {
             provider,
@@ -2058,6 +2085,13 @@ async fn dispatch_admitted(
                 };
                 bail!(
                     "具备写权限的侧边聊天（{side_id}）{reason}，无法安全撤销。请核对侧边聊天记录，并按本轮差异手动调整文件。"
+                );
+            }
+            if let Some(other_id) = db(&s.database, |d| {
+                d.overlapping_unconfirmed_write(&session_id, &request_id)
+            })? {
+                bail!(
+                    "会话（{other_id}）在本轮执行期间存在待确认的后台写入状态，无法安全撤销；请查看工作区并按本轮差异手动调整文件。"
                 );
             }
             let session = db(&s.database, |d| d.session(&session_id))?;

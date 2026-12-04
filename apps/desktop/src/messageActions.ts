@@ -1,4 +1,5 @@
 import { createContext } from "react";
+import type { PathReference } from "./sessionPathResolver";
 import type { SourceData } from "./sourceLoader";
 
 /** Workspace hooks that make inline references in messages actionable. */
@@ -21,5 +22,17 @@ export interface MessageActions {
   ) => Promise<SourceData>;
   /** Menu actions report failures to a persistent status surface. */
   reportError?: (text: string) => void;
+  /** Synchronous best-effort resolution of a relative path against session `cd` state. */
+  resolveReferenceSync?: (
+    reference: PathReference,
+    turnKey?: string,
+  ) => PathReference;
+  /** Disk-verified resolution of a relative path against workspace root vs session `cd` state. */
+  resolveReference?: (
+    reference: PathReference,
+    turnKey?: string,
+  ) => PathReference | Promise<PathReference>;
 }
 export const MessageActionsContext = createContext<MessageActions>({});
+/** Identifies the enclosing conversation turn so relative paths prefer turn-local `cd` context. */
+export const MessageTurnContext = createContext<string | undefined>(undefined);

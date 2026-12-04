@@ -18,6 +18,8 @@ fn main() {
         SubagentStatus::decl(),
         SubagentUpdate::decl(),
         Subagent::decl(),
+        BackgroundTaskUpdate::decl(),
+        BackgroundTask::decl(),
         AgentCommandKind::decl(),
         AgentCommandUiAction::decl(),
         ComposerPredictionStatus::decl(),

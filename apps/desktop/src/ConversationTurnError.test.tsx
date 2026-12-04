@@ -322,4 +322,70 @@ describe("Conversation TurnErrorRow integration", () => {
     fireEvent.click(await screen.findByRole("button", { name: "模型设置" }));
     expect(openModelSettings).toHaveBeenCalledTimes(1);
   });
+
+  it("keeps Composer send and TurnErrorRow recovery enabled when agent_close_pending or open error is present", async () => {
+    const drafts = new DraftStore();
+    drafts.update(JSON.stringify(["local", "s-err"]), {
+      text: "直接继续对话",
+    });
+    const send = vi.fn().mockResolvedValue(true);
+
+    renderWithStatus(
+      <Conversation
+        drafts={drafts}
+        session={baseSession({ agent_close_pending: "verify-1" })}
+        agentSessionState="unknown"
+        hostId="local"
+        settingsOpen={false}
+        events={[
+          {
+            seq: 1,
+            session_id: "s-err",
+            at: 1000,
+            event: {
+              kind: "user",
+              text: "之前中断的任务",
+              request_id: "req-1",
+            },
+          },
+          {
+            seq: 2,
+            session_id: "s-err",
+            at: 1200,
+            event: {
+              kind: "state",
+              status: "failed",
+              message:
+                "Agent 进程意外退出；会话历史已保留，后台任务状态无法恢复",
+            },
+          },
+        ]}
+        connected
+        available
+        projectName="latte-code"
+        projectId="proj-1"
+        projects={[]}
+        hosts={[LOCAL_HOST]}
+        selectTaskProject={() => {}}
+        openProject={() => {}}
+        send={send}
+        cancel={async () => true}
+        approve={async () => {}}
+      />,
+    );
+
+    expect(screen.queryByText("对话状态待确认")).toBeNull();
+    const retryBtn = await screen.findByRole<HTMLButtonElement>("button", {
+      name: "重试",
+    });
+    expect(retryBtn.disabled).toBe(false);
+    const sendBtn = screen.getByRole<HTMLButtonElement>("button", {
+      name: "发送任务",
+    });
+    expect(sendBtn.disabled).toBe(false);
+    fireEvent.click(sendBtn);
+    await waitFor(() => {
+      expect(send).toHaveBeenCalledWith("直接继续对话", null, null, null);
+    });
+  });
 });

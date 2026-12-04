@@ -254,6 +254,7 @@
   align-items: center;
   justify-content: center;
   white-space: nowrap;
+  overflow: hidden;
   user-select: none;
   cursor: pointer;
   transition:
@@ -261,8 +262,20 @@
     border-color var(--duration-fast) ease,
     color var(--duration-fast) ease,
     box-shadow var(--duration-fast) ease,
-    opacity var(--duration-fast) ease,
     transform 80ms ease;
+}
+
+.ui-btn-spinner {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  line-height: 0;
+}
+
+.ui-btn-spinner > svg {
+  display: block;
+  flex-shrink: 0;
 }
 
 .ui-btn--full {
@@ -510,17 +523,74 @@
 
 .ui-btn:disabled,
 .ui-icon-btn:disabled {
-  opacity: 0.45;
+  opacity: 1;
   box-shadow: none;
+  transition: none;
   cursor: default;
   pointer-events: none;
 }
 
-.ui-btn--primary:disabled {
-  opacity: 1;
+.ui-btn[aria-busy="true"],
+.ui-icon-btn[aria-busy="true"] {
+  cursor: progress;
+}
+
+.ui-btn--subtle:disabled:not([aria-busy="true"]),
+.ui-icon-btn--subtle:disabled:not([aria-busy="true"]),
+.ui-btn--elevated:disabled:not([aria-busy="true"]),
+.ui-icon-btn--elevated:disabled:not([aria-busy="true"]) {
+  background: color-mix(in srgb, var(--color-btn-bg) 52%, var(--color-canvas));
+  border-color: var(--color-border-subtle);
+  color: var(--color-disabled-text);
+}
+
+.ui-btn--ghost:disabled:not([aria-busy="true"]),
+.ui-icon-btn--ghost:disabled:not([aria-busy="true"]) {
+  background: transparent;
+  border-color: transparent;
+  color: color-mix(in srgb, var(--color-disabled-text) 72%, transparent);
+}
+
+.ui-btn--danger:disabled:not([aria-busy="true"]),
+.ui-icon-btn--danger:disabled:not([aria-busy="true"]) {
+  background: color-mix(in srgb, var(--color-danger-surface) 45%, transparent);
+  border-color: color-mix(in srgb, var(--color-danger-border) 45%, transparent);
+  color: color-mix(in srgb, var(--color-danger-text) 55%, transparent);
+}
+
+.ui-btn--primary:disabled:not([aria-busy="true"]) {
   background: var(--color-disabled-bg);
   border-color: var(--color-border-subtle);
   color: var(--color-disabled-text);
+}
+
+.ui-btn--primary[aria-busy="true"] {
+  background: color-mix(in srgb, var(--color-action) 84%, var(--color-canvas));
+  border-color: color-mix(
+    in srgb,
+    var(--color-action) 84%,
+    var(--color-canvas)
+  );
+  color: var(--color-on-action);
+  box-shadow:
+    0 1px 2px rgba(0, 0, 0, 0.12),
+    inset 0 1px 0 rgba(255, 255, 255, 0.12);
+}
+
+.ui-btn--danger[aria-busy="true"],
+.ui-icon-btn--danger[aria-busy="true"] {
+  background: var(--color-danger-surface);
+  border-color: var(--color-danger-border);
+  color: var(--color-danger-text);
+}
+
+.ui-btn--subtle[aria-busy="true"],
+.ui-icon-btn--subtle[aria-busy="true"],
+.ui-btn--elevated[aria-busy="true"],
+.ui-icon-btn--elevated[aria-busy="true"] {
+  background: var(--color-btn-bg);
+  border-color: var(--color-border);
+  color: var(--color-text-secondary);
 }
 
 /* 4. Select Combobox (Size-Locked with TextInput & SearchInput) */
@@ -1110,8 +1180,10 @@
 }
 
 .ui-dialog-footer {
+  position: relative;
   padding: 12px 18px;
   border-top: 1px solid var(--color-border-subtle);
+  background: var(--color-canvas);
   display: flex;
   align-items: center;
   justify-content: flex-end;
@@ -1791,11 +1863,13 @@
 .ui-diff-stat {
   display: inline-flex;
   align-items: center;
+  flex-shrink: 0;
   gap: 5px;
   font-family: var(--font-code);
   font-size: var(--text-xs);
   letter-spacing: var(--tracking-mono);
   font-variant-numeric: tabular-nums;
+  white-space: nowrap;
 }
 .ui-diff-stat-add {
   color: var(--color-success);

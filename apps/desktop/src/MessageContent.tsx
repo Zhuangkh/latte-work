@@ -5,6 +5,7 @@ import {
   Children,
   createContext,
   isValidElement,
+  memo,
   useCallback,
   useContext,
   useEffect,
@@ -13,6 +14,7 @@ import {
   useState,
   type ComponentPropsWithoutRef,
   type CSSProperties,
+  type MouseEvent as ReactMouseEvent,
   type ReactNode,
 } from "react";
 import ReactMarkdown, {
@@ -27,11 +29,15 @@ import {
   ExternalLink,
   Eye,
   FileText,
+  Folder,
   FolderOpen,
+  Globe,
   Save,
 } from "lucide-react";
 import { invoke } from "@tauri-apps/api/core";
 import { message } from "./api";
+import { hasRichComposerMarkdown } from "./composerMarkdown";
+import type { ComposerReference } from "./pasteAttachments";
 import {
   classifyInlineCode,
   classifyLinkHref,
@@ -40,8 +46,14 @@ import {
 } from "./inlineReferences";
 import { InlineRefMenu, type InlineRefMenuItem } from "./InlineRefMenu";
 import { InlineRefTooltip } from "./InlineRefTooltip";
+import { DiagramWhiteboard, detectDiagramKind } from "./DiagramWhiteboard";
 import { MarkdownImage, markdownImageTarget } from "./MessageImage";
-import { MessageActionsContext, type MessageActions } from "./messageActions";
+import {
+  MessageActionsContext,
+  MessageTurnContext,
+  type MessageActions,
+} from "./messageActions";
+import type { PathReference } from "./sessionPathResolver";
 import type { SourceData } from "./sourceLoader";
 import { webLink } from "./browserLinks";
 
@@ -80,10 +92,22 @@ function CodeBlock({ children }: { children?: ReactNode }) {
   const props = code?.props as
     { className?: string; children?: ReactNode } | undefined;
   const raw = codeText(props?.children).replace(/\n$/, "");
+  const language = props?.className?.replace("language-", "");
+  const diagramKind = detectDiagramKind(raw, language);
+  if (diagramKind) {
+    return (
+      <DiagramWhiteboard
+        kind={diagramKind}
+        raw={raw}
+        codeClassName={props?.className}
+        copyAction={<CopyButton label="复制代码" text={raw} />}
+      />
+    );
+  }
   return (
     <div className="code-block">
       <div className="code-block-heading">
-        <span>{props?.className?.replace("language-", "") || "代码"}</span>
+        <span>{language || "代码"}</span>
         <CopyButton label="复制代码" text={raw} />
       </div>
       <pre>
@@ -126,6 +150,7 @@ async function saveAs(
   name: string,
   report: (text: string) => void,
 ) {
+  if (path.endsWith("/")) return;
   try {
     if (kind === "projectPath") {
       if (!actions.readProjectFile) return;
@@ -133,24 +158,50 @@ async function saveAs(
       await invoke("save_file_as", { name, data: Array.from(data.bytes) });
       return;
     }
+    const relative = projectRelative(actions.projectRoot, path);
+    if (relative && actions.readProjectFile) {
+      const data = await actions.readProjectFile(relative);
+      await invoke("save_file_as", { name, data: Array.from(data.bytes) });
+      return;
+    }
+    if (!actions.localHost) {
+      report("远程主机项目外部文件仅支持复制路径");
+      return;
+    }
     await invoke("save_local_file_as", { path, name });
   } catch (e) {
     report(message(e));
   }
 }
-type PathReference = Extract<
-  InlineReference,
-  { kind: "projectPath" | "externalPath" }
->;
+function normalizeAbsPosix(raw: string): string | null {
+  if (!raw.startsWith("/")) return null;
+  const out: string[] = [];
+  for (const part of raw.split("/")) {
+    if (!part || part === ".") continue;
+    if (part === "..") {
+      if (out.length > 0) out.pop();
+      continue;
+    }
+    out.push(part);
+  }
+  return `/${out.join("/")}`;
+}
+
 /** An absolute path inside the current project, as the file tab's relative form. */
 function projectRelative(
   root: string | undefined,
   external: string,
 ): string | null {
   if (!root) return null;
-  const base = root.replace(/\/$/, "");
-  return external.startsWith(`${base}/`)
-    ? external.slice(base.length + 1)
+  const base = normalizeAbsPosix(root);
+  const full = normalizeAbsPosix(external);
+  if (!base || !full) return null;
+  const trailingSlash = external.endsWith("/") && full !== "/" ? "/" : "";
+  if (base === "/") {
+    return full.length > 1 ? `${full.slice(1)}${trailingSlash}` : null;
+  }
+  return full.startsWith(`${base}/`)
+    ? `${full.slice(base.length + 1)}${trailingSlash}`
     : null;
 }
 function openInlineReference(
@@ -179,12 +230,118 @@ function openInlineReference(
     report(message(e)),
   );
 }
+
+type RunWithResolved = (fn: (resolved: PathReference) => void) => void;
+
+function useResolvedInlineReference(
+  rawReference: InlineReference,
+  actions: MessageActions,
+): {
+  resolvedReference: InlineReference;
+  triggerResolve: () => void;
+  runWithResolved: RunWithResolved;
+} {
+  const turnKey = useContext(MessageTurnContext);
+  const mountedRef = useRef(true);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  const isPath =
+    rawReference.kind === "projectPath" || rawReference.kind === "externalPath";
+  const scopeKey = isPath
+    ? `${actions.projectRoot ?? ""}\0${turnKey ?? ""}\0${rawReference.kind}\0${rawReference.path}\0${rawReference.line ?? ""}`
+    : "";
+
+  const [asyncResolved, setAsyncResolved] = useState<{
+    scopeKey: string;
+    ref: PathReference;
+  } | null>(null);
+
+  const syncPathRef: PathReference | null = isPath
+    ? rawReference.kind === "projectPath" && actions.resolveReferenceSync
+      ? actions.resolveReferenceSync(rawReference, turnKey)
+      : rawReference
+    : null;
+
+  const effectivePathRef: PathReference | null = isPath
+    ? asyncResolved && asyncResolved.scopeKey === scopeKey
+      ? asyncResolved.ref
+      : syncPathRef
+    : null;
+
+  const triggerResolve = useCallback(() => {
+    if (rawReference.kind !== "projectPath" || !actions.resolveReference) {
+      return;
+    }
+    const result = actions.resolveReference(rawReference, turnKey);
+    if (result instanceof Promise) {
+      void result.then((resolved) => {
+        if (!mountedRef.current) return;
+        setAsyncResolved((prev) =>
+          prev?.scopeKey === scopeKey &&
+          prev.ref.kind === resolved.kind &&
+          prev.ref.path === resolved.path &&
+          prev.ref.line === resolved.line
+            ? prev
+            : { scopeKey, ref: resolved },
+        );
+      });
+    } else {
+      setAsyncResolved((prev) =>
+        prev?.scopeKey === scopeKey &&
+        prev.ref.kind === result.kind &&
+        prev.ref.path === result.path &&
+        prev.ref.line === result.line
+          ? prev
+          : { scopeKey, ref: result },
+      );
+    }
+  }, [actions, rawReference, scopeKey, turnKey]);
+
+  const runWithResolved: RunWithResolved = useCallback(
+    (fn) => {
+      if (rawReference.kind !== "projectPath") {
+        if (rawReference.kind === "externalPath") fn(rawReference);
+        return;
+      }
+      if (!actions.resolveReference) {
+        fn(effectivePathRef ?? rawReference);
+        return;
+      }
+      const result = actions.resolveReference(rawReference, turnKey);
+      if (result instanceof Promise) {
+        void result.then((resolved) => {
+          if (mountedRef.current) {
+            setAsyncResolved({ scopeKey, ref: resolved });
+          }
+          fn(resolved);
+        });
+      } else {
+        fn(result);
+      }
+    },
+    [actions, effectivePathRef, rawReference, scopeKey, turnKey],
+  );
+
+  return {
+    resolvedReference: effectivePathRef ?? rawReference,
+    triggerResolve,
+    runWithResolved,
+  };
+}
+
 /** Context-menu actions shared by reference chips and markdown file links. */
 function inlineRefMenuItems(
   reference: PathReference,
   actions: MessageActions,
   report: (text: string) => void,
+  runWithResolved?: RunWithResolved,
 ): InlineRefMenuItem[] {
+  const runAction: RunWithResolved = runWithResolved ?? ((fn) => fn(reference));
   const directory = reference.path.endsWith("/");
   const file = !directory;
   const items: InlineRefMenuItem[] = [];
@@ -201,26 +358,30 @@ function inlineRefMenuItems(
       key: "open",
       icon: directory ? <FolderOpen size={16} /> : <FileText size={16} />,
       label: "打开文件",
-      run: () => openInlineReference(reference, actions, report),
+      run: () =>
+        runAction((resolved) => openInlineReference(resolved, actions, report)),
     });
   if (actions.localHost) {
     // Without a project root the resolved editor target would be the bare
     // relative path and always fail, so hide the item instead.
     const resolvable =
       reference.kind === "externalPath" || actions.projectRoot !== undefined;
-    const target =
-      reference.kind === "projectPath"
-        ? absolutePath(actions.projectRoot, reference.path)
-        : reference.path;
     if (resolvable)
       items.push({
         key: "vscode",
         icon: <Code2 size={16} />,
         label: "在 VS Code 中打开",
         run: () =>
-          void invoke("open_in_vscode", { path: target }).catch((e) =>
-            report(message(e)),
-          ),
+          runAction((resolved) => {
+            if (!actions.localHost) return;
+            const target =
+              resolved.kind === "projectPath"
+                ? absolutePath(actions.projectRoot, resolved.path)
+                : resolved.path;
+            void invoke("open_in_vscode", { path: target }).catch((e) =>
+              report(message(e)),
+            );
+          }),
       });
   }
   const canSaveAs =
@@ -236,13 +397,15 @@ function inlineRefMenuItems(
         icon: <Save size={16} />,
         label: "另存为...",
         run: () =>
-          void saveAs(
-            actions,
-            reference.kind,
-            reference.path,
-            baseName(reference.path),
-            report,
-          ),
+          runAction((resolved) => {
+            void saveAs(
+              actions,
+              resolved.kind,
+              resolved.path,
+              baseName(resolved.path),
+              report,
+            );
+          }),
       },
     );
   }
@@ -250,7 +413,10 @@ function inlineRefMenuItems(
     key: "copy-path",
     icon: <Copy size={16} />,
     label: "复制路径",
-    run: () => void copyText(reference.path).catch((e) => report(message(e))),
+    run: () =>
+      runAction((resolved) => {
+        void copyText(resolved.path).catch((e) => report(message(e)));
+      }),
   });
   if (
     file &&
@@ -262,15 +428,26 @@ function inlineRefMenuItems(
       key: "copy-content",
       icon: <FileText size={16} />,
       label: "复制文件内容",
-      run: () => {
-        if (reference.kind === "projectPath") {
-          void copyProjectContent(actions, reference.path, report);
-          return;
-        }
-        void invoke<string>("read_local_text", { path: reference.path })
-          .then((text) => copyText(text))
-          .catch((e) => report(message(e)));
-      },
+      run: () =>
+        runAction((resolved) => {
+          if (resolved.path.endsWith("/")) return;
+          if (resolved.kind === "projectPath") {
+            void copyProjectContent(actions, resolved.path, report);
+            return;
+          }
+          const relative = projectRelative(actions.projectRoot, resolved.path);
+          if (relative && actions.readProjectFile) {
+            void copyProjectContent(actions, relative, report);
+            return;
+          }
+          if (!actions.localHost) {
+            report("远程主机项目外部文件仅支持复制路径");
+            return;
+          }
+          void invoke<string>("read_local_text", { path: resolved.path })
+            .then((text) => copyText(text))
+            .catch((e) => report(message(e)));
+        }),
     });
   }
   if (reference.kind === "externalPath" && actions.localHost) {
@@ -281,9 +458,16 @@ function inlineRefMenuItems(
         icon: <Eye size={16} />,
         label: "在访达中显示",
         run: () =>
-          void invoke("reveal_path", { path: reference.path }).catch((e) =>
-            report(message(e)),
-          ),
+          runAction((resolved) => {
+            if (!actions.localHost) return;
+            const target =
+              resolved.kind === "projectPath"
+                ? absolutePath(actions.projectRoot, resolved.path)
+                : resolved.path;
+            void invoke("reveal_path", { path: target }).catch((e) =>
+              report(message(e)),
+            );
+          }),
       },
     );
   }
@@ -292,7 +476,12 @@ function inlineRefMenuItems(
 function InlineCodeRef({ children }: { children?: ReactNode }) {
   const actions = useContext(MessageActionsContext);
   const raw = codeText(children);
-  const reference = classifyInlineCode(raw);
+  const rawReference = classifyInlineCode(raw);
+  const {
+    resolvedReference: reference,
+    triggerResolve,
+    runWithResolved,
+  } = useResolvedInlineReference(rawReference, actions);
   const [point, setPoint] = useState<{ x: number; y: number } | null>(null);
   // Same hover contract as the sidebar hover cards: 350ms delay, dismissed by
   // leaving, scrolling, resizing, Escape, and any menu or click. `pending`
@@ -309,6 +498,7 @@ function InlineCodeRef({ children }: { children?: ReactNode }) {
   }
   function scheduleHover(target: HTMLButtonElement) {
     if (point) return;
+    triggerResolve();
     if (hoverTimer.current !== null) clearTimeout(hoverTimer.current);
     hoverTimer.current = setTimeout(() => {
       hoverTimer.current = null;
@@ -364,9 +554,12 @@ function InlineCodeRef({ children }: { children?: ReactNode }) {
       ? "打开文件，右键查看更多操作"
       : "点击复制路径，右键查看更多操作"
     : "在工作区中打开，右键查看更多操作";
-  const open = () => openInlineReference(reference, actions, report);
+  const open = () =>
+    runWithResolved((resolved) =>
+      openInlineReference(resolved, actions, report),
+    );
   // Codex-style hover: reveal the full path (resolved against the project
-  // root when known) plus a muted hint matching the available actions.
+  // root or active session `cd` directory when known) plus a muted hint.
   const tipPath =
     reference.kind === "projectPath" && actions.projectRoot
       ? absolutePath(actions.projectRoot, reference.path)
@@ -380,7 +573,7 @@ function InlineCodeRef({ children }: { children?: ReactNode }) {
       : actions.localHost
         ? "左键打开 · 右键更多操作"
         : "点击复制路径 · 右键更多操作";
-  const items = inlineRefMenuItems(reference, actions, report);
+  const items = inlineRefMenuItems(reference, actions, report, runWithResolved);
   return (
     <code className="inline-code-ref">
       <button
@@ -398,6 +591,7 @@ function InlineCodeRef({ children }: { children?: ReactNode }) {
         onContextMenu={(event) => {
           event.preventDefault();
           cancelHover();
+          triggerResolve();
           setPoint({ x: event.clientX, y: event.clientY });
         }}
       >
@@ -423,6 +617,22 @@ function InlineCodeRef({ children }: { children?: ReactNode }) {
     </code>
   );
 }
+function containsLocalMarkdownImage(
+  element: NonNullable<ExtraProps["node"]>,
+): boolean {
+  return (
+    (element.tagName === "img" &&
+      markdownImageTarget(
+        typeof element.properties.src === "string"
+          ? element.properties.src
+          : undefined,
+      ).kind === "local") ||
+    element.children.some(
+      (child) => child.type === "element" && containsLocalMarkdownImage(child),
+    )
+  );
+}
+
 /**
  * Markdown link targets: http(s) keep browser semantics; local path targets
  * open in the workspace file tab and carry the same context menu as reference
@@ -438,19 +648,18 @@ function MarkdownLink({
 } & ExtraProps) {
   const actions = useContext(MessageActionsContext);
   const [point, setPoint] = useState<{ x: number; y: number } | null>(null);
+  const rawReference =
+    href && !webLink(href)
+      ? classifyLinkHref(href)
+      : ({ kind: "text" } as const);
+  const {
+    resolvedReference: reference,
+    triggerResolve,
+    runWithResolved,
+  } = useResolvedInlineReference(rawReference, actions);
   // A local image is itself an interactive preview. Keep it outside the
   // destination control (including images nested in emphasis/strong markup).
-  const containsImage = (element: NonNullable<ExtraProps["node"]>): boolean =>
-    (element.tagName === "img" &&
-      markdownImageTarget(
-        typeof element.properties.src === "string"
-          ? element.properties.src
-          : undefined,
-      ).kind === "local") ||
-    element.children.some(
-      (child) => child.type === "element" && containsImage(child),
-    );
-  if (node && containsImage(node))
+  if (node && containsLocalMarkdownImage(node))
     return (
       <span className="markdown-linked-image">
         {children}
@@ -458,7 +667,6 @@ function MarkdownLink({
       </span>
     );
   if (href && webLink(href)) return <WebLink href={href}>{children}</WebLink>;
-  const reference = href ? classifyLinkHref(href) : ({ kind: "text" } as const);
   const provided =
     actions.openFile !== undefined || actions.localHost !== undefined;
   const inert = <span className="markdown-link-inert">{children}</span>;
@@ -473,9 +681,16 @@ function MarkdownLink({
         type="button"
         className="markdown-file-link"
         title={reference.path}
-        onClick={() => openInlineReference(reference, actions, report)}
+        onMouseEnter={triggerResolve}
+        onFocus={triggerResolve}
+        onClick={() =>
+          runWithResolved((resolved) =>
+            openInlineReference(resolved, actions, report),
+          )
+        }
         onContextMenu={(event) => {
           event.preventDefault();
+          triggerResolve();
           setPoint({ x: event.clientX, y: event.clientY });
         }}
       >
@@ -485,13 +700,135 @@ function MarkdownLink({
         <InlineRefMenu
           point={point}
           label={`文件操作：${baseName(reference.path)}`}
-          items={inlineRefMenuItems(reference, actions, report)}
+          items={inlineRefMenuItems(
+            reference,
+            actions,
+            report,
+            runWithResolved,
+          )}
           close={() => setPoint(null)}
         />
       )}
     </>
   );
 }
+
+function UserMarkdownLink(
+  props: {
+    href?: string;
+    children?: ReactNode;
+  } & ExtraProps,
+) {
+  const { href, children, node } = props;
+  if (href && webLink(href) && !(node && containsLocalMarkdownImage(node))) {
+    return (
+      <WebLink href={href} className="user-message-link">
+        <Globe size={13.5} aria-hidden="true" />
+        <span className="user-message-link-label">{children}</span>
+      </WebLink>
+    );
+  }
+  return <MarkdownLink {...props} />;
+}
+
+function UserCodeBlock({ children }: { children?: ReactNode }) {
+  const code = Children.toArray(children).find(isValidElement);
+  const props = code?.props as
+    { className?: string; children?: ReactNode } | undefined;
+  const raw = codeText(props?.children).replace(/\n$/, "");
+  const language = props?.className?.replace("language-", "");
+  return (
+    <pre
+      className="user-message-codeblock"
+      data-language={language || undefined}
+    >
+      <code className={props?.className}>{raw}</code>
+    </pre>
+  );
+}
+
+export function UserInlineReferenceChip({
+  reference,
+}: {
+  reference: ComposerReference;
+}) {
+  const actions = useContext(MessageActionsContext);
+  const [point, setPoint] = useState<{ x: number; y: number } | null>(null);
+  const isExternal =
+    reference.path.startsWith("/") || reference.path.startsWith("~/");
+  const normalizedPath =
+    reference.directory && !reference.path.endsWith("/")
+      ? `${reference.path}/`
+      : reference.path;
+  const pathRef: PathReference = {
+    kind: isExternal ? "externalPath" : "projectPath",
+    path: normalizedPath,
+  };
+  const hasMenuActions =
+    actions.openFile !== undefined || actions.localHost !== undefined;
+  const canOpenOnClick = reference.directory
+    ? isExternal && Boolean(actions.localHost)
+    : pathRef.kind === "projectPath"
+      ? Boolean(actions.openFile)
+      : hasMenuActions;
+  const report = actions.reportError ?? (() => undefined);
+  const menuItems = hasMenuActions
+    ? inlineRefMenuItems(pathRef, actions, report).filter(
+        (item) => !reference.directory || item.key !== "open" || canOpenOnClick,
+      )
+    : [];
+  const openMenu =
+    menuItems.length > 0
+      ? (event: ReactMouseEvent<HTMLElement>) => {
+          event.preventDefault();
+          setPoint({ x: event.clientX, y: event.clientY });
+        }
+      : undefined;
+  const content = (
+    <>
+      <small>引用</small>
+      {reference.directory ? (
+        <Folder size={13.5} aria-hidden="true" />
+      ) : (
+        <FileText size={13.5} aria-hidden="true" />
+      )}
+      <span className="composer-inline-reference-name">{reference.name}</span>
+    </>
+  );
+
+  return (
+    <>
+      {canOpenOnClick ? (
+        <button
+          type="button"
+          className="composer-inline-reference user-inline-reference"
+          title={reference.path}
+          onClick={() => openInlineReference(pathRef, actions, report)}
+          onContextMenu={openMenu}
+        >
+          {content}
+        </button>
+      ) : (
+        <span
+          className="composer-inline-reference user-inline-reference"
+          title={reference.path}
+          onContextMenu={openMenu}
+        >
+          {content}
+        </span>
+      )}
+      {point && menuItems.length > 0 && (
+        <InlineRefMenu
+          point={point}
+          label={`文件操作：${reference.name}`}
+          items={menuItems}
+          close={() => setPoint(null)}
+        />
+      )}
+    </>
+  );
+}
+
 /**
  * The default transform blanks file:// targets before custom components run,
  * which would make the local-path branch unreachable. Pass them through for
@@ -505,7 +842,301 @@ function preserveLocalTargets(url: string): string {
 interface MdastNode {
   type: string;
   value?: string;
+  url?: string;
   children?: MdastNode[];
+  data?: {
+    hName?: string;
+    hProperties?: Record<string, string>;
+  };
+  position?: {
+    start?: { offset?: number };
+    end?: { offset?: number };
+  };
+}
+
+const USER_REF_OPEN = "\uE000";
+const USER_REF_CLOSE = "\uE001";
+const USER_REF_SENTINEL_RE = /\uE000(\d+)\uE001/g;
+
+function injectUserReferenceSentinels(
+  text: string,
+  references: readonly ComposerReference[],
+): string {
+  if (!references.length) return text;
+  const safeText = text.replace(/[\uE000\uE001]/g, "\uFFFD");
+  const sorted = references
+    .map((entry, index) => ({
+      index,
+      offset: Math.max(
+        0,
+        Math.min(safeText.length, entry.inlineOffset ?? safeText.length),
+      ),
+    }))
+    .sort((a, b) => a.offset - b.offset || a.index - b.index);
+  let out = "";
+  let cursor = 0;
+  for (const item of sorted) {
+    out += safeText.slice(cursor, item.offset);
+    out += `${USER_REF_OPEN}${item.index}${USER_REF_CLOSE}`;
+    cursor = item.offset;
+  }
+  out += safeText.slice(cursor);
+  return out;
+}
+
+const BARE_URL_STOP_RE =
+  /[\s<>"'`\u3000-\u303f\uff01-\uff0f\uff1a-\uff20\uff3b-\uff40\uff5b-\uff65\u2014\u2018-\u201f\u2026]/;
+const BARE_URL_SCAN_RE =
+  /https?:\/\/[^\s<>"'`\u3000-\u303f\uff01-\uff0f\uff1a-\uff20\uff3b-\uff40\uff5b-\uff65\u2014\u2018-\u201f\u2026]+/gi;
+const USER_BARE_URL_TEST_RE = /https?:\/\/[^\s<>]+/i;
+const USER_ANY_MD_LINK_RE = /\[([^\]\n]+)\]\(([^)\s]+)\)/;
+const USER_UNDERSCORE_BOLD_RE = /__([^\n_]+)__/;
+const USER_UNDERSCORE_ITALIC_RE =
+  /(?:^|[^\w_])_([^\s_][^_\n]*?[^\s_]|[^\s_])_(?!_)/;
+
+export function hasUserMessageMarkdown(text: string): boolean {
+  if (!text) return false;
+  if (hasRichComposerMarkdown(text)) return true;
+  if (USER_BARE_URL_TEST_RE.test(text)) return true;
+  if (USER_ANY_MD_LINK_RE.test(text)) return true;
+  if (USER_UNDERSCORE_BOLD_RE.test(text)) return true;
+  if (USER_UNDERSCORE_ITALIC_RE.test(text)) return true;
+  return false;
+}
+
+function countChar(text: string, target: string): number {
+  let count = 0;
+  for (let i = 0; i < text.length; i++) {
+    if (text[i] === target) count++;
+  }
+  return count;
+}
+
+function trimBareWebUrl(candidate: string): string {
+  const stopMatch = BARE_URL_STOP_RE.exec(candidate);
+  let trimmed = stopMatch ? candidate.slice(0, stopMatch.index) : candidate;
+  while (trimmed.length > 0) {
+    const last = trimmed[trimmed.length - 1];
+    if (last && ".,:;!?".includes(last)) {
+      trimmed = trimmed.slice(0, -1);
+      continue;
+    }
+    if (last === ")" && countChar(trimmed, ")") > countChar(trimmed, "(")) {
+      trimmed = trimmed.slice(0, -1);
+      continue;
+    }
+    if (last === "]" && countChar(trimmed, "]") > countChar(trimmed, "[")) {
+      trimmed = trimmed.slice(0, -1);
+      continue;
+    }
+    break;
+  }
+  return trimmed;
+}
+
+function splitSoftBreaks(value: string): MdastNode[] {
+  if (!value.includes("\n")) return [{ type: "text", value }];
+  const parts = value.split("\n");
+  const nodes: MdastNode[] = [];
+  for (let i = 0; i < parts.length; i++) {
+    if (i > 0) nodes.push({ type: "break" });
+    if (parts[i].length > 0) nodes.push({ type: "text", value: parts[i] });
+  }
+  return nodes;
+}
+
+function splitTextAndSentinels(value: string): MdastNode[] {
+  if (!value.includes(USER_REF_OPEN)) return splitSoftBreaks(value);
+  const matches = Array.from(value.matchAll(USER_REF_SENTINEL_RE));
+  if (!matches.length) return splitSoftBreaks(value);
+  const nodes: MdastNode[] = [];
+  let cursor = 0;
+  for (const match of matches) {
+    const index = match.index ?? 0;
+    if (index > cursor) {
+      nodes.push(...splitSoftBreaks(value.slice(cursor, index)));
+    }
+    nodes.push({
+      type: "userInlineRef",
+      data: {
+        hName: "span",
+        hProperties: { "data-user-inline-ref": match[1] },
+      },
+    });
+    cursor = index + match[0].length;
+  }
+  if (cursor < value.length) {
+    nodes.push(...splitSoftBreaks(value.slice(cursor)));
+  }
+  return nodes;
+}
+
+function scanBareUrlsAndBreaks(value: string): MdastNode[] {
+  const scanRe = new RegExp(BARE_URL_SCAN_RE.source, "gi");
+  let match = scanRe.exec(value);
+  if (!match) return splitSoftBreaks(value);
+  const nodes: MdastNode[] = [];
+  let cursor = 0;
+  while (match) {
+    const start = match.index;
+    const cleanUrl = trimBareWebUrl(match[0]);
+    if (cleanUrl && webLink(cleanUrl)) {
+      if (start > cursor) {
+        nodes.push(...splitSoftBreaks(value.slice(cursor, start)));
+      }
+      nodes.push({
+        type: "link",
+        url: cleanUrl,
+        children: [{ type: "text", value: cleanUrl }],
+      });
+      cursor = start + cleanUrl.length;
+      scanRe.lastIndex = cursor;
+    }
+    match = scanRe.exec(value);
+  }
+  if (cursor < value.length) {
+    nodes.push(...splitSoftBreaks(value.slice(cursor)));
+  }
+  return nodes.length > 0 ? nodes : splitSoftBreaks(value);
+}
+
+function splitBareUrlsAndBreaks(value: string): MdastNode[] {
+  // Split around inline-reference sentinels first so a sentinel adjacent to a bare URL
+  // (`https://example.com\uE0000\uE001`) never gets absorbed into the URL!
+  if (!value.includes(USER_REF_OPEN)) return scanBareUrlsAndBreaks(value);
+  const matches = Array.from(value.matchAll(USER_REF_SENTINEL_RE));
+  if (!matches.length) return scanBareUrlsAndBreaks(value);
+  const out: MdastNode[] = [];
+  let cursor = 0;
+  for (const match of matches) {
+    const index = match.index ?? 0;
+    if (index > cursor) {
+      out.push(...scanBareUrlsAndBreaks(value.slice(cursor, index)));
+    }
+    out.push({
+      type: "userInlineRef",
+      data: {
+        hName: "span",
+        hProperties: { "data-user-inline-ref": match[1] },
+      },
+    });
+    cursor = index + match[0].length;
+  }
+  if (cursor < value.length) {
+    out.push(...scanBareUrlsAndBreaks(value.slice(cursor)));
+  }
+  return out;
+}
+
+function normalizeUserLinksAndBreaks(
+  node: MdastNode,
+  sourceText: string,
+  references: readonly ComposerReference[],
+  insideLink = false,
+) {
+  if (!Array.isArray(node.children)) return;
+  for (let i = 0; i < node.children.length; i++) {
+    const child = node.children[i];
+    if (
+      (child.type === "code" || child.type === "inlineCode") &&
+      typeof child.value === "string" &&
+      child.value.includes(USER_REF_OPEN)
+    ) {
+      child.value = child.value.replace(
+        USER_REF_SENTINEL_RE,
+        (_, idx: string) => `@${references[Number(idx)]?.name ?? ""}`,
+      );
+      continue;
+    }
+    if (!insideLink && child.type === "link" && child.children?.length === 1) {
+      const startOffset = child.position?.start?.offset;
+      const firstChar =
+        typeof startOffset === "number" ? sourceText[startOffset] : undefined;
+      const labelNode = child.children[0];
+      if (
+        firstChar !== "[" &&
+        firstChar !== "<" &&
+        labelNode.type === "text" &&
+        typeof labelNode.value === "string" &&
+        /^https?:\/\//i.test(labelNode.value)
+      ) {
+        const sentinelIdx = labelNode.value.indexOf(USER_REF_OPEN);
+        const rawDisplay = labelNode.value;
+        const beforeSentinel =
+          sentinelIdx >= 0 ? rawDisplay.slice(0, sentinelIdx) : rawDisplay;
+        const cleanUrl = trimBareWebUrl(beforeSentinel);
+        if (cleanUrl.length < rawDisplay.length) {
+          const remainder = rawDisplay.slice(cleanUrl.length);
+          const trailingNodes = splitBareUrlsAndBreaks(remainder);
+          if (cleanUrl && webLink(cleanUrl)) {
+            const cleanedLink: MdastNode = {
+              type: "link",
+              url: cleanUrl,
+              children: [{ type: "text", value: cleanUrl }],
+            };
+            node.children.splice(i, 1, cleanedLink, ...trailingNodes);
+            i += trailingNodes.length;
+          } else {
+            const fallbackNodes = splitTextAndSentinels(rawDisplay);
+            node.children.splice(i, 1, ...fallbackNodes);
+            i += fallbackNodes.length - 1;
+          }
+          continue;
+        }
+      }
+    }
+    if (
+      !insideLink &&
+      child.type === "text" &&
+      typeof child.value === "string"
+    ) {
+      const replaced = splitBareUrlsAndBreaks(child.value);
+      if (
+        replaced.length !== 1 ||
+        replaced[0].type !== "text" ||
+        replaced[0].value !== child.value
+      ) {
+        node.children.splice(i, 1, ...replaced);
+        i += replaced.length - 1;
+      }
+      continue;
+    }
+    if (
+      insideLink &&
+      child.type === "text" &&
+      typeof child.value === "string"
+    ) {
+      const normalized = child.value.includes(USER_REF_OPEN)
+        ? child.value.replace(
+            USER_REF_SENTINEL_RE,
+            (_, idx: string) => `@${references[Number(idx)]?.name ?? ""}`,
+          )
+        : child.value;
+      if (normalized.includes("\n")) {
+        const replaced = splitSoftBreaks(normalized);
+        node.children.splice(i, 1, ...replaced);
+        i += replaced.length - 1;
+      } else if (normalized !== child.value) {
+        child.value = normalized;
+      }
+      continue;
+    }
+    normalizeUserLinksAndBreaks(
+      child,
+      sourceText,
+      references,
+      insideLink || child.type === "link",
+    );
+  }
+}
+
+function createRemarkUserLinksAndBreaks(
+  sourceText: string,
+  references: readonly ComposerReference[],
+) {
+  return () => (tree: MdastNode) => {
+    normalizeUserLinksAndBreaks(tree, sourceText, references);
+  };
 }
 
 const BR_TAG_ONLY_RE = /^(?:<br\s*\/?>\s*)+$/i;
@@ -770,25 +1401,87 @@ function MarkdownTableCell({
   );
 }
 
-export function MessageContent({ text }: { text: string }) {
+const ASSISTANT_REMARK_PLUGINS = [remarkGfm, remarkBreakTags];
+const ASSISTANT_MARKDOWN_COMPONENTS = {
+  pre: CodeBlock,
+  a: MarkdownLink,
+  code: InlineCodeRef,
+  img: MarkdownImage,
+  table: MarkdownTable,
+  th: MarkdownTableHeaderCell,
+  td: MarkdownTableCell,
+};
+
+export const MessageContent = memo(function MessageContent({
+  text,
+}: {
+  text: string;
+}) {
   return (
     <ImageGalleryBoundary>
       <ReactMarkdown
-        remarkPlugins={[remarkGfm, remarkBreakTags]}
+        remarkPlugins={ASSISTANT_REMARK_PLUGINS}
         urlTransform={preserveLocalTargets}
-        components={{
-          pre: CodeBlock,
-          a: MarkdownLink,
-          code: InlineCodeRef,
-          img: MarkdownImage,
-          table: MarkdownTable,
-          th: MarkdownTableHeaderCell,
-          td: MarkdownTableCell,
-        }}
+        components={ASSISTANT_MARKDOWN_COMPONENTS}
       >
         {text}
       </ReactMarkdown>
     </ImageGalleryBoundary>
+  );
+});
+
+const EMPTY_INLINE_REFS: readonly ComposerReference[] = [];
+
+export function UserMessageMarkdown({
+  text,
+  inlineReferences = EMPTY_INLINE_REFS,
+  renderInlineReference,
+}: {
+  text: string;
+  inlineReferences?: readonly ComposerReference[];
+  renderInlineReference?: (
+    reference: ComposerReference,
+    index: number,
+  ) => ReactNode;
+}) {
+  const source = injectUserReferenceSentinels(text, inlineReferences);
+  return (
+    <ReactMarkdown
+      remarkPlugins={[
+        remarkGfm,
+        remarkBreakTags,
+        createRemarkUserLinksAndBreaks(source, inlineReferences),
+      ]}
+      urlTransform={preserveLocalTargets}
+      components={{
+        pre: UserCodeBlock,
+        a: UserMarkdownLink,
+        code: InlineCodeRef,
+        img: MarkdownImage,
+        table: MarkdownTable,
+        th: MarkdownTableHeaderCell,
+        td: MarkdownTableCell,
+        span: ({ node: _node, children, ...props }) => {
+          const refIdx = (props as Record<string, unknown>)[
+            "data-user-inline-ref"
+          ];
+          if (typeof refIdx === "string" || typeof refIdx === "number") {
+            const index = Number(refIdx);
+            const reference = inlineReferences[index];
+            if (reference) {
+              return renderInlineReference ? (
+                renderInlineReference(reference, index)
+              ) : (
+                <UserInlineReferenceChip reference={reference} />
+              );
+            }
+          }
+          return <span {...props}>{children}</span>;
+        },
+      }}
+    >
+      {source}
+    </ReactMarkdown>
   );
 }
 export function MessageActionsProvider({

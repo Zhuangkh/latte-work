@@ -108,6 +108,8 @@ pub enum Action {
     },
     Interrupted,
     Event(EventKind),
+    /// Native background shell/task lifecycle; persisted separately from transcript events.
+    BackgroundTask(latte_work_protocol::BackgroundTaskUpdate),
     /// Native child output; never changes the parent turn's text or execution state.
     SubagentEvent {
         tool_use_id: String,

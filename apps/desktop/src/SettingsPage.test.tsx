@@ -62,6 +62,10 @@ function makeWorkbench(overrides?: Partial<Workbench>): Workbench {
       { id: "devbox", name: "Devbox", ssh: "devbox", server_path: null },
     ],
     hostErrors: { devbox: "" },
+    hostConnectionVersions: {},
+    isHostConnected: () => true,
+    hostSupportsSkills: () => true,
+    hostSupportsSkillFiles: () => true,
     projects: [],
     saveSshHost: vi.fn(),
     removeSshHost: vi.fn(),
@@ -151,7 +155,7 @@ it("suspends background siblings with inert while open and peels Escape layers (
   expect(document.activeElement).toBe(trigger);
 });
 
-it("navigates categories via keyboard arrows and returns to ProjectDialog when settingsReturnToProject is set", () => {
+it("navigates grouped categories via keyboard arrows and returns to ProjectDialog when settingsReturnToProject is set", () => {
   const state = makeWorkbench({
     settingsTab: "ssh",
     settingsReturnToProject: true,
@@ -162,11 +166,96 @@ it("navigates categories via keyboard arrows and returns to ProjectDialog when s
     </AppearanceProvider>,
   );
 
+  // Verify the 4 grouped headers and all 9 category tabs render in order
+  const groupLabels = Array.from(
+    document.querySelectorAll(".settings-nav-group-label"),
+  ).map((node) => node.textContent);
+  expect(groupLabels).toEqual(["AI 能力", "通用", "界面", "关于"]);
+
+  const tabLabels = screen
+    .getAllByRole("tab")
+    .map((node) => node.textContent?.trim());
+  expect(tabLabels).toEqual([
+    "智能体",
+    "模型提供商",
+    "技能",
+    "浏览器",
+    "SSH 主机",
+    "已归档的聊天",
+    "外观",
+    "快捷键",
+    "关于",
+  ]);
+
   const tablist = screen.getByRole("tablist", { name: "设置分类" });
   fireEvent.keyDown(tablist, { key: "ArrowDown" });
-  expect(state.setSettingsTab).toHaveBeenCalledWith("providers");
+  expect(state.setSettingsTab).toHaveBeenCalledWith("archived");
 
   fireEvent.click(screen.getAllByRole("button", { name: "关闭设置" })[0]);
   expect(state.setModal).toHaveBeenCalledWith("project");
   expect(state.setSettingsReturnToProject).toHaveBeenCalledWith(false);
+});
+
+it("filters grouped settings categories by search query, peels Escape on search, and renders Shortcuts and About panes", async () => {
+  let currentTab: Workbench["settingsTab"] = "agents";
+  const setSettingsTab: Workbench["setSettingsTab"] = vi.fn((next) => {
+    currentTab = typeof next === "function" ? next(currentTab) : next;
+  });
+  const base = makeWorkbench({
+    connected: true,
+    serverId: "srv-local-1",
+    hostConnectionStatus: () => "connected",
+    hostSupportsSkillFiles: () => true,
+  } as Partial<Workbench>);
+
+  const view = render(
+    <AppearanceProvider>
+      <SettingsPage
+        state={{ ...base, settingsTab: currentTab, setSettingsTab }}
+        active
+      />
+    </AppearanceProvider>,
+  );
+
+  const search = screen.getByLabelText("搜索设置") as HTMLInputElement;
+  fireEvent.change(search, { target: { value: "热键" } });
+  expect(setSettingsTab).toHaveBeenCalledWith("shortcuts");
+  expect(
+    screen.getAllByRole("tab").map((node) => node.textContent?.trim()),
+  ).toEqual(["快捷键"]);
+
+  view.rerender(
+    <AppearanceProvider>
+      <SettingsPage
+        state={{ ...base, settingsTab: currentTab, setSettingsTab }}
+        active
+      />
+    </AppearanceProvider>,
+  );
+  expect(screen.getByText("全局与导航")).toBeTruthy();
+  expect(screen.getByText("新建任务")).toBeTruthy();
+
+  // First Escape inside non-empty search clears search without closing the Settings modal
+  search.focus();
+  fireEvent.keyDown(search, { key: "Escape", bubbles: true });
+  expect(search.value).toBe("");
+  expect(base.setModal).not.toHaveBeenCalled();
+  expect(screen.getAllByRole("tab")).toHaveLength(9);
+
+  // Switch to About pane and verify version & server diagnostics render
+  view.rerender(
+    <AppearanceProvider>
+      <SettingsPage
+        state={{ ...base, settingsTab: "about", setSettingsTab }}
+        active
+      />
+    </AppearanceProvider>,
+  );
+  expect(screen.getByText("运行环境")).toBeTruthy();
+  expect(screen.getByText("srv-local-1")).toBeTruthy();
+  expect(screen.getByText(/co\.latte\.continue/)).toBeTruthy();
+
+  // Unmatched query shows empty hint
+  fireEvent.change(search, { target: { value: "nonexistent-setting-xyz" } });
+  expect(screen.getByRole("status").textContent).toBe("未找到匹配的设置项");
 });

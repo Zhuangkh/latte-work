@@ -126,6 +126,25 @@ export type Subagent = {
   started_at: number | null;
   updated_at: number;
 };
+export type BackgroundTaskUpdate = {
+  id: string;
+  tool_use_id: string | null;
+  title: string | null;
+  command?: string;
+  status: SubagentStatus | null;
+  summary: string | null;
+};
+export type BackgroundTask = {
+  id: string;
+  native_id: string;
+  tool_use_id: string | null;
+  title: string;
+  command?: string;
+  status: SubagentStatus;
+  summary: string | null;
+  started_at: number | null;
+  updated_at: number;
+};
 export type AgentCommandKind = "command" | "skill";
 export type AgentCommandUiAction = "subagents";
 export type ComposerPredictionStatus =
@@ -594,7 +613,7 @@ export type Request =
   | { method: "history"; session_id: string; before: number | null }
   | { method: "poll"; session_id: string; after: number }
   | { method: "event_content"; session_id: string; seq: number; offset: number }
-  | { method: "subagents"; session_id: string }
+  | { method: "subagents"; session_id: string; offset?: number }
   | { method: "subagent_transcript"; session_id: string; task_id: string }
   | {
       method: "subagent_history";
@@ -780,7 +799,14 @@ export type Response =
        */
       chunk: ImagePreviewChunk | null;
     }
-  | { kind: "subagents"; tasks: Array<Subagent>; truncated: boolean }
+  | {
+      kind: "subagents";
+      tasks: Array<Subagent>;
+      truncated: boolean;
+      next_offset?: number;
+      reset?: boolean;
+      background_tasks?: Array<BackgroundTask>;
+    }
   | { kind: "subagent_transcript"; events: Array<Event>; truncated: boolean }
   | {
       kind: "subagent_history";

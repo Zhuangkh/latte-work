@@ -1,5 +1,6 @@
-import { useEffect, useState } from "react";
+import { useEffect, useState, type KeyboardEvent } from "react";
 import { Globe2, Monitor, RefreshCw } from "lucide-react";
+import { SettingsPane } from "./SettingsPane";
 import { SkillAddMenu } from "./SkillAddMenu";
 import { SkillDetailDialog } from "./SkillDetailDialog";
 import { SkillChangeDialog, SkillImportDialog } from "./SkillOperationDialogs";
@@ -31,11 +32,15 @@ export function SkillsSettings({
   active,
   onBusy,
   onCreate,
+  onClose,
+  closeDisabled = false,
 }: {
   state: Workbench;
   active: boolean;
   onBusy: (busy: boolean) => void;
   onCreate?: (hostId: string) => void;
+  onClose?: () => void;
+  closeDisabled?: boolean;
 }) {
   const [scope, setScope] = useState<GlobalSkillScope>("platform");
   const [query, setQuery] = useState("");
@@ -89,88 +94,71 @@ export function SkillsSettings({
   const locked = busy || loading || !connected;
   const skill = detail?.skill;
 
-  return (
-    <PageContainer
-      size="wide"
-      className="settings-panel-content skills-settings"
-      onKeyDown={(event) => {
-        if (
-          event.defaultPrevented ||
-          event.key !== "Escape" ||
-          (!selected && !add)
-        )
-          return;
-        event.preventDefault();
-        event.stopPropagation();
-        if (operation.current) return;
-        if (confirm) setConfirm(undefined);
-        else if (add) setAdd(false);
-        else {
-          setSelected(undefined);
-          setDetail(undefined);
-        }
-      }}
-    >
-      <PageHeader
-        title="技能"
-        description="管理当前主机的全局技能"
-        actions={
-          <FilterBar className="skills-toolbar">
-            <SearchInput
-              aria-label="搜索技能"
-              placeholder="搜索技能"
-              value={query}
-              onChange={(e) => setQuery(e.target.value)}
-              onClear={() => setQuery("")}
-            />
-            <Select
-              label="技能所在主机"
-              menuTitle="主机"
-              minMenuWidth={240}
-              align="end"
-              size="md"
-              leading={
-                hostId === "local" ? (
-                  <Monitor size={14.5} />
-                ) : (
-                  <Globe2 size={14.5} />
-                )
-              }
-              value={hostId}
-              disabled={busy}
-              options={state.hosts.map((h) => ({ value: h.id, label: h.name }))}
-              onChange={setHostId}
-            />
-            <IconButton
-              ref={refresh}
-              label="刷新技能"
-              variant="subtle"
-              size="md"
-              disabled={locked}
-              onClick={() => reload()}
-            >
-              <RefreshCw
-                size={15.5}
-                className={loading ? "skills-spinning" : ""}
-              />
-            </IconButton>
-            <SkillAddMenu
-              key={context}
-              disabled={busy || !active}
-              importDisabled={locked || !catalog}
-              onCreate={onCreate ? () => onCreate(hostId) : undefined}
-              onImport={() => {
-                clearErrors();
-                setAdd(true);
-              }}
-            />
-          </FilterBar>
-        }
-      />
+  const handleEscape = (event: KeyboardEvent<HTMLDivElement>) => {
+    if (event.defaultPrevented || event.key !== "Escape" || (!selected && !add))
+      return;
+    event.preventDefault();
+    event.stopPropagation();
+    if (operation.current) return;
+    if (confirm) setConfirm(undefined);
+    else if (add) setAdd(false);
+    else {
+      setSelected(undefined);
+      setDetail(undefined);
+    }
+  };
 
+  const toolbar = (
+    <FilterBar className="skills-toolbar">
+      <SearchInput
+        aria-label="搜索技能"
+        placeholder="搜索技能"
+        value={query}
+        onChange={(e) => setQuery(e.target.value)}
+        onClear={() => setQuery("")}
+      />
+      <Select
+        label="技能所在主机"
+        menuTitle="主机"
+        minMenuWidth={240}
+        align="end"
+        size="md"
+        leading={
+          hostId === "local" ? <Monitor size={14.5} /> : <Globe2 size={14.5} />
+        }
+        value={hostId}
+        disabled={busy}
+        options={state.hosts.map((h) => ({ value: h.id, label: h.name }))}
+        onChange={setHostId}
+      />
+      <IconButton
+        ref={refresh}
+        label="刷新技能"
+        variant="subtle"
+        size="md"
+        disabled={locked}
+        onClick={() => reload()}
+      >
+        <RefreshCw size={15.5} className={loading ? "skills-spinning" : ""} />
+      </IconButton>
+      <SkillAddMenu
+        key={context}
+        disabled={busy || !active}
+        importDisabled={locked || !catalog}
+        onCreate={onCreate ? () => onCreate(hostId) : undefined}
+        onImport={() => {
+          clearErrors();
+          setAdd(true);
+        }}
+      />
+    </FilterBar>
+  );
+
+  const body = (
+    <>
       {!connected && (
         <NoticeBanner tone="warning">
-          {host?.name ?? "主机"} 未连接。请在「连接与 Agent」中连接后查看技能。
+          {host?.name ?? "主机"} 未连接。请在「智能体」中连接后查看技能。
         </NoticeBanner>
       )}
       {pageError && !selected && !add && (
@@ -314,6 +302,38 @@ export function SkillsSettings({
           onImport={(upload) => void mutate(upload)}
         />
       )}
+    </>
+  );
+
+  if (onClose) {
+    return (
+      <SettingsPane
+        title="技能"
+        description="管理当前主机的全局技能。"
+        size="wide"
+        className="skills-settings"
+        onClose={onClose}
+        closeDisabled={closeDisabled || busy}
+        onKeyDown={handleEscape}
+      >
+        {toolbar}
+        {body}
+      </SettingsPane>
+    );
+  }
+
+  return (
+    <PageContainer
+      size="wide"
+      className="settings-panel-content skills-settings"
+      onKeyDown={handleEscape}
+    >
+      <PageHeader
+        title="技能"
+        description="管理当前主机的全局技能"
+        actions={toolbar}
+      />
+      {body}
     </PageContainer>
   );
 }

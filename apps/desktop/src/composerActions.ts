@@ -66,6 +66,8 @@ export interface ComposerCommandTokenMeta {
   name: string;
   icon: CommandPillIconKind;
   title?: string;
+  description?: string;
+  argumentHint?: string;
 }
 export const supportsSideChatAgent = (agent: string) =>
   agent === "claude" || agent === "codex" || agent === "traex";
@@ -241,8 +243,18 @@ export function recognizedComposerCommands(
   sideAgent: boolean,
 ): Map<string, ComposerCommandTokenMeta> {
   const map = new Map<string, ComposerCommandTokenMeta>();
-  map.set("model", { name: "model", icon: "model", title: "选择模型" });
-  map.set("effort", { name: "effort", icon: "effort", title: "思考强度" });
+  map.set("model", {
+    name: "model",
+    icon: "model",
+    title: "选择模型",
+    description: "打开 Continue 模型菜单",
+  });
+  map.set("effort", {
+    name: "effort",
+    icon: "effort",
+    title: "思考强度",
+    description: "打开 Continue 思考强度菜单",
+  });
   if (sideChat) {
     for (const cmd of commands) {
       if (cmd.kind === "skill" && !map.has(cmd.name)) {
@@ -250,6 +262,8 @@ export function recognizedComposerCommands(
           name: cmd.name,
           icon: "skill",
           title: commandTitle(cmd, agent),
+          description: cmd.description.trim() || undefined,
+          argumentHint: cmd.argument_hint.trim() || undefined,
         });
       }
     }
@@ -257,11 +271,28 @@ export function recognizedComposerCommands(
   }
 
   for (const alias of subagentPanelAliases) {
-    map.set(alias, { name: alias, icon: "subagents", title: "子智能体" });
+    map.set(alias, {
+      name: alias,
+      icon: "subagents",
+      title: "子智能体",
+      description: "打开 Continue 子智能体面板",
+    });
   }
   if (sideAgent) {
-    map.set("side", { name: "side", icon: "side", title: "侧边聊天" });
-    map.set("btw", { name: "btw", icon: "side", title: "侧边聊天" });
+    map.set("side", {
+      name: "side",
+      icon: "side",
+      title: "侧边聊天",
+      description: "在右侧引用主聊上下文继续提问",
+      argumentHint: "[问题]",
+    });
+    map.set("btw", {
+      name: "btw",
+      icon: "side",
+      title: "侧边聊天",
+      description: "在右侧引用主聊上下文继续提问",
+      argumentHint: "[问题]",
+    });
   }
   if (agent !== "opencode") {
     for (const name of alwaysCommandNames) {
@@ -288,6 +319,8 @@ export function recognizedComposerCommands(
       name: cmd.name,
       icon,
       title: commandTitle(cmd, agent),
+      description: cmd.description.trim() || undefined,
+      argumentHint: cmd.argument_hint.trim() || undefined,
     });
   }
   return map;

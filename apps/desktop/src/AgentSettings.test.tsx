@@ -83,7 +83,7 @@ it("starts as a collapsed summary list, saves literal ENV via subview, and resto
   expect(
     (screen.getByLabelText("Codex 环境变量") as HTMLTextAreaElement).value,
   ).toBe("");
-  fireEvent.click(screen.getByRole("button", { name: "连接与 Agent" }));
+  fireEvent.click(screen.getByRole("button", { name: "智能体" }));
 
   fireEvent.click(screen.getByRole("button", { name: "编辑 Claude Code" }));
   const field = screen.getByLabelText(
@@ -192,7 +192,7 @@ it("keeps Cursor ENV host-isolated and disables unsupported App Provider binding
     (screen.getByLabelText("Claude Code 环境变量") as HTMLTextAreaElement)
       .value,
   ).toBe("HTTPS_PROXY=http://saved.test:7890");
-  fireEvent.click(screen.getByRole("button", { name: "连接与 Agent" }));
+  fireEvent.click(screen.getByRole("button", { name: "智能体" }));
 
   fireEvent.click(screen.getByRole("combobox", { name: "运行主机" }));
   fireEvent.click(screen.getByRole("option", { name: other.name }));
@@ -203,7 +203,7 @@ it("keeps Cursor ENV host-isolated and disables unsupported App Provider binding
     (screen.getByLabelText("Cursor Agent 环境变量") as HTMLTextAreaElement)
       .value,
   ).toBe("");
-  fireEvent.click(screen.getByRole("button", { name: "连接与 Agent" }));
+  fireEvent.click(screen.getByRole("button", { name: "智能体" }));
 
   fireEvent.click(screen.getByRole("combobox", { name: "运行主机" }));
   fireEvent.click(screen.getByRole("option", { name: host.name }));
@@ -306,7 +306,7 @@ it("keeps hosts isolated when switching the settings target", async () => {
   expect(invoke).toHaveBeenCalledWith("agent_environments", {
     hostId: other.id,
   });
-  fireEvent.click(screen.getByRole("button", { name: "连接与 Agent" }));
+  fireEvent.click(screen.getByRole("button", { name: "智能体" }));
 
   fireEvent.click(screen.getByRole("combobox", { name: "运行主机" }));
   fireEvent.click(screen.getByRole("option", { name: host.name }));
@@ -316,7 +316,7 @@ it("keeps hosts isolated when switching the settings target", async () => {
     (screen.getByLabelText("Claude Code 环境变量") as HTMLTextAreaElement)
       .value,
   ).toBe("TOKEN=unsaved-private-value");
-  fireEvent.click(screen.getByRole("button", { name: "连接与 Agent" }));
+  fireEvent.click(screen.getByRole("button", { name: "智能体" }));
   fireEvent.click(screen.getByRole("button", { name: "编辑 Codex" }));
   expect(
     (screen.getByLabelText("Codex 环境变量") as HTMLTextAreaElement).value,
@@ -338,12 +338,12 @@ it.each(["", "TOKEN=first\nTOKEN=invalid-draft"])(
     fireEvent.change(screen.getByLabelText("Claude Code 环境变量"), {
       target: { value: draft },
     });
-    fireEvent.click(screen.getByRole("button", { name: "连接与 Agent" }));
+    fireEvent.click(screen.getByRole("button", { name: "智能体" }));
     fireEvent.click(screen.getByRole("button", { name: "编辑 Codex" }));
     fireEvent.change(screen.getByLabelText("Codex 环境变量"), {
       target: { value: "CODEX_TOKEN=independent-unsaved-value" },
     });
-    fireEvent.click(screen.getByRole("button", { name: "连接与 Agent" }));
+    fireEvent.click(screen.getByRole("button", { name: "智能体" }));
 
     view.rerender(
       <AgentSettings state={state} active={false} onBusy={onBusy} />,
@@ -357,7 +357,7 @@ it.each(["", "TOKEN=first\nTOKEN=invalid-draft"])(
     ) as HTMLTextAreaElement;
     await waitFor(() => expect(reopened.disabled).toBe(false));
     expect(reopened.value).toBe(draft);
-    fireEvent.click(screen.getByRole("button", { name: "连接与 Agent" }));
+    fireEvent.click(screen.getByRole("button", { name: "智能体" }));
 
     fireEvent.click(screen.getByRole("button", { name: "重新连接" }));
     fireEvent.click(
@@ -368,7 +368,7 @@ it.each(["", "TOKEN=first\nTOKEN=invalid-draft"])(
     ) as HTMLTextAreaElement;
     await waitFor(() => expect(reconnected.disabled).toBe(false));
     expect(reconnected.value).toBe(draft);
-    fireEvent.click(screen.getByRole("button", { name: "连接与 Agent" }));
+    fireEvent.click(screen.getByRole("button", { name: "智能体" }));
     fireEvent.click(screen.getByRole("button", { name: "编辑 Codex" }));
     expect(
       (screen.getByLabelText("Codex 环境变量") as HTMLTextAreaElement).value,
@@ -404,7 +404,7 @@ it("refreshes clean ENV while retaining dirty input against the latest saved bas
   );
   expect(saveButton().disabled).toBe(true);
   fireEvent.change(field, { target: { value: "TOKEN=keep-this-draft" } });
-  fireEvent.click(screen.getByRole("button", { name: "连接与 Agent" }));
+  fireEvent.click(screen.getByRole("button", { name: "智能体" }));
 
   saved = { HTTPS_PROXY: "http://newer.test:7890" };
   fireEvent.click(screen.getByRole("button", { name: "重新连接" }));

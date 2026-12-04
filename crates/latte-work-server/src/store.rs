@@ -1,8 +1,8 @@
 //! SQLite is the source of truth for sessions and replayable presentation events.
 use anyhow::{Context, Result, bail};
 use latte_work_protocol::{
-    ContentEncoding, Effort, Event, EventKind, Project, RecentCursor, RecentSession, Session,
-    Status, Subagent, SubagentStatus, SubagentUpdate,
+    BackgroundTask, BackgroundTaskUpdate, ContentEncoding, Effort, Event, EventKind, Project,
+    RecentCursor, RecentSession, Session, Status, Subagent, SubagentStatus, SubagentUpdate,
 };
 use rusqlite::{Connection, OptionalExtension, params};
 use std::{
@@ -131,10 +131,108 @@ struct PayloadCache {
 /// Cached stream payloads are bounded in total, so slicing stays cheap without
 /// pinning unbounded memory.
 const CACHE_BYTES: usize = 64 * 1024 * 1024;
+const SUBAGENT_CURSOR_POS_BITS: u32 = 20;
+const SUBAGENT_CURSOR_POS_MASK: usize = (1usize << SUBAGENT_CURSOR_POS_BITS) - 1;
+const SUBAGENT_CURSOR_ID_MASK: u32 = 0x7FF;
+const MAX_SUBAGENT_SNAPSHOTS: usize = 128;
+const MAX_UNCLAIMED_SUBAGENT_SNAPSHOTS_PER_SESSION: usize = 4;
+
+struct SubagentPageSnapshot {
+    id: u32,
+    session_id: String,
+    claimed: bool,
+    rowids: std::sync::Arc<[i64]>,
+}
+
+#[derive(Default)]
+struct SubagentPageCache {
+    next_id: u32,
+    entries: std::collections::VecDeque<SubagentPageSnapshot>,
+}
+
+impl SubagentPageCache {
+    fn insert(
+        &mut self,
+        session_id: &str,
+        rowids: std::sync::Arc<[i64]>,
+        min_id_after: u32,
+        claimed: bool,
+    ) -> u32 {
+        if !claimed {
+            let unclaimed = self
+                .entries
+                .iter()
+                .filter(|entry| !entry.claimed && entry.session_id == session_id)
+                .count();
+            if unclaimed >= MAX_UNCLAIMED_SUBAGENT_SNAPSHOTS_PER_SESSION
+                && let Some(idx) = self
+                    .entries
+                    .iter()
+                    .position(|entry| !entry.claimed && entry.session_id == session_id)
+            {
+                self.entries.remove(idx);
+            }
+        }
+        while self.entries.len() >= MAX_SUBAGENT_SNAPSHOTS {
+            if let Some(idx) = self.entries.iter().position(|entry| !entry.claimed) {
+                self.entries.remove(idx);
+            } else {
+                self.entries.pop_front();
+            }
+        }
+        let base = if min_id_after > self.next_id && min_id_after < SUBAGENT_CURSOR_ID_MASK {
+            min_id_after
+        } else {
+            self.next_id
+        };
+        let mut candidate = (base & SUBAGENT_CURSOR_ID_MASK) + 1;
+        for _ in 0..=SUBAGENT_CURSOR_ID_MASK {
+            if candidate == 0 || candidate > SUBAGENT_CURSOR_ID_MASK {
+                candidate = 1;
+            }
+            if !self.entries.iter().any(|entry| entry.id == candidate) {
+                break;
+            }
+            candidate = (candidate & SUBAGENT_CURSOR_ID_MASK) + 1;
+        }
+        self.next_id = candidate;
+        self.entries.push_back(SubagentPageSnapshot {
+            id: candidate,
+            session_id: session_id.to_owned(),
+            claimed,
+            rowids,
+        });
+        candidate
+    }
+
+    fn claim(&mut self, id: u32, session_id: &str) -> Option<std::sync::Arc<[i64]>> {
+        let idx = self
+            .entries
+            .iter()
+            .position(|entry| entry.id == id && entry.session_id == session_id)?;
+        let mut entry = self.entries.remove(idx)?;
+        entry.claimed = true;
+        let rowids = std::sync::Arc::clone(&entry.rowids);
+        self.entries.push_back(entry);
+        Some(rowids)
+    }
+
+    fn remove(&mut self, id: u32, session_id: &str) {
+        if let Some(idx) = self
+            .entries
+            .iter()
+            .position(|entry| entry.id == id && entry.session_id == session_id)
+        {
+            self.entries.remove(idx);
+        }
+    }
+}
+
 pub struct Store {
     pub(crate) db: Connection,
     pub(crate) snapshot_dir: std::path::PathBuf,
     content_cache: std::cell::RefCell<PayloadCache>,
+    subagent_pages: std::cell::RefCell<SubagentPageCache>,
 }
 pub fn now() -> f64 {
     SystemTime::now()
@@ -158,6 +256,7 @@ impl Store {
         CREATE TABLE IF NOT EXISTS hidden_projects(project_id TEXT PRIMARY KEY REFERENCES projects(id));
         CREATE TABLE IF NOT EXISTS sessions(id TEXT PRIMARY KEY, project_id TEXT NOT NULL REFERENCES projects(id), data TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS unconfirmed_agent_closes(session_id TEXT PRIMARY KEY REFERENCES sessions(id), reason TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS unconfirmed_background_writes(session_id TEXT PRIMARY KEY REFERENCES sessions(id), reason TEXT NOT NULL, close_id TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS side_chats(parent_id TEXT NOT NULL REFERENCES sessions(id), session_id TEXT PRIMARY KEY REFERENCES sessions(id), parent_native_id TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS side_launch_writes(id TEXT PRIMARY KEY, session_id TEXT NOT NULL REFERENCES sessions(id), start_seq INTEGER NOT NULL, verified_end INTEGER);
         CREATE INDEX IF NOT EXISTS side_launch_writes_session ON side_launch_writes(session_id);
@@ -173,6 +272,9 @@ impl Store {
         CREATE TABLE IF NOT EXISTS subagent_history(session_id TEXT NOT NULL,task_id TEXT NOT NULL,source TEXT NOT NULL,seq REAL NOT NULL,at REAL NOT NULL,data TEXT NOT NULL,PRIMARY KEY(session_id,task_id,source,seq),FOREIGN KEY(session_id,task_id) REFERENCES subagents(session_id,id));
         CREATE TABLE IF NOT EXISTS subagent_history_sources(session_id TEXT NOT NULL,task_id TEXT NOT NULL,cursor TEXT NOT NULL,PRIMARY KEY(session_id,task_id),FOREIGN KEY(session_id,task_id) REFERENCES subagents(session_id,id));
         CREATE TABLE IF NOT EXISTS subagent_native_transcripts(session_id TEXT NOT NULL,task_id TEXT NOT NULL,data TEXT NOT NULL,PRIMARY KEY(session_id,task_id),FOREIGN KEY(session_id,task_id) REFERENCES subagents(session_id,id));
+        CREATE TABLE IF NOT EXISTS background_tasks(session_id TEXT NOT NULL REFERENCES sessions(id), id TEXT NOT NULL, native_id TEXT NOT NULL, tool_use_id TEXT, active INTEGER NOT NULL, at REAL NOT NULL, data TEXT NOT NULL, PRIMARY KEY(session_id,id));
+        CREATE INDEX IF NOT EXISTS background_tasks_session ON background_tasks(session_id,active,at);
+        CREATE INDEX IF NOT EXISTS background_tasks_tool ON background_tasks(session_id,tool_use_id);
         CREATE INDEX IF NOT EXISTS events_session ON events(session_id,seq);
         CREATE TABLE IF NOT EXISTS turn_changes(session_id TEXT NOT NULL REFERENCES sessions(id), request_id TEXT NOT NULL REFERENCES requests(id), baseline TEXT, data TEXT, PRIMARY KEY(session_id,request_id));
         CREATE TABLE IF NOT EXISTS task_baselines(session_id TEXT PRIMARY KEY REFERENCES sessions(id), data TEXT NOT NULL);
@@ -265,7 +367,26 @@ impl Store {
         }
         // Also assign IDs to records created after rolling back to an old Server.
         migration.execute("UPDATE unconfirmed_agent_closes SET close_id=lower(hex(randomblob(16))) WHERE close_id IS NULL", [])?;
-        migration.execute_batch("CREATE INDEX IF NOT EXISTS requests_session_provider ON requests(session_id,provider_fingerprint);")?;
+        migration.execute_batch(
+            "CREATE TABLE IF NOT EXISTS unconfirmed_background_writes(
+                session_id TEXT PRIMARY KEY REFERENCES sessions(id),
+                reason TEXT NOT NULL,
+                close_id TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS unconfirmed_write_windows(
+                close_id TEXT PRIMARY KEY,
+                session_id TEXT NOT NULL REFERENCES sessions(id),
+                start_seq INTEGER NOT NULL,
+                verified_end INTEGER
+            );
+            CREATE INDEX IF NOT EXISTS unconfirmed_write_windows_session
+                ON unconfirmed_write_windows(session_id, verified_end);
+            INSERT OR IGNORE INTO unconfirmed_write_windows(close_id, session_id, start_seq, verified_end)
+                SELECT close_id, session_id, 0, NULL FROM unconfirmed_agent_closes WHERE close_id IS NOT NULL;
+            INSERT OR IGNORE INTO unconfirmed_write_windows(close_id, session_id, start_seq, verified_end)
+                SELECT close_id, session_id, 0, NULL FROM unconfirmed_background_writes;
+            CREATE INDEX IF NOT EXISTS requests_session_provider ON requests(session_id,provider_fingerprint);",
+        )?;
         migration.commit()?;
         crate::message_queue::initialize(&db)?;
         let snapshot_dir = crate::snapshot_storage::prepare(&path.with_extension("snapshots"))?;
@@ -274,6 +395,7 @@ impl Store {
             db,
             snapshot_dir,
             content_cache: std::cell::RefCell::default(),
+            subagent_pages: std::cell::RefCell::default(),
         };
         let forwarded = store
             .db
@@ -288,7 +410,11 @@ impl Store {
         // turn had already completed while background work continued.
         let child_sessions = store
             .db
-            .prepare("SELECT DISTINCT session_id FROM subagents WHERE active=1")?
+            .prepare(
+                "SELECT DISTINCT session_id FROM subagents WHERE active=1
+                 UNION
+                 SELECT DISTINCT session_id FROM background_tasks WHERE active=1",
+            )?
             .query_map([], |row| row.get::<_, String>(0))?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         for id in child_sessions {
@@ -540,6 +666,9 @@ impl Store {
                     bail!("项目中还有运行中的任务，请等待完成或停止后再修改目录");
                 }
                 if let Some(reason) = self.unconfirmed_agent_close(&session.id)? {
+                    bail!("{reason}");
+                }
+                if let Some(reason) = self.unconfirmed_background_write(&session.id)? {
                     bail!("{reason}");
                 }
                 if self.pending_side_write(&session.id)?.is_some() {
@@ -1107,13 +1236,235 @@ impl Store {
         )?;
         Ok(())
     }
+    #[cfg(test)]
     pub fn subagents(&self, id: &str) -> Result<(Vec<Subagent>, bool)> {
-        let mut tasks = self.db.prepare("SELECT data FROM subagents WHERE session_id=?1 ORDER BY active DESC,at DESC,id LIMIT 129")?.query_map([id], |row| row.get::<_, String>(0))?.map(|row| Ok(serde_json::from_str(&row?)?)).collect::<Result<Vec<Subagent>>>()?;
-        let truncated = tasks.len() > 128;
-        tasks.truncate(128);
-        Ok((tasks, truncated))
+        let mut all = Vec::new();
+        let mut offset = 0usize;
+        let mut resets = 0usize;
+        loop {
+            let (page, next, reset) = self.subagents_page(id, offset)?;
+            if offset > 0 && reset {
+                resets += 1;
+                if resets > 4 {
+                    return Ok((all, true));
+                }
+                all.clear();
+            }
+            all.extend(page);
+            match next {
+                Some(next_offset) if reset || next_offset > offset => offset = next_offset,
+                _ => break,
+            }
+        }
+        Ok((all, false))
+    }
+    pub fn subagents_page(
+        &self,
+        id: &str,
+        offset: usize,
+    ) -> Result<(Vec<Subagent>, Option<usize>, bool)> {
+        const PAGE_LIMIT: usize = 512;
+        const PAGE_WIRE_BUDGET: usize = latte_work_protocol::MAX_FRAME / 2;
+        const SNAPSHOT_CAP: i64 = SUBAGENT_CURSOR_POS_MASK as i64;
+
+        let req_snapshot_id = u32::try_from(offset >> SUBAGENT_CURSOR_POS_BITS).unwrap_or(0);
+        let requested_snapshot = offset > 0 && req_snapshot_id > 0;
+        let cached_snapshot = if requested_snapshot {
+            self.subagent_pages
+                .borrow_mut()
+                .claim(req_snapshot_id, id)
+                .map(|rowids| (req_snapshot_id, rowids))
+        } else {
+            None
+        };
+        let reset = requested_snapshot && cached_snapshot.is_none();
+        let start_pos = if reset {
+            0
+        } else if req_snapshot_id > 0 {
+            offset & SUBAGENT_CURSOR_POS_MASK
+        } else {
+            offset
+        };
+
+        let (existing_id, rowids): (Option<u32>, std::sync::Arc<[i64]>) = if let Some((
+            snap_id,
+            rowids,
+        )) = cached_snapshot
+        {
+            (Some(snap_id), rowids)
+        } else {
+            let mut order_stmt = self.db.prepare_cached(
+                    "SELECT rowid FROM subagents WHERE session_id=?1 ORDER BY active DESC, at DESC, rowid DESC LIMIT ?2",
+                )?;
+            let fetched = order_stmt
+                .query_map(params![id, SNAPSHOT_CAP], |row| row.get::<_, i64>(0))?
+                .collect::<rusqlite::Result<Vec<i64>>>()?;
+            (None, std::sync::Arc::from(fetched))
+        };
+
+        let mut row_stmt = self
+            .db
+            .prepare_cached("SELECT data FROM subagents WHERE session_id=?1 AND rowid=?2")?;
+        let mut tasks = Vec::new();
+        let mut wire_bytes = 0usize;
+        let slice = rowids.get(start_pos..).unwrap_or(&[]);
+        let mut next_pos = rowids.len();
+        let mut has_more = false;
+
+        for (idx, &rowid) in slice.iter().enumerate() {
+            let Some(raw) = row_stmt
+                .query_row(params![id, rowid], |row| row.get::<_, String>(0))
+                .optional()?
+            else {
+                continue;
+            };
+            let item_bytes = raw.len().saturating_add(2);
+            if tasks.len() >= PAGE_LIMIT
+                || (!tasks.is_empty() && wire_bytes.saturating_add(item_bytes) > PAGE_WIRE_BUDGET)
+            {
+                has_more = true;
+                next_pos = start_pos.saturating_add(idx);
+                break;
+            }
+            wire_bytes = wire_bytes.saturating_add(item_bytes);
+            tasks.push(serde_json::from_str::<Subagent>(&raw)?);
+        }
+
+        let next_offset = if has_more && next_pos <= SUBAGENT_CURSOR_POS_MASK {
+            let snap_id = match existing_id {
+                Some(snap_id) => snap_id,
+                None => self
+                    .subagent_pages
+                    .borrow_mut()
+                    .insert(id, rowids, req_snapshot_id, reset),
+            };
+            let encoded = ((snap_id as usize) << SUBAGENT_CURSOR_POS_BITS) | next_pos;
+            if reset || encoded > offset {
+                Some(encoded)
+            } else {
+                None
+            }
+        } else {
+            if let Some(snap_id) = existing_id {
+                self.subagent_pages.borrow_mut().remove(snap_id, id);
+            }
+            None
+        };
+        Ok((tasks, next_offset, reset))
+    }
+    pub fn active_background_tasks(&self, id: &str) -> Result<Vec<BackgroundTask>> {
+        const BG_LIMIT: i64 = 128;
+        const BG_WIRE_BUDGET: usize = latte_work_protocol::MAX_FRAME / 8;
+        let mut stmt = self.db.prepare_cached(
+            "SELECT data FROM background_tasks WHERE session_id=?1 AND active=1 ORDER BY at DESC, rowid DESC LIMIT ?2",
+        )?;
+        let rows = stmt.query_map(params![id, BG_LIMIT], |row| row.get::<_, String>(0))?;
+        let mut tasks = Vec::new();
+        let mut wire_bytes = 0usize;
+        for row in rows {
+            let raw = row?;
+            let item_bytes = raw.len().saturating_add(2);
+            if wire_bytes.saturating_add(item_bytes) > BG_WIRE_BUDGET {
+                break;
+            }
+            wire_bytes = wire_bytes.saturating_add(item_bytes);
+            tasks.push(serde_json::from_str::<BackgroundTask>(&raw)?);
+        }
+        Ok(tasks)
+    }
+    pub fn update_background_task(&self, id: &str, update: BackgroundTaskUpdate) -> Result<()> {
+        fn bound_text(text: String, max_chars: usize) -> String {
+            text.chars().take(max_chars).collect()
+        }
+        let at = now();
+        let tx = rusqlite::Transaction::new_unchecked(
+            &self.db,
+            rusqlite::TransactionBehavior::Immediate,
+        )?;
+        let data = tx
+            .query_row(
+                "SELECT data FROM background_tasks WHERE session_id=?1 AND (id=?2 OR native_id=?2 OR (tool_use_id IS NOT NULL AND tool_use_id=?3)) ORDER BY at DESC LIMIT 1",
+                params![id, update.id, update.tool_use_id],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()?;
+        let mut task = if let Some(raw) = data {
+            serde_json::from_str::<BackgroundTask>(&raw)?
+        } else {
+            BackgroundTask {
+                id: bound_text(update.id.clone(), 512),
+                native_id: bound_text(update.id.clone(), 512),
+                tool_use_id: update.tool_use_id.clone().map(|s| bound_text(s, 512)),
+                title: "后台任务".into(),
+                command: None,
+                status: SubagentStatus::Running,
+                summary: None,
+                started_at: None,
+                updated_at: at,
+            }
+        };
+        task.native_id = bound_text(update.id, 512);
+        if let Some(tool) = update.tool_use_id {
+            task.tool_use_id = Some(bound_text(tool, 512));
+        }
+        if let Some(title) = update.title.filter(|s| !s.trim().is_empty()) {
+            task.title = bound_text(title, 512);
+        }
+        if let Some(command) = update.command.filter(|s| !s.trim().is_empty()) {
+            task.command = Some(bound_text(command, 1024));
+        }
+        if let Some(status) = update.status {
+            if task.status.active() || task.status == SubagentStatus::Unknown || !status.active() {
+                task.status = status;
+            }
+            if status.active() && task.started_at.is_none() {
+                task.started_at = Some(at);
+            }
+        }
+        if let Some(summary) = update.summary {
+            task.summary = Some(bound_text(summary, 1024));
+        }
+        task.updated_at = at;
+        tx.execute(
+            "INSERT INTO background_tasks(session_id,id,native_id,tool_use_id,active,at,data) VALUES (?1,?2,?3,?4,?5,?6,?7)
+             ON CONFLICT(session_id,id) DO UPDATE SET native_id=excluded.native_id,tool_use_id=excluded.tool_use_id,active=excluded.active,at=excluded.at,data=excluded.data",
+            params![
+                id,
+                task.id,
+                task.native_id,
+                task.tool_use_id,
+                task.status.active(),
+                at,
+                serde_json::to_string(&task)?,
+            ],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+    pub fn end_background_tasks(&self, id: &str, status: SubagentStatus) -> Result<()> {
+        let tasks = self
+            .db
+            .prepare("SELECT data FROM background_tasks WHERE session_id=?1 AND active=1")?
+            .query_map([id], |row| row.get::<_, String>(0))?
+            .map(|row| Ok(serde_json::from_str(&row?)?))
+            .collect::<Result<Vec<BackgroundTask>>>()?;
+        for task in tasks {
+            self.update_background_task(
+                id,
+                BackgroundTaskUpdate {
+                    id: task.native_id,
+                    tool_use_id: task.tool_use_id,
+                    title: None,
+                    command: None,
+                    status: Some(status),
+                    summary: None,
+                },
+            )?;
+        }
+        Ok(())
     }
     pub fn end_subagents(&self, id: &str, status: SubagentStatus) -> Result<()> {
+        self.end_background_tasks(id, status)?;
         let tasks = self
             .db
             .prepare("SELECT data FROM subagents WHERE session_id=?1 AND active=1")?
@@ -1234,9 +1585,9 @@ impl Store {
         Ok(serde_json::from_str(&data)?)
     }
     pub fn child_native_ids(&self, session_id: &str) -> Result<std::collections::HashSet<String>> {
-        let mut query = self.db.prepare(
-            "SELECT native_id FROM subagents WHERE session_id=?1 ORDER BY at DESC LIMIT 512",
-        )?;
+        let mut query = self
+            .db
+            .prepare("SELECT native_id FROM subagents WHERE session_id=?1 ORDER BY at DESC")?;
         Ok(query
             .query_map([session_id], |row| row.get(0))?
             .collect::<rusqlite::Result<_>>()?)
@@ -1928,14 +2279,25 @@ impl Store {
             None
         };
         session.side_write_pending = self.pending_side_write(&session.id)?;
-        session.agent_close_pending = self
+        session.agent_close_pending = match self
             .db
             .query_row(
                 "SELECT close_id FROM unconfirmed_agent_closes WHERE session_id=?1",
                 [&session.id],
                 |row| row.get(0),
             )
-            .optional()?;
+            .optional()?
+        {
+            Some(close_id) => Some(close_id),
+            None => self
+                .db
+                .query_row(
+                    "SELECT close_id FROM unconfirmed_background_writes WHERE session_id=?1",
+                    [&session.id],
+                    |row| row.get(0),
+                )
+                .optional()?,
+        };
         Ok(())
     }
     pub fn unconfirmed_agent_close(&self, id: &str) -> Result<Option<String>> {
@@ -1948,11 +2310,124 @@ impl Store {
             )
             .optional()?)
     }
+    pub fn unconfirmed_background_write(&self, id: &str) -> Result<Option<String>> {
+        Ok(self
+            .db
+            .query_row(
+                "SELECT reason FROM unconfirmed_background_writes WHERE session_id=?1",
+                [id],
+                |row| row.get(0),
+            )
+            .optional()?)
+    }
+    pub(crate) fn promote_unconfirmed_close_in_tx(
+        tx: &rusqlite::Transaction<'_>,
+        id: &str,
+    ) -> Result<()> {
+        let existing: Option<(String, Option<String>)> = tx
+            .query_row(
+                "SELECT reason, close_id FROM unconfirmed_agent_closes WHERE session_id=?1",
+                [id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        if let Some((reason, close_id)) = existing {
+            let token = close_id
+                .filter(|value| !value.is_empty())
+                .unwrap_or_else(|| Uuid::new_v4().to_string());
+            tx.execute(
+                "INSERT INTO unconfirmed_background_writes(session_id,reason,close_id) VALUES (?1,?2,?3)
+                 ON CONFLICT(session_id) DO UPDATE SET reason=excluded.reason,close_id=excluded.close_id",
+                params![id, reason, token],
+            )?;
+            tx.execute(
+                "INSERT OR IGNORE INTO unconfirmed_write_windows(close_id,session_id,start_seq,verified_end)
+                 VALUES (?1,?2,COALESCE((SELECT MAX(seq) FROM events),0),NULL)",
+                params![token, id],
+            )?;
+            tx.execute(
+                "DELETE FROM unconfirmed_agent_closes WHERE session_id=?1",
+                [id],
+            )?;
+        }
+        Ok(())
+    }
+    pub fn promote_unconfirmed_close_to_background_write(&self, id: &str) -> Result<()> {
+        let tx = self.db.unchecked_transaction()?;
+        Self::promote_unconfirmed_close_in_tx(&tx, id)?;
+        tx.commit()?;
+        Ok(())
+    }
+    pub fn has_any_unconfirmed_activity(&self) -> Result<bool> {
+        Ok(self.db.query_row(
+            "SELECT EXISTS(
+                SELECT 1 FROM unconfirmed_agent_closes
+                UNION ALL
+                SELECT 1 FROM unconfirmed_background_writes
+            )",
+            [],
+            |row| row.get(0),
+        )?)
+    }
+    pub fn turn_overlaps_unconfirmed_writes(
+        &self,
+        session_id: &str,
+        request_id: &str,
+    ) -> Result<bool> {
+        if self.has_any_unconfirmed_activity()? {
+            return Ok(true);
+        }
+        Ok(self.db.query_row(
+            "WITH turn_bounds AS (
+                SELECT
+                    COALESCE((SELECT MIN(seq) FROM events WHERE session_id=?1
+                        AND json_extract(data,'$.kind') IN ('user','queued_message_sent')
+                        AND json_extract(data,'$.request_id')=?2), 0) AS start_seq,
+                    COALESCE((SELECT MAX(seq) FROM events), 0) AS current_seq
+            )
+            SELECT EXISTS(
+                SELECT 1 FROM unconfirmed_write_windows w CROSS JOIN turn_bounds t
+                WHERE w.verified_end IS NULL
+                   OR (w.start_seq <= t.current_seq AND w.verified_end >= t.start_seq)
+            )",
+            params![session_id, request_id],
+            |row| row.get(0),
+        )?)
+    }
+    pub fn overlapping_unconfirmed_write(
+        &self,
+        session_id: &str,
+        request_id: &str,
+    ) -> Result<Option<String>> {
+        Ok(self
+            .db
+            .query_row(
+                "WITH main_turn AS (
+                    SELECT
+                        COALESCE((SELECT MIN(seq) FROM events WHERE session_id=?1
+                            AND json_extract(data,'$.kind') IN ('user','queued_message_sent')
+                            AND json_extract(data,'$.request_id')=?2), 0) AS start_seq,
+                        (SELECT MIN(seq) FROM events WHERE session_id=?1
+                            AND json_extract(data,'$.kind')='turn_changes'
+                            AND json_extract(data,'$.changes.request_id')=?2) AS end_seq
+                )
+                SELECT w.session_id FROM unconfirmed_write_windows w CROSS JOIN main_turn t
+                WHERE w.verified_end IS NULL
+                   OR ((t.end_seq IS NULL OR w.start_seq < t.end_seq) AND w.verified_end >= t.start_seq)
+                LIMIT 1",
+                params![session_id, request_id],
+                |row| row.get(0),
+            )
+            .optional()?)
+    }
     pub fn check_no_unconfirmed_closes(&self) -> Result<()> {
         let pending: Option<String> = self
             .db
             .query_row(
-                "SELECT session_id FROM unconfirmed_agent_closes LIMIT 1",
+                "SELECT session_id FROM unconfirmed_agent_closes
+                 UNION ALL
+                 SELECT session_id FROM unconfirmed_background_writes
+                 LIMIT 1",
                 [],
                 |row| row.get(0),
             )
@@ -1963,17 +2438,42 @@ impl Store {
         Ok(())
     }
     pub fn record_unconfirmed_agent_close(&self, id: &str, reason: &str) -> Result<()> {
-        self.db.execute(
-            "INSERT OR IGNORE INTO unconfirmed_agent_closes(session_id,reason,close_id) VALUES (?1,?2,?3)",
-            params![id, reason, Uuid::new_v4().to_string()],
+        let close_id = Uuid::new_v4().to_string();
+        let tx = self.db.unchecked_transaction()?;
+        tx.execute(
+            "INSERT INTO unconfirmed_agent_closes(session_id,reason,close_id) VALUES (?1,?2,?3)
+             ON CONFLICT(session_id) DO UPDATE SET reason=excluded.reason,close_id=excluded.close_id",
+            params![id, reason, close_id],
         )?;
+        tx.execute(
+            "INSERT INTO unconfirmed_write_windows(close_id,session_id,start_seq,verified_end)
+             VALUES (?1,?2,COALESCE((SELECT MAX(seq) FROM events),0),NULL)",
+            params![close_id, id],
+        )?;
+        tx.commit()?;
         Ok(())
     }
     pub fn clear_unconfirmed_agent_close(&self, id: &str) -> Result<()> {
-        self.db.execute(
+        let tx = self.db.unchecked_transaction()?;
+        let close_id: Option<String> = tx
+            .query_row(
+                "SELECT close_id FROM unconfirmed_agent_closes WHERE session_id=?1",
+                [id],
+                |row| row.get::<_, Option<String>>(0),
+            )
+            .optional()?
+            .flatten();
+        tx.execute(
             "DELETE FROM unconfirmed_agent_closes WHERE session_id=?1",
             [id],
         )?;
+        if let Some(close_id) = close_id {
+            tx.execute(
+                "DELETE FROM unconfirmed_write_windows WHERE close_id=?1 AND verified_end IS NULL",
+                [close_id],
+            )?;
+        }
+        tx.commit()?;
         Ok(())
     }
     pub fn confirm_agent_closed(&self, id: &str, close_id: &str) -> Result<Session> {
@@ -1981,15 +2481,46 @@ impl Store {
         if session.status.active() {
             bail!("会话仍在执行，无法确认关闭");
         }
-        if self.db.execute(
-            "DELETE FROM unconfirmed_agent_closes WHERE session_id=?1 AND close_id=?2",
-            params![id, close_id],
-        )? != 1
-            && self.unconfirmed_agent_close(id)?.is_some()
+        let tx = self.db.unchecked_transaction()?;
+        let current_close_id: Option<String> = match tx
+            .query_row(
+                "SELECT close_id FROM unconfirmed_agent_closes WHERE session_id=?1",
+                [id],
+                |row| row.get::<_, Option<String>>(0),
+            )
+            .optional()?
+            .flatten()
         {
-            bail!("关闭记录已变化，请重新核对");
+            Some(token) => Some(token),
+            None => tx
+                .query_row(
+                    "SELECT close_id FROM unconfirmed_background_writes WHERE session_id=?1",
+                    [id],
+                    |row| row.get(0),
+                )
+                .optional()?,
+        };
+        if let Some(expected) = current_close_id {
+            if expected != close_id {
+                bail!("关闭记录已变化，请重新核对");
+            }
+            tx.execute(
+                "DELETE FROM unconfirmed_agent_closes WHERE session_id=?1",
+                [id],
+            )?;
+            tx.execute(
+                "DELETE FROM unconfirmed_background_writes WHERE session_id=?1",
+                [id],
+            )?;
+            tx.execute(
+                "UPDATE unconfirmed_write_windows
+                 SET verified_end=COALESCE((SELECT MAX(seq) FROM events),0)
+                 WHERE session_id=?1 AND verified_end IS NULL",
+                [id],
+            )?;
         }
-        Ok(session)
+        tx.commit()?;
+        self.session(id)
     }
     pub fn mark_side_write_not_started(&self, request_id: &str) -> Result<()> {
         self.db.execute(
@@ -2321,6 +2852,7 @@ impl Store {
             .is_some())
     }
     /// Capture the source User row at durable admission, without scanning history.
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub fn begin_with_source(
         &mut self,
@@ -2331,6 +2863,29 @@ impl Store {
         effort: Option<Effort>,
         provider_fingerprint: Option<&str>,
         permission_mode: Option<&str>,
+    ) -> Result<Option<f64>> {
+        self.begin_with_source_and_promote(
+            id,
+            request_id,
+            text,
+            model,
+            effort,
+            provider_fingerprint,
+            permission_mode,
+            false,
+        )
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub fn begin_with_source_and_promote(
+        &mut self,
+        id: &str,
+        request_id: &str,
+        text: &str,
+        model: Option<&str>,
+        effort: Option<Effort>,
+        provider_fingerprint: Option<&str>,
+        permission_mode: Option<&str>,
+        promote_unconfirmed_close: bool,
     ) -> Result<Option<f64>> {
         if self.already_accepted(
             id,
@@ -2402,6 +2957,9 @@ impl Store {
             )?;
         }
         tx.execute("UPDATE message_queue SET status='dispatched' WHERE request_id=?1 AND session_id=?2 AND status IN ('pending','forwarded')", params![request_id,id])?;
+        if promote_unconfirmed_close {
+            Self::promote_unconfirmed_close_in_tx(&tx, id)?;
+        }
         tx.commit()?;
         Ok(source_user_seq)
     }
@@ -4612,7 +5170,7 @@ mod tests {
                 .as_deref(),
             Some("review:code-reviewer")
         );
-        for n in 0..130 {
+        for n in 0..600 {
             store
                 .event(
                     &session.id,
@@ -4623,16 +5181,181 @@ mod tests {
                             tool_use_id: None,
                             title: None,
                             status: Some(SubagentStatus::Completed),
-                            summary: None,
+                            summary: Some("x".repeat(1024)),
                             last_tool: None,
                         },
                     },
                 )
                 .unwrap();
         }
+        // 602nd item is Running after >512 Completed items: Page 1 must place active items first
+        // so legacy single-page clients still see the only running subagent.
+        store
+            .event(
+                &session.id,
+                EventKind::Subagent {
+                    update: SubagentUpdate {
+                        agent_type: None,
+                        id: "child-running".into(),
+                        tool_use_id: None,
+                        title: Some("active worker".into()),
+                        status: Some(SubagentStatus::Running),
+                        summary: None,
+                        last_tool: None,
+                    },
+                },
+            )
+            .unwrap();
+        let (first_page, next_offset, first_reset) = store.subagents_page(&session.id, 0).unwrap();
+        assert!(!first_reset);
+        assert_eq!(first_page.len(), 512);
+        assert_eq!(first_page[0].native_id, "child-running");
+        assert_eq!(first_page[0].status, SubagentStatus::Running);
+        let cursor = next_offset.expect("more than 512 subagents must return a snapshot cursor");
+        assert!(cursor > 0);
+        let page_response = latte_work_protocol::Response::Subagents {
+            tasks: first_page.clone(),
+            truncated: next_offset.is_some(),
+            next_offset,
+            reset: None,
+            background_tasks: Some(Vec::new()),
+        };
+        assert!(serde_json::to_vec(&page_response).unwrap().len() < latte_work_protocol::MAX_FRAME);
+        // Updating a Page-2 item (`child-0`, among the oldest completed items) between pages so its
+        // live sort order jumps to Page 1 must neither duplicate Page-1 items nor skip `child-0`.
+        store
+            .event(
+                &session.id,
+                EventKind::Subagent {
+                    update: SubagentUpdate {
+                        agent_type: None,
+                        id: "child-0".into(),
+                        tool_use_id: None,
+                        title: Some("promoted".into()),
+                        status: None,
+                        summary: Some("updated between pages".into()),
+                        last_tool: None,
+                    },
+                },
+            )
+            .unwrap();
+        let (second_page, end_offset, second_reset) =
+            store.subagents_page(&session.id, cursor).unwrap();
+        assert!(!second_reset);
+        assert_eq!(second_page.len(), 90);
+        assert_eq!(end_offset, None);
+        let unique_ids: std::collections::HashSet<_> = first_page
+            .iter()
+            .chain(second_page.iter())
+            .map(|item| item.id.as_str())
+            .collect();
+        assert_eq!(unique_ids.len(), 602);
+        assert!(
+            second_page
+                .iter()
+                .any(|item| item.native_id == "child-0" && item.title == "promoted")
+        );
         let (tasks, truncated) = store.subagents(&session.id).unwrap();
-        assert_eq!(tasks.len(), 128);
-        assert!(truncated);
+        assert_eq!(tasks.len(), 602);
+        assert!(!truncated);
+    }
+
+    #[test]
+    fn subagents_page_restarts_from_first_page_when_snapshot_expires_after_promotion() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = super::Store::open(&dir.path().join("subagents-reset.db")).unwrap();
+        let project = store.add_project(dir.path()).unwrap();
+        let session = store.create_session(project.id, "claude".into()).unwrap();
+
+        for i in 0..513 {
+            let ts = (i + 1) as f64;
+            let native_id = format!("item-{i}");
+            store
+                .db
+                .execute(
+                    "INSERT INTO subagents(session_id, id, native_id, tool_use_id, active, at, data) VALUES (?1, ?2, ?2, NULL, 0, ?3, ?4)",
+                    rusqlite::params![
+                        &session.id,
+                        &native_id,
+                        ts,
+                        serde_json::to_string(&latte_work_protocol::Subagent {
+                            id: native_id.clone(),
+                            native_id: native_id.clone(),
+                            tool_use_id: None,
+                            title: format!("Task {i}"),
+                            agent_type: None,
+                            status: SubagentStatus::Completed,
+                            summary: None,
+                            last_tool: None,
+                            started_at: Some(ts),
+                            updated_at: ts,
+                        })
+                        .unwrap()
+                    ],
+                )
+                .unwrap();
+        }
+
+        // Read Page 1: `item-0` is the single unreturned item (index 512).
+        let (p1, cursor1, reset1) = store.subagents_page(&session.id, 0).unwrap();
+        assert!(!reset1);
+        assert_eq!(p1.len(), 512);
+        assert!(!p1.iter().any(|t| t.native_id == "item-0"));
+        let cursor1 = cursor1.expect("513 items require Page 2 cursor");
+
+        // Promote `item-0` to Running so it jumps to index 0 of live sort order.
+        store
+            .db
+            .execute(
+                "UPDATE subagents SET active=1, at=9999.0, data=?2 WHERE session_id=?1 AND id='item-0'",
+                rusqlite::params![
+                    &session.id,
+                    serde_json::to_string(&latte_work_protocol::Subagent {
+                        id: "item-0".into(),
+                        native_id: "item-0".into(),
+                        tool_use_id: None,
+                        title: "Task 0".into(),
+                        agent_type: None,
+                        status: SubagentStatus::Running,
+                        summary: None,
+                        last_tool: None,
+                        started_at: Some(1.0),
+                        updated_at: 9999.0,
+                    })
+                    .unwrap()
+                ],
+            )
+            .unwrap();
+
+        // Issue 4 concurrent Page-1 reads to evict `cursor1`'s unclaimed snapshot.
+        for _ in 0..4 {
+            let _ = store.subagents_page(&session.id, 0).unwrap();
+        }
+
+        // Resuming with evicted `cursor1` must signal `reset = true` and return fresh Page 1!
+        let (restarted_p1, cursor2, reset2) = store.subagents_page(&session.id, cursor1).unwrap();
+        assert!(reset2, "expired snapshot must instruct caller to restart");
+        assert_eq!(restarted_p1.len(), 512);
+        assert_eq!(restarted_p1[0].native_id, "item-0");
+        assert_eq!(restarted_p1[0].status, SubagentStatus::Running);
+        let cursor2 = cursor2.expect("restarted Page 1 must return cursor for remaining item");
+
+        // Even 4 more unclaimed Page-1 reads must NOT evict `cursor2` because restarted cursors are claimed.
+        for _ in 0..4 {
+            let _ = store.subagents_page(&session.id, 0).unwrap();
+        }
+
+        let (restarted_p2, cursor3, reset3) = store.subagents_page(&session.id, cursor2).unwrap();
+        assert!(!reset3);
+        assert_eq!(restarted_p2.len(), 1);
+        assert_eq!(cursor3, None);
+
+        let distinct: std::collections::HashSet<_> = restarted_p1
+            .iter()
+            .chain(restarted_p2.iter())
+            .map(|t| t.id.as_str())
+            .collect();
+        assert_eq!(distinct.len(), 513);
     }
 
     #[test]
@@ -6101,5 +6824,119 @@ mod legacy_snapshot_compatibility {
             })
             .unwrap();
         assert!(size < 1024);
+    }
+
+    #[test]
+    fn background_tasks_track_active_lifecycle_and_settle_on_end_or_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("store.sqlite");
+        let store = Store::open(&db_path).unwrap();
+        let project = store.add_project(dir.path()).unwrap();
+        let session = store.create_session(project.id, "claude".into()).unwrap();
+
+        store
+            .update_background_task(
+                &session.id,
+                BackgroundTaskUpdate {
+                    id: "bg-1".into(),
+                    tool_use_id: Some("tool-bg-1".into()),
+                    title: Some("Run integration suite".into()),
+                    command: Some("cargo test --test e2e".into()),
+                    status: Some(SubagentStatus::Running),
+                    summary: None,
+                },
+            )
+            .unwrap();
+        store
+            .update_background_task(
+                &session.id,
+                BackgroundTaskUpdate {
+                    id: "bg-2".into(),
+                    tool_use_id: Some("tool-bg-2".into()),
+                    title: Some("Watch server logs".into()),
+                    command: Some("tail -f server.log".into()),
+                    status: Some(SubagentStatus::Running),
+                    summary: None,
+                },
+            )
+            .unwrap();
+
+        let active = store.active_background_tasks(&session.id).unwrap();
+        assert_eq!(active.len(), 2);
+        assert!(active.iter().any(|item| {
+            item.id == "bg-1"
+                && item.title == "Run integration suite"
+                && item.command.as_deref() == Some("cargo test --test e2e")
+                && item.started_at.is_some()
+        }));
+
+        // Completing bg-1 removes it from active_background_tasks and prevents resurrection.
+        store
+            .update_background_task(
+                &session.id,
+                BackgroundTaskUpdate {
+                    id: "bg-1".into(),
+                    tool_use_id: None,
+                    title: None,
+                    command: None,
+                    status: Some(SubagentStatus::Completed),
+                    summary: Some("0 failures".into()),
+                },
+            )
+            .unwrap();
+        store
+            .update_background_task(
+                &session.id,
+                BackgroundTaskUpdate {
+                    id: "bg-1".into(),
+                    tool_use_id: None,
+                    title: None,
+                    command: None,
+                    status: Some(SubagentStatus::Running),
+                    summary: None,
+                },
+            )
+            .unwrap();
+        let active_after_done = store.active_background_tasks(&session.id).unwrap();
+        assert_eq!(active_after_done.len(), 1);
+        assert_eq!(active_after_done[0].id, "bg-2");
+
+        // Reopening Store transitions surviving active background tasks to Unknown (inactive).
+        drop(store);
+        let reopened = Store::open(&db_path).unwrap();
+        assert!(
+            reopened
+                .active_background_tasks(&session.id)
+                .unwrap()
+                .is_empty()
+        );
+
+        // Starting bg-3 and calling end_subagents settles active background tasks as Stopped.
+        reopened
+            .update_background_task(
+                &session.id,
+                BackgroundTaskUpdate {
+                    id: "bg-3".into(),
+                    tool_use_id: None,
+                    title: Some("Dev server".into()),
+                    command: Some("npm run dev".into()),
+                    status: Some(SubagentStatus::Running),
+                    summary: None,
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            reopened.active_background_tasks(&session.id).unwrap().len(),
+            1
+        );
+        reopened
+            .end_subagents(&session.id, SubagentStatus::Stopped)
+            .unwrap();
+        assert!(
+            reopened
+                .active_background_tasks(&session.id)
+                .unwrap()
+                .is_empty()
+        );
     }
 }

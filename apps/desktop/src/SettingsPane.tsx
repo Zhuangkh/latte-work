@@ -1,4 +1,9 @@
-import { useLayoutEffect, useRef, type ReactNode } from "react";
+import {
+  useLayoutEffect,
+  useRef,
+  type ComponentProps,
+  type ReactNode,
+} from "react";
 import { ChevronLeft, X } from "lucide-react";
 import { isHiddenOrInert } from "./Modal";
 import { Button, IconButton, PageContainer } from "./ui";
@@ -24,7 +29,9 @@ export function SettingsPane({
   subview,
   onClose,
   closeDisabled = false,
+  size,
   className,
+  onKeyDown,
   children,
 }: {
   title: ReactNode;
@@ -33,7 +40,9 @@ export function SettingsPane({
   subview?: SettingsSubviewConfig;
   onClose?: () => void;
   closeDisabled?: boolean;
+  size?: "narrow" | "wide";
   className?: string;
+  onKeyDown?: ComponentProps<"div">["onKeyDown"];
   children: ReactNode;
 }) {
   const pane = useRef<HTMLDivElement>(null);
@@ -81,6 +90,7 @@ export function SettingsPane({
       tabIndex={-1}
       className="settings-pane"
       onKeyDown={(event) => {
+        onKeyDown?.(event);
         if (
           subview &&
           event.key === "Escape" &&
@@ -137,6 +147,7 @@ export function SettingsPane({
 
       <div className="settings-pane-scroll">
         <PageContainer
+          size={size}
           className={["settings-panel-content", className ?? ""]
             .filter(Boolean)
             .join(" ")}

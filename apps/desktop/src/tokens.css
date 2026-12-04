@@ -113,6 +113,16 @@
   --color-success: #55c88a;
   --color-warning: #e8b658;
   --color-danger: #f08888;
+  --color-diff-add-bg: #2ea0432e;
+  --color-diff-add-gutter-bg: #2ea04352;
+  --color-diff-add-gutter-fg: #b4f1c2cc;
+  --color-diff-add-sign: #3fb950;
+  --color-diff-del-bg: #f851492b;
+  --color-diff-del-gutter-bg: #f8514952;
+  --color-diff-del-gutter-fg: #ffbebacc;
+  --color-diff-del-sign: #ff7b72;
+  --color-diff-hunk-bg: #388bfd1f;
+  --color-diff-hunk-gutter-bg: #388bfd38;
   --color-danger-surface: #dc35453d;
   --color-danger-surface-hover: #dc354557;
   --color-danger-border: #f0586075;
@@ -135,12 +145,10 @@
     0 6px 20px -6px rgba(0, 0, 0, 0.24);
   --shadow-composer-focus:
     0 0 0 1px
-      color-mix(
-        in srgb,
-        var(--color-border-strong) 65%,
-        var(--color-focus-ring)
-      ),
-    inset 0 1px 0 rgba(255, 255, 255, 0.045),
+      color-mix(in srgb, var(--color-focus-ring) 66%, var(--color-primary)),
+    0 0 0 1.5px color-mix(in srgb, var(--color-primary) 7%, transparent),
+    0 0 8px 0 color-mix(in srgb, var(--color-primary) 8%, transparent),
+    inset 0 1px 0 rgba(255, 255, 255, 0.05),
     0 10px 28px -6px rgba(0, 0, 0, 0.36);
   --shadow-dialog:
     0 20px 48px -12px rgba(0, 0, 0, 0.5), 0 0 0 1px var(--color-border);

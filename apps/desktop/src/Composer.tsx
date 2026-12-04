@@ -1,5 +1,6 @@
 import { ImageGallery } from "./ImageGallery";
 import {
+  useCallback,
   useEffect,
   useLayoutEffect,
   useId,
@@ -25,7 +26,7 @@ import {
 } from "lucide-react";
 import { chooseReferencePath, message, request } from "./api";
 import { useModelConfigVersion } from "./modelConfigVersion";
-import type { AgentSlashCommand, FileEntry } from "./protocol";
+import type { AgentSlashCommand, FileEntry, SkillInfo } from "./protocol";
 import type { ModelPickerHandle } from "./ModelPicker";
 import {
   commandTitle,
@@ -188,8 +189,10 @@ export function Composer(props: Props) {
   const dragDepth = useRef(0);
   const [retryFiles, setRetryFiles] = useState<File[]>([]);
   useEffect(() => {
-    if (props.focusRequest && !props.hidden)
-      (inlineInput.current ?? input.current)?.focus();
+    if (props.focusRequest && !props.hidden) {
+      if (inlineInput.current) inlineInput.current.focus();
+      else input.current?.focus({ preventScroll: true });
+    }
   }, [props.focusRequest, props.hidden]);
   // The conceal remount drops focus; restore it when the submission resolves
   // unless the user has already moved focus elsewhere.
@@ -202,8 +205,10 @@ export function Composer(props: Props) {
       !concealSubmitted &&
       !hidden &&
       document.activeElement === document.body
-    )
-      (inlineInput.current ?? input.current)?.focus();
+    ) {
+      if (inlineInput.current) inlineInput.current.focus();
+      else input.current?.focus({ preventScroll: true });
+    }
   }, [concealSubmitted, hidden]);
   const composing = useRef(false);
   const [imeActive, setImeActive] = useState(false);
@@ -371,6 +376,34 @@ export function Composer(props: Props) {
   const referenceOperation = useRef(0);
   const configVersion = useModelConfigVersion(hostId, agent);
   const catalogScope = `${scope}:${configVersion}`;
+  const skillInfoCache = useRef(new Map<string, Promise<SkillInfo | null>>());
+  const loadSkillInfo = useCallback(
+    async (name: string): Promise<SkillInfo | null> => {
+      if (!connected || !sessionId || hidden) return null;
+      const cacheKey = `${catalogScope}:${sessionId}:${name}`;
+      const existing = skillInfoCache.current.get(cacheKey);
+      if (existing) return existing;
+      const work = request(hostId, {
+        method: "skill_info",
+        session_id: sessionId,
+        name,
+      })
+        .then((response) =>
+          response.kind === "skill_info" ? response.skill : null,
+        )
+        .catch(() => {
+          skillInfoCache.current.delete(cacheKey);
+          return null;
+        });
+      skillInfoCache.current.set(cacheKey, work);
+      if (skillInfoCache.current.size > 64) {
+        const oldest = skillInfoCache.current.keys().next().value;
+        if (oldest !== undefined) skillInfoCache.current.delete(oldest);
+      }
+      return work;
+    },
+    [catalogScope, connected, hidden, hostId, sessionId],
+  );
   const currentContext = useRef("");
   const commandContext = `${catalogScope}:${sessionId}:${disabled}:${sending}:${hidden}:${connected}`;
   currentContext.current = commandContext;
@@ -1191,6 +1224,7 @@ export function Composer(props: Props) {
         }
       }
       const baseText = props.skillCreator ? skillCreatorPrompt(value) : value;
+      const skillPrefixLen = baseText.length - value.length;
       const formattedQuotes =
         !sideChat && props.quotes?.length
           ? props.quotes.map((quote) =>
@@ -1200,12 +1234,15 @@ export function Composer(props: Props) {
                 .join("\n"),
             )
           : [];
+      const trimmedBase = baseText.trim();
+      const baseLeading = baseText.length - baseText.trimStart().length;
+      const quoteBlock = formattedQuotes.join("\n\n");
       const quotedText = formattedQuotes.length
         ? isSkill
-          ? [baseText.trim(), ...formattedQuotes].filter(Boolean).join("\n\n")
+          ? [trimmedBase, ...formattedQuotes].filter(Boolean).join("\n\n")
           : [
-              ...formattedQuotes,
-              baseText.trim() ||
+              quoteBlock,
+              trimmedBase ||
                 (props.annotations?.length || attached.length
                   ? ""
                   : "请结合以上侧边聊天内容继续。"),
@@ -1213,9 +1250,35 @@ export function Composer(props: Props) {
               .filter(Boolean)
               .join("\n\n")
         : baseText;
+      const positionedReferences = attached.map((entry) => {
+        if (entry.attachmentKind) {
+          return entry;
+        }
+        const rawInlineOffset = entry.inlineOffset ?? value.length;
+        if (!formattedQuotes.length) {
+          return {
+            ...entry,
+            inlineOffset: rawInlineOffset + skillPrefixLen,
+          };
+        }
+        const offsetInTrimmedBase = Math.max(
+          0,
+          Math.min(
+            trimmedBase.length,
+            rawInlineOffset + skillPrefixLen - baseLeading,
+          ),
+        );
+        const quotePrefixLen = isSkill
+          ? 0
+          : quoteBlock.length + (quoteBlock && trimmedBase ? 2 : 0);
+        return {
+          ...entry,
+          inlineOffset: quotePrefixLen + offsetInTrimmedBase,
+        };
+      });
       const prompt = referencePrompt(
         annotationPrompt(quotedText, props.annotations ?? []),
-        attached,
+        positionedReferences,
       );
       if (
         (props.annotations?.length || (!sideChat && props.quotes?.length)) &&
@@ -1871,6 +1934,7 @@ export function Composer(props: Props) {
                   onOpen={close}
                 />
               )}
+              loadSkillInfo={loadSkillInfo}
             />
           ) : (
             <InlineReferenceInput

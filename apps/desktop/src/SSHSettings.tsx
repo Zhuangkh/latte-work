@@ -173,14 +173,14 @@ export function SSHSettings({
   if (draft) {
     return (
       <SettingsPane
-        title="SSH 连接"
+        title="SSH 主机"
         onClose={onClose}
         closeDisabled={closeDisabled || busy}
         subview={{
-          parentTitle: "SSH 连接",
+          parentTitle: "SSH 主机",
           title: editingExisting
-            ? `编辑 ${existingHost.name || "SSH 连接"}`
-            : "添加 SSH 连接",
+            ? `编辑 ${existingHost.name || "SSH 主机"}`
+            : "添加 SSH 主机",
           backDisabled: busy,
           onBack: () => {
             if (!document.querySelector(".ssh-password-modal")) {
@@ -349,7 +349,7 @@ export function SSHSettings({
 
   return (
     <SettingsPane
-      title="SSH 连接"
+      title="SSH 主机"
       description="管理远程项目使用的 SSH 主机。远程设备需先安装 Continue Server。"
       className="ssh-settings"
       onClose={onClose}

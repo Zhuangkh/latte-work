@@ -2662,3 +2662,78 @@ it("preserves leading slash when pasting raw editor HTML with only a command pil
     expect(mocks.send).toHaveBeenCalledWith("/doc-coauthoring 整理大纲"),
   );
 });
+
+it("aligns inline skill pills on the text baseline without outer outline clipping and shows skill details on hover", async () => {
+  mocks.request.mockImplementation(async (_host, req) => {
+    if (req.method === "agent_commands") {
+      return {
+        kind: "agent_commands",
+        commands: [
+          {
+            name: "skill-optimizer",
+            display_name: null,
+            description:
+              "Diagnose, compare, redesign, and review Agent Skills.",
+            argument_hint: "[skill-dir]",
+            kind: "skill",
+          },
+        ],
+      };
+    }
+    if (req.method === "skill_info") {
+      return {
+        kind: "skill_info",
+        skill: {
+          name: "Skill Optimizer",
+          description: "Diagnose, compare, redesign, and review Agent Skills.",
+          directory: "/host/skills/skill-optimizer",
+        },
+      };
+    }
+    return { kind: "files", entries: [] };
+  });
+
+  render(<Harness agent="claude" sessionId="sess-1" />);
+  type("使用 /skill");
+  fireEvent.click(
+    await screen.findByRole("option", { name: /skill-optimizer/i }),
+  );
+
+  const rich = screen.getByRole("textbox", { name: "任务输入" });
+  const pill = rich.querySelector<HTMLElement>(
+    '.composer-command-pill[data-command-name="skill-optimizer"]',
+  )!;
+  expect(pill).toBeTruthy();
+  expect(pill.getAttribute("title")).toBeNull();
+
+  // Baseline alignment & unclipped inset selection ring computed CSS checks.
+  expect(getComputedStyle(pill).alignItems).toBe("baseline");
+  expect(getComputedStyle(pill.querySelector("svg")!).alignSelf).toBe("center");
+  fireEvent.click(pill);
+  expect(pill.classList.contains("is-selected")).toBe(true);
+  expect(getComputedStyle(pill).boxShadow).toContain("inset");
+
+  // Hovering for 350ms reveals the skill tooltip with description, badge, args, and directory.
+  vi.useFakeTimers();
+  try {
+    fireEvent.mouseOver(pill);
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(350);
+    });
+    const tooltip = screen.getByRole("tooltip");
+    expect(pill.getAttribute("aria-describedby")).toBe(tooltip.id);
+    expect(tooltip.textContent).toContain("/skill-optimizer");
+    expect(tooltip.textContent).toContain("[skill-dir]");
+    expect(tooltip.textContent).toContain("技能");
+    expect(tooltip.textContent).toContain(
+      "Diagnose, compare, redesign, and review Agent Skills.",
+    );
+    expect(tooltip.textContent).toContain("/host/skills/skill-optimizer");
+
+    fireEvent.mouseLeave(rich.closest(".composer-rich-shell")!);
+    expect(screen.queryByRole("tooltip")).toBeNull();
+    expect(pill.getAttribute("aria-describedby")).toBeNull();
+  } finally {
+    vi.useRealTimers();
+  }
+});

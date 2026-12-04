@@ -9,6 +9,7 @@ import { useStatusIssues } from "./statusNotices";
 import { DiffStat, IconButton } from "./ui";
 import { SideChatHistory, type SideChatHistoryProps } from "./SideChatHistory";
 import {
+  formatGitRepositoryLabel,
   isEmptyRepositoryReviewError,
   isNotGitRepositoryError,
   isRemovedGitRepositoryError,
@@ -101,7 +102,7 @@ export function TaskOverview({
               binary: response.review.entries.filter((entry) => entry.binary)
                 .length,
               truncated: response.review.truncated,
-              repoLabel: repoArg,
+              repoLabel: formatGitRepositoryLabel(repoArg),
             });
           }
         } catch (cause) {
@@ -322,21 +323,24 @@ export function TaskOverview({
                       : `${changes.count} 个文件${changes.truncated ? " · 部分记录" : ""}`}
               </span>
             </button>
-            {changes.count !== undefined && !changes.error && (
-              <div className="overview-change-stats">
-                <DiffStat
-                  added={changes.added ?? 0}
-                  removed={changes.removed ?? 0}
-                />
-                <small>
-                  {changes.repoLabel ? `${changes.repoLabel} · 分支` : "分支"}
-                  {changes.repoCount && changes.repoCount > 1
+            {changes.count !== undefined &&
+              !changes.error &&
+              (() => {
+                const summary = `${changes.repoLabel ? `${changes.repoLabel} · 分支` : "分支"}${
+                  changes.repoCount && changes.repoCount > 1
                     ? ` · 共 ${changes.repoCount} 个仓库`
-                    : ""}
-                  {changes.binary ? " · 含二进制变更" : ""}
-                </small>
-              </div>
-            )}
+                    : ""
+                }${changes.binary ? " · 含二进制变更" : ""}`;
+                return (
+                  <div className="overview-change-stats">
+                    <DiffStat
+                      added={changes.added ?? 0}
+                      removed={changes.removed ?? 0}
+                    />
+                    <small title={summary}>{summary}</small>
+                  </div>
+                );
+              })()}
             <section>
               <h2>子智能体</h2>
               <button

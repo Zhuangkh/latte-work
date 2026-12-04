@@ -165,12 +165,36 @@ it("dismisses both menus and dialogs when the selected host or conversation chan
 });
 
 it("renames the current conversation and reuses the copy submenu", async () => {
+  let finishRename!: () => void;
+  vi.mocked(state.sessionAction).mockImplementationOnce(
+    () =>
+      new Promise((resolve) => {
+        finishRename = () => resolve({ kind: "ok" });
+      }),
+  );
   render(<SessionMenuButton state={state} />);
   open();
   fireEvent.click(screen.getByRole("menuitem", { name: "重命名" }));
   const input = screen.getByRole("textbox", { name: "会话名称" });
+  const saveButton = screen.getByRole("button", {
+    name: "保存",
+  }) as HTMLButtonElement;
+  fireEvent.change(input, { target: { value: "   " } });
+  expect(saveButton.disabled).toBe(true);
   fireEvent.change(input, { target: { value: "New name" } });
-  await act(async () => fireEvent.submit(input.closest("form")!));
+  expect(saveButton.disabled).toBe(false);
+  fireEvent.submit(input.closest("form")!);
+  const busySave = screen.getByRole("button", {
+    name: "保存中…",
+  }) as HTMLButtonElement;
+  expect(busySave.getAttribute("aria-busy")).toBe("true");
+  expect(busySave.className).toContain("ui-btn--primary");
+  expect(busySave.querySelector(".ui-btn-spinner > svg.spin")).not.toBeNull();
+  expect(
+    (screen.getByRole("button", { name: "取消" }) as HTMLButtonElement)
+      .disabled,
+  ).toBe(true);
+  await act(async () => finishRename());
   expect(state.sessionAction).toHaveBeenCalledExactlyOnceWith("remote", {
     method: "rename_session",
     session_id: "s",

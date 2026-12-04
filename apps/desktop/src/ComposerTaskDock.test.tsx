@@ -1,0 +1,262 @@
+// @vitest-environment jsdom
+import {
+  act,
+  cleanup,
+  fireEvent,
+  render,
+  screen,
+  within,
+} from "@testing-library/react";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import {
+  ComposerTaskDrawer,
+  ComposerTaskTriggers,
+  useComposerTaskDock,
+} from "./ComposerTaskDock";
+import type { BackgroundTask, Subagent } from "./protocol";
+import type { SubagentsState } from "./useSubagents";
+
+afterEach(() => {
+  cleanup();
+  vi.useRealTimers();
+});
+
+function makeSubagent(overrides: Partial<Subagent> = {}): Subagent {
+  return {
+    id: "sub-1",
+    native_id: "native-sub-1",
+    tool_use_id: "tool-sub-1",
+    title: "检查工作区结构",
+    agent_type: "Explore",
+    status: "running",
+    summary: null,
+    last_tool: "Read",
+    started_at: 100_000,
+    updated_at: 105_000,
+    ...overrides,
+  };
+}
+
+function makeBackgroundTask(
+  overrides: Partial<BackgroundTask> = {},
+): BackgroundTask {
+  return {
+    id: "bg-1",
+    native_id: "bg-1",
+    tool_use_id: "tool-bg-1",
+    title: "运行集成测试",
+    command: "cargo test --test e2e",
+    status: "running",
+    summary: null,
+    started_at: 100_000,
+    updated_at: 105_000,
+    ...overrides,
+  };
+}
+
+function Harness({
+  scope = "local:s1",
+  state,
+  hidden = false,
+  onOpenSubagents,
+  onOpenSubagent,
+}: {
+  scope?: string;
+  state?: SubagentsState;
+  hidden?: boolean;
+  onOpenSubagents?: () => void;
+  onOpenSubagent?: (task: Subagent) => void;
+}) {
+  const dock = useComposerTaskDock(scope, state, hidden);
+  return (
+    <div className="composer-wrap">
+      <ComposerTaskDrawer
+        dock={dock}
+        onOpenSubagents={onOpenSubagents}
+        onOpenSubagent={onOpenSubagent}
+      />
+      <div className="composer-context">
+        <ComposerTaskTriggers dock={dock} />
+      </div>
+    </div>
+  );
+}
+
+describe("ComposerTaskDock", () => {
+  it("renders nothing when idle or when tasks are completed, stopped, failed, or unknown", () => {
+    const state: SubagentsState = {
+      tasks: [
+        makeSubagent({ id: "done", status: "completed" }),
+        makeSubagent({ id: "unknown", status: "unknown" }),
+      ],
+      backgroundTasks: [
+        makeBackgroundTask({ id: "bg-done", status: "completed" }),
+        makeBackgroundTask({ id: "bg-stopped", status: "stopped" }),
+        makeBackgroundTask({ id: "bg-unknown", status: "unknown" }),
+      ],
+      loading: false,
+      error: "",
+      truncated: false,
+    };
+
+    const { container } = render(<Harness state={state} />);
+    expect(screen.queryByRole("group", { name: "运行中的任务" })).toBeNull();
+    expect(container.querySelector(".composer-task-drawer")).toBeNull();
+  });
+
+  it("starts collapsed by default, toggles upward drawers for 子智能体 and 后台任务, and ticks elapsed durations", () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(165_000);
+
+    const openSubagent = vi.fn();
+    const openSubagents = vi.fn();
+    const sub1 = makeSubagent({
+      id: "sub-1",
+      title: "检查协议定义",
+      agent_type: "Explore",
+      last_tool: "Grep",
+      started_at: 100_000,
+    });
+    const sub2 = makeSubagent({
+      id: "sub-2",
+      title: "核对单元测试",
+      status: "paused",
+      agent_type: undefined,
+      last_tool: "Bash",
+      started_at: 150_000,
+    });
+    const bg1 = makeBackgroundTask({
+      id: "bg-1",
+      title: "后台回归测试",
+      command: "npm test -- --watch",
+      started_at: 120_000,
+    });
+
+    const state: SubagentsState = {
+      tasks: [
+        sub1,
+        sub2,
+        makeSubagent({ id: "sub-done", status: "completed" }),
+      ],
+      backgroundTasks: [bg1],
+      loading: false,
+      error: "",
+      truncated: false,
+    };
+
+    const { container } = render(
+      <Harness
+        state={state}
+        onOpenSubagent={openSubagent}
+        onOpenSubagents={openSubagents}
+      />,
+    );
+
+    const subTrigger = screen.getByRole("button", { name: /子智能体/ });
+    const bgTrigger = screen.getByRole("button", { name: /后台任务/ });
+
+    expect(subTrigger.getAttribute("aria-expanded")).toBe("false");
+    expect(bgTrigger.getAttribute("aria-expanded")).toBe("false");
+    expect(within(subTrigger).getByText("2")).toBeTruthy();
+    expect(within(bgTrigger).getByText("1")).toBeTruthy();
+    expect(container.querySelector(".composer-task-drawer")).toBeNull();
+
+    // Expand 子智能体 upward above .composer-context
+    fireEvent.click(subTrigger);
+    expect(subTrigger.getAttribute("aria-expanded")).toBe("true");
+    const subDrawer = screen.getByRole("region", { name: "运行中的子智能体" });
+    expect(
+      subDrawer.nextElementSibling?.classList.contains("composer-context"),
+    ).toBe(true);
+    expect(within(subDrawer).getByText("检查协议定义")).toBeTruthy();
+    expect(within(subDrawer).getByText("Explore · Grep")).toBeTruthy();
+    expect(within(subDrawer).getByText("1m5s")).toBeTruthy();
+    // Paused subagent must not display last_tool per design contract
+    expect(within(subDrawer).queryByText(/Bash/)).toBeNull();
+
+    // Clicking a subagent row opens its detail tab
+    fireEvent.click(
+      within(subDrawer).getByRole("button", { name: /检查协议定义/ }),
+    );
+    expect(openSubagent).toHaveBeenCalledWith(sub1);
+
+    // Clicking 查看全部 opens the workspace Subagents tab
+    fireEvent.click(
+      within(subDrawer).getByRole("button", { name: "查看全部" }),
+    );
+    expect(openSubagents).toHaveBeenCalledOnce();
+
+    // Switch directly to 后台任务
+    fireEvent.click(bgTrigger);
+    expect(subTrigger.getAttribute("aria-expanded")).toBe("false");
+    expect(bgTrigger.getAttribute("aria-expanded")).toBe("true");
+    const bgDrawer = screen.getByRole("region", { name: "运行中的后台任务" });
+    expect(within(bgDrawer).getByText("后台回归测试")).toBeTruthy();
+    expect(within(bgDrawer).getByText("npm test -- --watch")).toBeTruthy();
+    expect(within(bgDrawer).getByText("45s")).toBeTruthy();
+
+    // Live 1s elapsed timer updates while open
+    act(() => {
+      vi.advanceTimersByTime(3_000);
+    });
+    expect(within(bgDrawer).getByText("48s")).toBeTruthy();
+
+    // Escape collapses the drawer and restores focus to the active trigger
+    fireEvent.keyDown(bgDrawer, { key: "Escape" });
+    expect(container.querySelector(".composer-task-drawer")).toBeNull();
+    expect(document.activeElement).toBe(bgTrigger);
+  });
+
+  it("auto-collapses and hides as soon as active tasks finish or the session changes", () => {
+    const activeState: SubagentsState = {
+      tasks: [],
+      backgroundTasks: [makeBackgroundTask({ id: "bg-1", status: "running" })],
+      loading: false,
+      error: "",
+      truncated: false,
+    };
+    const finishedState: SubagentsState = {
+      tasks: [],
+      backgroundTasks: [],
+      loading: false,
+      error: "",
+      truncated: false,
+    };
+
+    const view = render(<Harness scope="local:s1" state={activeState} />);
+    fireEvent.click(screen.getByRole("button", { name: /后台任务/ }));
+    expect(
+      screen.getByRole("region", { name: "运行中的后台任务" }),
+    ).toBeTruthy();
+
+    // Task finishes -> drawer and trigger both disappear
+    view.rerender(<Harness scope="local:s1" state={finishedState} />);
+    expect(
+      screen.queryByRole("region", { name: "运行中的后台任务" }),
+    ).toBeNull();
+    expect(screen.queryByRole("button", { name: /后台任务/ })).toBeNull();
+
+    // A later background task in the same session starts collapsed again
+    view.rerender(<Harness scope="local:s1" state={activeState} />);
+    expect(
+      screen
+        .getByRole("button", { name: /后台任务/ })
+        .getAttribute("aria-expanded"),
+    ).toBe("false");
+    expect(
+      screen.queryByRole("region", { name: "运行中的后台任务" }),
+    ).toBeNull();
+
+    // Switching sessions also resets expansion
+    fireEvent.click(screen.getByRole("button", { name: /后台任务/ }));
+    expect(
+      screen.getByRole("region", { name: "运行中的后台任务" }),
+    ).toBeTruthy();
+    view.rerender(<Harness scope="local:s2" state={activeState} />);
+    expect(
+      screen
+        .getByRole("button", { name: /后台任务/ })
+        .getAttribute("aria-expanded"),
+    ).toBe("false");
+  });
+});
