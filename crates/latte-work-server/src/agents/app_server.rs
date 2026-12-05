@@ -277,7 +277,10 @@ impl AppServer {
             && !self.title_attempted
             && !self.native_named
         {
-            self.title_context = Some(super::titles::Context::new(prompt));
+            self.title_context = Some(super::titles::Context::with_mode(
+                prompt,
+                self.side_parent.is_some(),
+            ));
         }
         self.early_completions.clear();
         self.streamed.clear();
@@ -690,7 +693,7 @@ impl AppServer {
                             .context("Agent 未返回原生 Provider")?
                             .to_owned(),
                     );
-                    if self.codex {
+                    if self.codex || self.side_parent.is_some() {
                         self.title_provider = super::codex_title::NativeProvider::capture(
                             &result["config"],
                             self.model_provider.as_deref().expect("resolved provider"),
@@ -1152,7 +1155,10 @@ impl AppServer {
                 {
                     self.title_attempted = true;
                     actions.push(Action::TitleRequested);
-                    if self.codex {
+                    // Traex's built-in `thread/name/generate` summarizes the full
+                    // forked rollout starting from the parent's first turn. Side
+                    // chats use an isolated ephemeral turn over their own first turn.
+                    if self.codex || self.side_parent.is_some() {
                         actions.push(Action::GenerateTitle {
                             native_session_id: self.thread.clone().expect("active thread"),
                             description: context.description(),
@@ -3388,5 +3394,108 @@ mod tests {
         );
         assert!(!agent.interrupt_requires_process_reset());
         assert!(!agent.awaits_forwarded_reply("q"));
+    }
+    #[test]
+    fn traex_side_chat_uses_isolated_title_generation_instead_of_fork_rollout_rpc() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = LaunchConfig {
+            environment: latte_work_protocol::AgentEnvironment::default(),
+            provider: None,
+            settings_dir: dir.path().to_path_buf(),
+            model: None,
+            traex_model: None,
+            effort: None,
+            permission_mode: None,
+        };
+        let mut side = AppServer::default();
+        side.set_side_parent("parent-thread".into()).unwrap();
+        let _ = side
+            .command("traex", dir.path().to_str().unwrap(), None, &config)
+            .unwrap();
+        let init = encoded(
+            &side
+                .advance(Input::Start {
+                    prompt: "> 主会话旧消息\n\n核对侧聊分支配置",
+                })
+                .unwrap(),
+        );
+        let cfg_req = encoded(&message(
+            &mut side,
+            json!({"id": init[0]["id"], "result": {"userAgent": "traex"}}),
+        ));
+        let fork_req = encoded(&message(
+            &mut side,
+            json!({
+                "id": cfg_req[1]["id"],
+                "result": {
+                    "config": {
+                        "model_provider": "traex-cli",
+                        "model": "seed-test",
+                        "developer_instructions": null
+                    }
+                }
+            }),
+        ));
+        let turn_req = encoded(&message(
+            &mut side,
+            json!({
+                "id": fork_req[0]["id"],
+                "result": {
+                    "thread": {
+                        "id": "side-thread-1",
+                        "forkedFromId": "parent-thread",
+                        "name": "Parent Thread Title"
+                    },
+                    "sandbox": {"type": "readOnly"},
+                    "approvalPolicy": "never"
+                }
+            }),
+        ));
+        message(
+            &mut side,
+            json!({"id": turn_req[0]["id"], "result": {"turn": {"id": "t1", "status": "inProgress"}}}),
+        );
+        message(
+            &mut side,
+            json!({
+                "method": "item/completed",
+                "params": {
+                    "threadId": "side-thread-1",
+                    "turnId": "t1",
+                    "item": {"id": "m1", "type": "agentMessage", "text": "配置一致"}
+                }
+            }),
+        );
+        let done = message(
+            &mut side,
+            json!({
+                "method": "turn/completed",
+                "params": {
+                    "threadId": "side-thread-1",
+                    "turn": {"id": "t1", "status": "completed"}
+                }
+            }),
+        );
+        assert!(
+            !done
+                .iter()
+                .any(|action| matches!(action, Action::MetadataWrite(_))),
+            "Traex side chat must not call thread/name/generate over the parent rollout"
+        );
+        let generated = done.iter().find_map(|action| match action {
+            Action::GenerateTitle {
+                native_session_id,
+                description,
+                ..
+            } => Some((native_session_id.as_str(), description.as_str())),
+            _ => None,
+        });
+        assert_eq!(
+            generated,
+            Some((
+                "side-thread-1",
+                "核对侧聊分支配置\n\nAssistant reply:\n配置一致"
+            ))
+        );
     }
 }

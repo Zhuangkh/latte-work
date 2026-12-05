@@ -19,7 +19,13 @@ export type WorkspaceTab = {
       sessionId?: string;
       markdownPreviewRequest?: number;
     }
-  | { id: string; kind: "sideChat"; draft?: boolean; title?: string }
+  | {
+      id: string;
+      kind: "sideChat";
+      draft?: boolean;
+      title?: string;
+      customTitle?: boolean;
+    }
   | {
       id: string;
       kind: "turnChanges";
@@ -163,6 +169,8 @@ export function readWorkspace(key: string): WorkspaceState {
             : tab.kind === "sideChat"
               ? (tab.draft === undefined || typeof tab.draft === "boolean") &&
                 (tab.title === undefined || typeof tab.title === "string") &&
+                (tab.customTitle === undefined ||
+                  typeof tab.customTitle === "boolean") &&
                 /^sideChat:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(
                   tab.id,
                 )
@@ -316,9 +324,10 @@ export function sideChatId(tab: string) {
     : undefined;
 }
 
-function normalizeSideChatTitle(title?: string) {
+function normalizeSideChatTitle(title?: string, allowDefaultLabel = false) {
   const trimmed = title?.trim();
-  return trimmed && trimmed !== "侧边聊天" ? trimmed : undefined;
+  if (!trimmed) return undefined;
+  return allowDefaultLabel || trimmed !== "侧边聊天" ? trimmed : undefined;
 }
 
 export function openSideChatTab(
@@ -326,21 +335,30 @@ export function openSideChatTab(
   sideId: string,
   draft = false,
   title?: string,
+  customTitle?: boolean,
 ) {
   const id = sideTabPrefix + sideId;
-  const cleanTitle = normalizeSideChatTitle(title);
+  const cleanTitle = normalizeSideChatTitle(title, customTitle === true);
   updateWorkspace(workspaceId, (state) => ({
     tabs: state.tabs.some((tab) => tab.id === id)
       ? state.tabs.map((tab) => {
           if (tab.kind !== "sideChat" || tab.id !== id) return tab;
           const nextDraft = draft ? tab.draft : false;
-          const nextTitle = cleanTitle ?? tab.title;
-          return nextDraft === tab.draft && nextTitle === tab.title
+          const nextCustom =
+            customTitle === true ? true : Boolean(tab.customTitle);
+          const nextTitle =
+            customTitle === true || !tab.customTitle
+              ? (cleanTitle ?? tab.title)
+              : tab.title;
+          return nextDraft === tab.draft &&
+            nextTitle === tab.title &&
+            Boolean(tab.customTitle) === nextCustom
             ? tab
             : {
                 ...tab,
                 draft: nextDraft,
                 ...(nextTitle ? { title: nextTitle } : {}),
+                ...(nextCustom ? { customTitle: true } : {}),
               };
         })
       : [
@@ -350,6 +368,7 @@ export function openSideChatTab(
             kind: "sideChat",
             draft,
             ...(cleanTitle ? { title: cleanTitle } : {}),
+            ...(customTitle ? { customTitle: true } : {}),
           },
         ],
     current: id,
@@ -361,18 +380,32 @@ export function setSideChatTitle(
   workspaceId: string,
   sideId: string,
   title: string,
+  customTitle?: boolean,
 ) {
-  const cleanTitle = normalizeSideChatTitle(title);
+  const cleanTitle = normalizeSideChatTitle(title, customTitle === true);
   if (!cleanTitle) return;
   const id = sideTabPrefix + sideId;
   const existing = readWorkspace(workspaceId).tabs.find(
     (tab) => tab.kind === "sideChat" && tab.id === id,
   );
-  if (existing?.kind !== "sideChat" || existing.title === cleanTitle) return;
+  if (existing?.kind !== "sideChat") return;
+  if (existing.customTitle && customTitle !== true) return;
+  const nextCustom =
+    customTitle === true ? true : Boolean(existing.customTitle);
+  if (
+    existing.title === cleanTitle &&
+    Boolean(existing.customTitle) === nextCustom
+  ) {
+    return;
+  }
   updateWorkspace(workspaceId, (state) => ({
     tabs: state.tabs.map((tab) =>
       tab.kind === "sideChat" && tab.id === id
-        ? { ...tab, title: cleanTitle }
+        ? {
+            ...tab,
+            title: cleanTitle,
+            ...(nextCustom ? { customTitle: true } : {}),
+          }
         : tab,
     ),
   }));
@@ -387,7 +420,14 @@ export function setSideChatDraft(
     tabs: state.tabs.map((tab) =>
       tab.kind === "sideChat" && tab.id === id
         ? draft
-          ? { id: tab.id, kind: "sideChat", draft: true }
+          ? {
+              id: tab.id,
+              kind: "sideChat",
+              draft: true,
+              ...(tab.customTitle && tab.title
+                ? { title: tab.title, customTitle: true }
+                : {}),
+            }
           : { ...tab, draft: false }
         : tab,
     ),

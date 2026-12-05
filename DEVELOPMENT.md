@@ -2225,10 +2225,22 @@ old claim cannot be mistaken for an unowned legacy request or steal a newer owne
 A superseded claim fails before execution and never implicitly reclaims or replays
 the request. Adopted resources are already active and do not reserve a future open.
 Earlier overlapping turns remain protected. Side chats accept direct messages
-without native steering or a message queue, generate a friendly title once after
-their first completed turn through the shared title pipeline, and retain bounded
-in-memory transcript and reading-position state per App run (invalidated when
-the host daemon identity changes).
+without native steering or a message queue, derive their own title solely from
+their first turn (stripping inherited parent quotes and attachment/annotation
+manifests) without adopting copied parent `.jsonl` title records or startup
+`session_title_changed` frames, and retain bounded in-memory transcript and
+reading-position state per App run (invalidated when the host daemon identity
+changes). Claude Code side chats run non-persistent `generate_session_title`
+in-process on the live first-turn session (keeping its original Provider pinned
+without spawning an auxiliary process), while Codex and Traex side chats run
+`NativeProvider`-verified ephemeral structured title jobs over only the side
+chat's first turn so native fork transcripts never leak or inherit the parent's
+title. Users can also manually rename an open
+side-chat tab (draft, running, or reopened from `SideChatHistory`) via the
+workspace header `...` actions menu; `SideChatHistory` rows remain click-to-open
+only, closed Codex and Traex side chats persist manual names in Latte's
+`sessions` ledger without spawning a writable side process, and `custom_title`
+prevents automatic title overwrite on later turns.
 If native close itself was unconfirmed, users can verify the process and its
 work on the execution host, then call `ConfirmAgentClosed` with the recorded
 close ID. This works for main and side chats after Server restart, and the

@@ -485,6 +485,19 @@ pub async fn rename_title(
         return db(database, |s| s.session(&session.id));
     }
     if let Some(id) = session.native_id.clone() {
+        // Side-chat threads on Codex and Traex are internal forked threads owned
+        // by Latte's `side_chats` ledger and are closed when their workspace tab
+        // closes. Persist manual renames directly in SQLite without spawning a
+        // writable side process; resuming the thread preserves `native_named`.
+        if matches!(session.agent.as_str(), "codex" | "traex")
+            && db(database, |s| Ok(s.side_parent(&session.id)?.is_some()))?
+        {
+            let clean = Store::validate_session_title(&title)?;
+            let redacted = config.redact(clean);
+            return db(database, |s| {
+                s.sync_native_title(&session.id, &redacted, true)
+            });
+        }
         let fingerprint = config.fingerprint()?;
         if !db(database, |s| {
             s.native_rename_context_matches(&session.id, &id, fingerprint.as_deref())
@@ -699,7 +712,10 @@ pub async fn refresh_titles(
         cache.select(
             sessions
                 .into_iter()
-                .filter(|session| !controls.contains_key(&session.id) || !session.custom_title)
+                .filter(|session| {
+                    session.parent_session_id.is_none()
+                        && (!controls.contains_key(&session.id) || !session.custom_title)
+                })
                 .collect(),
             now,
         )
@@ -709,9 +725,16 @@ pub async fn refresh_titles(
     }
     let candidates = db(database, |s| {
         due.into_iter()
-            .map(|session| {
-                s.project_with_former_paths(&session.project_id)
-                    .map(|(project, former_paths)| (session, project.path, former_paths))
+            .filter_map(|session| match s.side_parent(&session.id) {
+                // Forked Claude `.jsonl` files copy parent `ai-title` and
+                // `custom-title` records with rewritten child `sessionId`s.
+                // Side chats own independent titles and never adopt file titles.
+                Ok(Some(_)) => None,
+                Ok(None) => Some(
+                    s.project_with_former_paths(&session.project_id)
+                        .map(|(project, former_paths)| (session, project.path, former_paths)),
+                ),
+                Err(err) => Some(Err(err)),
             })
             .collect::<Result<Vec<_>>>()
     })?;
@@ -765,6 +788,7 @@ pub async fn refresh_titles(
             // rename acknowledgement. Only unnamed live sessions may adopt file
             // metadata (AI titles are not emitted as native name events).
             if same_owner
+                && s.side_parent(&session.id)?.is_none()
                 && s.native_title_context_matches(
                     &session.id,
                     source.fingerprint.as_deref(),
@@ -1807,10 +1831,8 @@ impl Process {
                 native_provider,
             } = action
             {
-                if self.title_job.is_some()
-                    || self.stopping
-                    || db(database, |s| s.session(id))?.custom_title
-                {
+                let session = db(database, |s| s.session(id))?;
+                if self.title_job.is_some() || self.stopping || session.custom_title {
                     continue;
                 }
                 let database = database.clone();
@@ -1820,6 +1842,7 @@ impl Process {
                 let mut config = self.config.clone();
                 config.model = model;
                 let job = agents::codex_title::start_generate(
+                    &session.agent,
                     &id,
                     &binary,
                     &path,

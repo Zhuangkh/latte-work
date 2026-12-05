@@ -1,16 +1,16 @@
-import { useId, useRef, useState } from "react";
+import { useEffect, useId, useRef, useState } from "react";
 import { History, MessageCircle } from "lucide-react";
 import { message, request, ServerRequestError } from "./api";
 import { MessageTimestamp } from "./MessageTimestamp";
 import type { Session } from "./protocol";
-import { useEffect } from "react";
+import { subscribeSideChatSession } from "./sideChatSessionSync";
 import { Badge, Button, IconButton, MenuTitle, NavRow, Popover } from "./ui";
 
 export interface SideChatHistoryProps {
   hostId: string;
   parentId: string;
   currentId?: string;
-  onOpen: (id: string, title?: string) => void;
+  onOpen: (id: string, title?: string, customTitle?: boolean) => void;
 }
 
 export function settledSideChatTitle(
@@ -18,7 +18,8 @@ export function settledSideChatTitle(
   hasCompletedTurn = false,
 ): string | undefined {
   const title = session.title?.trim();
-  if (!title || title === "侧边聊天") return undefined;
+  if (!title || (title === "侧边聊天" && !session.custom_title))
+    return undefined;
   if (
     session.custom_title ||
     session.title_requested ||
@@ -59,6 +60,15 @@ function SideChatHistoryPages({
   const [attempt, retry] = useState(0);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
+
+  useEffect(() => {
+    return subscribeSideChatSession((updatedHost, updatedParent, updated) => {
+      if (updatedHost !== hostId || updatedParent !== parentId) return;
+      setSessions((previous) =>
+        previous.map((item) => (item.id === updated.id ? updated : item)),
+      );
+    });
+  }, [hostId, parentId]);
 
   useEffect(() => {
     let disposed = false;
@@ -149,8 +159,12 @@ function SideChatHistoryPages({
             }
             onClick={() => {
               const title = settledSideChatTitle(session);
-              if (title !== undefined) onOpen(session.id, title);
-              else onOpen(session.id);
+              if (title !== undefined) {
+                if (session.custom_title) onOpen(session.id, title, true);
+                else onOpen(session.id, title);
+              } else {
+                onOpen(session.id);
+              }
             }}
           >
             {session.title}
@@ -224,11 +238,15 @@ export function SideChatHistoryButton(props: SideChatHistoryProps) {
         <MenuTitle>历史</MenuTitle>
         <SideChatHistory
           {...props}
-          onOpen={(sideId, title) => {
+          onOpen={(sideId, title, customTitle) => {
             setOpen(false);
             trigger.current?.focus();
-            if (title !== undefined) props.onOpen(sideId, title);
-            else props.onOpen(sideId);
+            if (title !== undefined) {
+              if (customTitle) props.onOpen(sideId, title, true);
+              else props.onOpen(sideId, title);
+            } else {
+              props.onOpen(sideId);
+            }
           }}
         />
       </Popover>

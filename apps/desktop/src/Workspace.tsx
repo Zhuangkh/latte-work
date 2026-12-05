@@ -9,6 +9,7 @@ import {
   openBrowser,
   openSideChatTab,
   readWorkspace,
+  setSideChatTitle,
   sideChatId,
   useWorkspaceState,
   type WorkspaceTab as Tab,
@@ -36,6 +37,8 @@ import {
   PanelRight,
   Maximize2,
   MessageCircle,
+  MoreHorizontal,
+  Pencil,
 } from "lucide-react";
 import type { Event, Project } from "./protocol";
 import { request, message } from "./api";
@@ -50,6 +53,8 @@ import {
 import { SidebarToggle } from "./SidebarToggle";
 import { useStatusIssues } from "./statusNotices";
 import { SideChatHistoryButton } from "./SideChatHistory";
+import { SideChatRenameDialog } from "./SideChatRenameDialog";
+import { publishSideChatSession } from "./sideChatSessionSync";
 import type { SidebarPreview } from "./useSidebarPreview";
 import { CardList, IconButton, MenuRow, NavRow, Popover } from "./ui";
 
@@ -396,6 +401,9 @@ const WorkspacePage = memo(function WorkspacePage({
     },
   ]);
   const [menu, setMenu] = useState(false);
+  const [sideMenuOpen, setSideMenuOpen] = useState(false);
+  const [renamingSideTab, setRenamingSideTab] = useState<SideTab | null>(null);
+  const sideMenuTrigger = useRef<HTMLButtonElement>(null);
   const removing = useRef(new Set<string>());
   const [revision, refresh] = useState(0);
   const trigger = useRef<HTMLButtonElement>(null);
@@ -471,8 +479,14 @@ const WorkspacePage = memo(function WorkspacePage({
     };
   }, [selected, connected, hostId, project?.id, revision]);
   useEffect(() => {
-    if (!active) setMenu(false);
+    if (!active) {
+      setMenu(false);
+      setSideMenuOpen(false);
+    }
   }, [active]);
+  useEffect(() => {
+    setSideMenuOpen(false);
+  }, [hostId, sessionId, current, conversationActive]);
   async function add(kind: Kind) {
     setMenu(false);
     setError("");
@@ -579,6 +593,11 @@ const WorkspacePage = memo(function WorkspacePage({
     }
   }
   const sideTabs = tabs.filter((tab) => tab.kind === "sideChat");
+  const activeSideTab = !conversationActive
+    ? tabs.find(
+        (tab): tab is SideTab => tab.kind === "sideChat" && tab.id === current,
+      )
+    : undefined;
   const options: WorkspaceOption[] = workspaceKinds
     .filter((kind) => kind !== "sideChat" || canOpenSideChat)
     .map((kind) => ({
@@ -708,21 +727,34 @@ const WorkspacePage = memo(function WorkspacePage({
           </IconButton>
         )}
         <div className="workspace-header-space" data-tauri-drag-region />
-        {canOpenSideChat &&
-          sessionId &&
-          !conversationActive &&
-          tabs.some((tab) => tab.kind === "sideChat" && tab.id === current) && (
+        {canOpenSideChat && sessionId && activeSideTab && (
+          <>
+            <IconButton
+              ref={sideMenuTrigger}
+              size="sm"
+              active={sideMenuOpen}
+              className={`panel-toggle${sideMenuOpen ? " is-active" : ""}`}
+              label="侧边聊天操作"
+              title="侧边聊天操作"
+              aria-haspopup="menu"
+              aria-expanded={sideMenuOpen}
+              disabled={busy}
+              onClick={() => setSideMenuOpen((value) => !value)}
+            >
+              <MoreHorizontal size={15.5} aria-hidden="true" />
+            </IconButton>
             <SideChatHistoryButton
               key={JSON.stringify(["side-chat-history", hostId, sessionId])}
               hostId={hostId}
               parentId={sessionId}
               currentId={sideChatId(current)}
-              onOpen={(id, tabTitle) =>
-                openSideChatTab(workspaceId, id, false, tabTitle)
+              onOpen={(id, tabTitle, customTitle) =>
+                openSideChatTab(workspaceId, id, false, tabTitle, customTitle)
               }
             />
-          )}
-        {expanded && conversationActions}
+          </>
+        )}
+        {expanded && !activeSideTab && conversationActions}
         {expanded && overview}
         {expanded && <span className="titlebar-divider" aria-hidden="true" />}
         {!expanded && (
@@ -753,6 +785,73 @@ const WorkspacePage = memo(function WorkspacePage({
             if (restoreFocus) trigger.current?.focus();
           }}
           choose={(kind) => void add(kind)}
+        />
+      )}
+      {sideMenuOpen && activeSideTab && (
+        <Popover
+          open
+          anchorRef={sideMenuTrigger}
+          align="end"
+          minWidth={184}
+          role="menu"
+          label="侧边聊天操作"
+          className="session-context-menu"
+          onContextMenu={(event) => event.preventDefault()}
+          onClose={(restoreFocus = true) => {
+            setSideMenuOpen(false);
+            if (restoreFocus) sideMenuTrigger.current?.focus();
+          }}
+        >
+          <MenuRow
+            role="menuitem"
+            disabled={busy || (!activeSideTab.draft && !connected)}
+            leading={<Pencil size={15} />}
+            onClick={() => {
+              const target = activeSideTab;
+              setSideMenuOpen(false);
+              setRenamingSideTab(target);
+            }}
+          >
+            重命名
+          </MenuRow>
+        </Popover>
+      )}
+      {renamingSideTab && (
+        <SideChatRenameDialog
+          open
+          initialTitle={renamingSideTab.title?.trim() ?? ""}
+          onClose={() => setRenamingSideTab(null)}
+          onSave={async (nextTitle) => {
+            const targetSideId = sideChatId(renamingSideTab.id);
+            if (!targetSideId) throw new Error("侧边聊天 ID 无效");
+            const latest = readWorkspace(workspaceId).tabs.find(
+              (tab): tab is SideTab =>
+                tab.kind === "sideChat" && tab.id === renamingSideTab.id,
+            );
+            if (latest?.draft ?? renamingSideTab.draft) {
+              setSideChatTitle(workspaceId, targetSideId, nextTitle, true);
+              return;
+            }
+            const response = await request(hostId, {
+              method: "rename_session",
+              session_id: targetSideId,
+              title: nextTitle,
+            });
+            if (
+              response.kind !== "session" ||
+              response.session.id !== targetSideId
+            )
+              throw new Error("无法修改侧边聊天标题");
+            setSideChatTitle(
+              workspaceId,
+              targetSideId,
+              response.session.title,
+              true,
+            );
+            if (sessionId) {
+              publishSideChatSession(hostId, sessionId, response.session);
+            }
+          }}
         />
       )}
       {tabs.map((tab) => {

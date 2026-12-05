@@ -1084,3 +1084,186 @@ async fn side_chats_generate_first_turn_titles_once_without_renaming_parents() {
         );
     }
 }
+
+#[tokio::test]
+async fn side_chats_never_inherit_manual_parent_titles_and_support_manual_rename_open_or_closed() {
+    for agent in ["claude", "codex", "traex"] {
+        let host = Host::start().await;
+        let root = tempfile::tempdir().unwrap();
+        let mut client = host.client().await;
+        let parent_id = create(&mut client, root.path(), agent).await;
+        assert!(matches!(
+            send(&mut client, &parent_id, "parent-first", "hello").await,
+            Response::Accepted { .. }
+        ));
+        wait(&mut client, &parent_id, Status::Completed).await;
+        assert!(matches!(
+            ask(
+                &mut client,
+                Request::RenameSession {
+                    session_id: parent_id.clone(),
+                    title: "Parent manual title".into(),
+                    provider: None,
+                },
+            )
+            .await,
+            Response::Session { session } if session.title == "Parent manual title" && session.custom_title
+        ));
+
+        // Side chat 1: forks from a manually named parent and derives its own first-turn title.
+        let Response::Session { session: side_one } = ask(
+            &mut client,
+            Request::OpenSideChat {
+                session_id: parent_id.clone(),
+                side_id: None,
+            },
+        )
+        .await
+        else {
+            panic!("open side chat 1")
+        };
+        assert_eq!(side_one.title, "侧边聊天");
+        assert!(!side_one.custom_title);
+
+        assert!(matches!(
+            send(
+                &mut client,
+                &side_one.id,
+                "side-one-first",
+                "> 父对话摘录\n\nnative-auto-title-side"
+            )
+            .await,
+            Response::Accepted { .. }
+        ));
+        wait(&mut client, &side_one.id, Status::Completed).await;
+        title(&mut client, &side_one.id, "Side generated title").await;
+
+        // Even after refresh debounce expires, forked parent `.jsonl` metadata never leaks into the side chat.
+        if agent == "claude" {
+            tokio::time::sleep(Duration::from_millis(2100)).await;
+        }
+        let Response::Events {
+            session: polled_side_one,
+            ..
+        } = ask(
+            &mut client,
+            Request::Poll {
+                session_id: side_one.id.clone(),
+                after: 0.0,
+            },
+        )
+        .await
+        else {
+            panic!("poll side 1")
+        };
+        assert_eq!(polled_side_one.title, "Side generated title");
+        assert!(!polled_side_one.custom_title);
+
+        // Live manual rename on open side chat 1.
+        assert!(matches!(
+            ask(
+                &mut client,
+                Request::RenameSession {
+                    session_id: side_one.id.clone(),
+                    title: "Open side manual title".into(),
+                    provider: None,
+                },
+            )
+            .await,
+            Response::Session { session } if session.title == "Open side manual title" && session.custom_title
+        ));
+
+        // Close side chat 1 and rename it again while closed.
+        assert!(matches!(
+            ask(
+                &mut client,
+                Request::CloseAgentSession {
+                    session_id: side_one.id.clone(),
+                    only_if_idle: Some(true),
+                },
+            )
+            .await,
+            Response::Ok
+        ));
+        assert!(matches!(
+            ask(
+                &mut client,
+                Request::RenameSession {
+                    session_id: side_one.id.clone(),
+                    title: "Closed side manual title".into(),
+                    provider: None,
+                },
+            )
+            .await,
+            Response::Session { session }
+                if session.title == "Closed side manual title"
+                    && session.custom_title
+                    && session.agent_session_open == Some(false)
+        ));
+
+        // Resuming side chat 1 for another turn keeps the manual title.
+        assert!(matches!(
+            send(&mut client, &side_one.id, "side-one-second", "followup").await,
+            Response::Accepted { .. }
+        ));
+        wait(&mut client, &side_one.id, Status::Completed).await;
+        title(&mut client, &side_one.id, "Closed side manual title").await;
+
+        // Side chat 2: manual rename before first turn suppresses prompt-prefix and auto-title overwrite.
+        let side_two_id = uuid::Uuid::new_v4().to_string();
+        let Response::Session { session: side_two } = ask(
+            &mut client,
+            Request::OpenSideChat {
+                session_id: parent_id.clone(),
+                side_id: Some(side_two_id),
+            },
+        )
+        .await
+        else {
+            panic!("open side chat 2")
+        };
+        assert!(matches!(
+            ask(
+                &mut client,
+                Request::RenameSession {
+                    session_id: side_two.id.clone(),
+                    title: "Pre-turn side manual title".into(),
+                    provider: None,
+                },
+            )
+            .await,
+            Response::Session { session } if session.title == "Pre-turn side manual title" && session.custom_title
+        ));
+        assert!(matches!(
+            send(
+                &mut client,
+                &side_two.id,
+                "side-two-first",
+                "native-auto-title-side"
+            )
+            .await,
+            Response::Accepted { .. }
+        ));
+        wait(&mut client, &side_two.id, Status::Completed).await;
+        title(&mut client, &side_two.id, "Pre-turn side manual title").await;
+
+        let Response::SideChatHistory { sessions, .. } = ask(
+            &mut client,
+            Request::SideChatHistory {
+                session_id: parent_id.clone(),
+                before: None,
+            },
+        )
+        .await
+        else {
+            panic!("side chat history")
+        };
+        assert_eq!(sessions.len(), 2);
+        assert_eq!(sessions[0].title, "Pre-turn side manual title");
+        assert!(sessions[0].custom_title);
+        assert_eq!(sessions[1].title, "Closed side manual title");
+        assert!(sessions[1].custom_title);
+
+        title(&mut client, &parent_id, "Parent manual title").await;
+    }
+}

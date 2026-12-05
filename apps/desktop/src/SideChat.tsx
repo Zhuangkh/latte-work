@@ -13,7 +13,11 @@ import { DraftStore, useDraft, type Draft } from "./drafts";
 import { AnnotatedMessage, AnnotationSummary } from "./AnnotationUI";
 import { MessageActionsProvider } from "./MessageContent";
 import { useSessionMessageActions } from "./useSessionMessageActions";
-import { annotationError, type Annotation } from "./annotations";
+import {
+  annotationError,
+  userMessageContent,
+  type Annotation,
+} from "./annotations";
 import { QuestionCard } from "./QuestionCard";
 import { settledSideChatTitle } from "./SideChatHistory";
 import { TurnTranscript } from "./TurnTranscript";
@@ -36,6 +40,11 @@ import {
   setSideChatTitle,
   sideChatId,
 } from "./workspaceState";
+import {
+  publishSideChatSession,
+  sideChatRenameState,
+  subscribeSideChatSession,
+} from "./sideChatSessionSync";
 import { Button } from "./ui";
 
 const FOLLOW_THRESHOLD = 90;
@@ -123,6 +132,11 @@ class SideChatTranscriptCache {
     this.totalSize -= previous.size;
     this.entries.delete(key);
   }
+  patchSession(key: string, session: Session) {
+    const previous = this.entries.get(key);
+    if (!previous) return;
+    this.entries.set(key, { ...previous, session });
+  }
   clearHost(hostId: string, keepServerId?: string) {
     for (const [key, entry] of this.entries) {
       if (
@@ -157,16 +171,30 @@ type Selection = {
 // App lifetime and owner as the draft, without changing its admission version.
 const selections = new WeakMap<DraftStore, Map<string, Selection>>();
 const caches = new WeakMap<DraftStore, SideChatTranscriptCache>();
+const activeCaches = new Set<WeakRef<SideChatTranscriptCache>>();
 const readingPositions = new WeakMap<
   DraftStore,
   Map<string, { top: number; follow: boolean }>
 >();
+
+subscribeSideChatSession((hostId, parentId, updated) => {
+  const key = sideDraftKey(hostId, parentId, updated.id);
+  for (const ref of activeCaches) {
+    const cache = ref.deref();
+    if (!cache) {
+      activeCaches.delete(ref);
+      continue;
+    }
+    cache.patchSession(key, updated);
+  }
+});
 
 function sideCache(drafts: DraftStore) {
   let cache = caches.get(drafts);
   if (!cache) {
     cache = new SideChatTranscriptCache();
     caches.set(drafts, cache);
+    activeCaches.add(new WeakRef(cache));
   }
   return cache;
 }
@@ -196,12 +224,17 @@ function setSidePosition(
 function initialPromptPrefix(events: Event[]) {
   const firstUser = events.find((entry) => entry.event.kind === "user")?.event;
   if (firstUser?.kind !== "user") return undefined;
+  const visible = userMessageContent(firstUser.text).text;
   const line =
-    firstUser.text
+    visible
       .split(/\r?\n/)
       .map((item) => item.trim())
       .find((item) => item.length > 0 && !item.startsWith(">")) ??
-    firstUser.text.trim();
+    visible
+      .split(/\r?\n/)
+      .map((item) => item.replace(/^>+/, "").trim())
+      .find((item) => item.length > 0) ??
+    "侧边聊天";
   return [...line].slice(0, 48).join("");
 }
 
@@ -323,6 +356,7 @@ function SideChatPane({
   const [session, setSession] = useState<Session | undefined>(
     () => initial?.session,
   );
+  const [liveSynced, setLiveSynced] = useState(false);
   const [events, setEvents] = useState<Event[]>(() => initial?.events ?? []);
   const [ready, setReady] = useState(() => initial?.ready ?? false);
   const after = useRef(initial?.after ?? 0);
@@ -468,6 +502,7 @@ function SideChatPane({
       eventsRef.current = [];
       setEvents([]);
       setSession(undefined);
+      setLiveSynced(false);
       setReady(false);
       setReadError("");
     }
@@ -529,12 +564,42 @@ function SideChatPane({
   }, [awaitingBackgroundTitle, key]);
 
   useEffect(() => {
+    return subscribeSideChatSession((updatedHost, updatedParent, updated) => {
+      if (
+        updatedHost !== hostId ||
+        updatedParent !== parent.id ||
+        updated.id !== sideId
+      ) {
+        return;
+      }
+      setSession(updated);
+      setLiveSynced(true);
+      sideCache(drafts).patchSession(key, updated);
+    });
+  }, [drafts, hostId, key, parent.id, sideId]);
+
+  useEffect(() => {
     if (!candidateTitle || awaitingGeneratedTitle) return;
-    setSideChatTitle(workspaceId, sideId, candidateTitle);
+    if (!liveSynced) {
+      const existingTab = readWorkspace(workspaceId).tabs.find(
+        (tab) => tab.kind === "sideChat" && tab.id === `sideChat:${sideId}`,
+      );
+      if (existingTab?.kind === "sideChat" && existingTab.title) {
+        return;
+      }
+    }
+    setSideChatTitle(
+      workspaceId,
+      sideId,
+      candidateTitle,
+      effectiveSession?.custom_title,
+    );
     if (turnSubmitted) setTurnSubmitted(false);
   }, [
     awaitingGeneratedTitle,
     candidateTitle,
+    effectiveSession?.custom_title,
+    liveSynced,
     sideId,
     turnSubmitted,
     workspaceId,
@@ -577,6 +642,8 @@ function SideChatPane({
         await sideOperations(drafts).get(key);
         if (disposed) return;
         const confirmVersion = sideWriteConfirmationVersion(hostId, sideId);
+        const renameBefore =
+          sideChatRenameState(hostId, parent.id, sideId)?.version ?? 0;
         const page = await request(hostId, {
           method: "poll",
           session_id: sideId,
@@ -629,15 +696,25 @@ function SideChatPane({
         ) {
           clearSideWriteConfirmation(hostId, sideId, confirmVersion);
         }
-        setSession(page.session);
+        const latestRename = sideChatRenameState(hostId, parent.id, sideId);
+        const syncedSession =
+          latestRename && latestRename.version > renameBefore
+            ? {
+                ...page.session,
+                title: latestRename.session.title,
+                custom_title: latestRename.session.custom_title,
+              }
+            : page.session;
+        setSession(syncedSession);
+        setLiveSynced(true);
         setReady(nextReady);
-        if (nextReady) publishLiveStatus(page.session.status);
+        if (nextReady) publishLiveStatus(syncedSession.status);
         sideCache(drafts).set(
           key,
           {
             hostId,
             serverId: knownServerId,
-            session: page.session,
+            session: syncedSession,
             events: nextEvents,
             after: after.current,
             ready: nextReady,
@@ -646,8 +723,8 @@ function SideChatPane({
         );
         setReadError("");
         const sessionActive =
-          page.session.status === "running" ||
-          page.session.status === "waiting";
+          syncedSession.status === "running" ||
+          syncedSession.status === "waiting";
         let delay = LIVE_POLL_MS;
         if (page.has_more) {
           idleBackgroundPolls = 0;
@@ -676,6 +753,7 @@ function SideChatPane({
             setBgTitlePollExpired(false);
             setTurnSubmitted(false);
             setSession(undefined);
+            setLiveSynced(false);
             setEvents([]);
             setReady(false);
             setSideChatDraft(workspaceId, sideId, true);
@@ -801,21 +879,45 @@ function SideChatPane({
     setError("");
     const operation = Promise.resolve().then(async () => {
       try {
-        if (action.method === "send" && isDraft) {
-          // Persist that creation was attempted so reconnect can check the same ID.
-          setSideChatDraft(workspaceId, sideId, false);
-          const opened = await request(hostId, {
-            method: "open_side_chat",
-            session_id: parent.id,
-            side_id: sideId,
-          });
-          if (
-            opened.kind !== "session" ||
-            opened.session.id !== sideId ||
-            opened.session.id === parent.id ||
-            opened.session.project_id !== parent.project_id
-          )
-            throw new Error("Server 未返回独立的侧边聊天");
+        if (action.method === "send") {
+          const existingTab = readWorkspace(workspaceId).tabs.find(
+            (tab) => tab.kind === "sideChat" && tab.id === `sideChat:${sideId}`,
+          );
+          const draftCustomTitle =
+            existingTab?.kind === "sideChat" && existingTab.customTitle
+              ? existingTab.title?.trim()
+              : undefined;
+          let targetSession = effectiveSession;
+          if (isDraft) {
+            // Persist that creation was attempted so reconnect can check the same ID.
+            setSideChatDraft(workspaceId, sideId, false);
+            const opened = await request(hostId, {
+              method: "open_side_chat",
+              session_id: parent.id,
+              side_id: sideId,
+            });
+            if (
+              opened.kind !== "session" ||
+              opened.session.id !== sideId ||
+              opened.session.id === parent.id ||
+              opened.session.project_id !== parent.project_id
+            )
+              throw new Error("Server 未返回独立的侧边聊天");
+            targetSession = opened.session;
+          }
+          if (draftCustomTitle && !targetSession?.custom_title) {
+            const renamed = await request(hostId, {
+              method: "rename_session",
+              session_id: sideId,
+              title: draftCustomTitle,
+            });
+            if (renamed.kind !== "session" || renamed.session.id !== sideId)
+              throw new Error("无法保存侧边聊天名称");
+            targetSession = renamed.session;
+            setSession(renamed.session);
+            setLiveSynced(true);
+            publishSideChatSession(hostId, parent.id, renamed.session);
+          }
         }
         const response = await request(hostId, action);
         const expected =
@@ -829,6 +931,7 @@ function SideChatPane({
           throw new Error("操作结果待确认，请核对侧边聊天的记录");
         if (response.kind === "session") {
           setSession(response.session);
+          setLiveSynced(true);
           publishLiveStatus(response.session.status);
           sideCache(drafts).set(key, {
             hostId,

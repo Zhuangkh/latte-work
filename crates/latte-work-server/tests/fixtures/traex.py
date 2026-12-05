@@ -24,6 +24,8 @@ turn = None
 count = 0
 waiting = None
 title_prompt = None
+title_only = False
+title_provider = None
 deferred_steer = None
 output_lock = threading.Lock()
 
@@ -231,9 +233,26 @@ for line in sys.stdin:
             assert params['threadId'] == thread and params['excludeTurns']
         parent_thread = thread
         thread = f'side-thread-{os.getpid()}' if method == 'thread/fork' else params['threadId']
-        reply(value, {'thread': {'id': thread, 'forkedFromId': parent_thread},
+        parent_rollout = pathlib.Path(f'{parent_thread}.fixture-rollout')
+        if method == 'thread/fork' and parent_rollout.is_file():
+            pathlib.Path(f'{thread}.fixture-rollout').write_text(parent_rollout.read_text())
+        reply(value, {'thread': {'id': thread, 'forkedFromId': parent_thread, 'name': 'Inherited parent thread name'},
                       'sandbox': {'type': sandbox}, 'approvalPolicy': approval})
     elif method in ('thread/start', 'thread/resume'):
+        if params.get('ephemeral'):
+            assert params['sandbox'] == 'read-only'
+            assert params['config']['features.shell_tool'] is False
+            assert params['config']['features.plugins'] is False
+            assert params['config']['notify'] == []
+            assert params['config']['features.stable_environment_tools'] is False
+            assert params['config']['features.sleep_tool'] is False
+            assert params['environments'] == [] and params['dynamicTools'] == []
+            assert params['developerInstructions'] == ''
+            title_only = True
+            title_provider = params['modelProvider']
+            thread = 'traex-title-thread'
+            reply(value, {'thread': {'id': thread, 'ephemeral': True}, 'sandbox': {'type': 'readOnly'}})
+            continue
         if 'developerInstructions' in params:
             assert params['developerInstructions'].startswith('FIXTURE_NATIVE_DEVELOPER_INSTRUCTIONS\n\nContinue'), params['developerInstructions']
         if method == 'thread/resume':
@@ -251,13 +270,19 @@ for line in sys.stdin:
         reply(value, {'thread': saved})
     elif method == 'thread/name/generate':
         assert params == {'threadId': thread, 'requestId': 'latte-generate-title'}
+        rollout_file = pathlib.Path(f'{thread}.fixture-rollout')
+        effective_prompt = (
+            json.loads(rollout_file.read_text()).get('first_prompt', title_prompt)
+            if rollout_file.is_file()
+            else title_prompt
+        )
         with pathlib.Path('traex-title-inputs').open('a') as f:
-            f.write(json.dumps({'prompt': title_prompt}) + '\n')
-        if title_prompt == 'native-auto-title-failed':
+            f.write(json.dumps({'prompt': effective_prompt}) + '\n')
+        if effective_prompt == 'native-auto-title-failed':
             emit({'id': value['id'], 'error': {'code': -32601, 'message': 'unsupported'}})
             continue
         reply(value, {})
-        def finish_title(prompt=title_prompt):
+        def finish_title(prompt=effective_prompt):
             if prompt == 'native-auto-title-held':
                 deadline = time.monotonic() + 10
                 while not pathlib.Path('title-release').exists() and time.monotonic() < deadline:
@@ -300,11 +325,42 @@ for line in sys.stdin:
                                           'review': 'TRAE_REVIEW:' + json.dumps(params['target'], sort_keys=True, ensure_ascii=False)}})
         complete()
     elif method == 'turn/start':
+        if title_only:
+            assert params['threadId'] == thread
+            assert params['outputSchema']['required'] == ['title']
+            description = params['input'][0]['text']
+            with pathlib.Path('traex-title-inputs').open('a') as f:
+                f.write(json.dumps({'description': description, 'pid': os.getpid(), 'provider': title_provider, 'effort': params.get('effort')}) + '\n')
+            turn = 'title-turn'
+            notify('turn/started', {'turn': {'id': turn, 'status': 'inProgress'}})
+            reply(value, {'turn': {'id': turn, 'status': 'inProgress'}})
+            if 'native-auto-title-held' in description:
+                deadline = time.monotonic() + 10
+                while not pathlib.Path('title-release').exists() and time.monotonic() < deadline:
+                    time.sleep(.02)
+            if 'native-auto-title-failed' in description:
+                pathlib.Path('title-response').write_text('sent')
+                complete('failed')
+            else:
+                title = (
+                    ''
+                    if 'native-auto-title-empty' in description
+                    else 'Side generated title'
+                    if 'native-auto-title-side' in description
+                    else '修复附件拖入失败'
+                )
+                text(json.dumps({'title': title}, ensure_ascii=False))
+                pathlib.Path('title-response').write_text('sent')
+                complete()
+            continue
         count += 1
         turn = 'turn-' + str(count)
         skill_item = params['input'][0] if params['input'][0]['type'] == 'skill' else None
         prompt = params['input'][1]['text'] if skill_item else params['input'][0]['text']
         title_prompt = prompt
+        rollout_file = pathlib.Path(f'{thread}.fixture-rollout')
+        if not rollout_file.exists():
+            rollout_file.write_text(json.dumps({'first_prompt': prompt}, ensure_ascii=False))
         assert params['threadId'] == thread
         with pathlib.Path('traex-inputs').open('a') as record:
             record.write(json.dumps({'prompt': prompt, 'params': params, 'pid': os.getpid()}) + '\n')

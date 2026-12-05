@@ -4,6 +4,7 @@ import {
   cleanup,
   fireEvent,
   screen,
+  waitFor,
   within,
 } from "@testing-library/react";
 import { renderWithStatus as render } from "./test/renderWithStatus";
@@ -963,6 +964,132 @@ it("forwards active session or side-chat ID and selected repo_path when creating
     }),
   );
   setSelectedGitRepository("local", project, undefined);
+});
+
+it("renames open side-chat tabs via the header more-actions menu while keeping history click-to-open", async () => {
+  const { openSideChatTab } = await import("./workspaceState");
+  const draftId = crypto.randomUUID();
+  const savedId = crypto.randomUUID();
+  const historyId = crypto.randomUUID();
+  let historyTitle = "旧的历史侧聊标题";
+  let savedTitle = "初始首轮侧聊标题";
+
+  openSideChatTab(props.workspaceId, draftId, true);
+  openSideChatTab(props.workspaceId, savedId, false, savedTitle);
+
+  mocks.request.mockImplementation(async (_host: string, r: Request) => {
+    if (r.method === "side_chat_history") {
+      return {
+        kind: "side_chat_history",
+        next: null,
+        sessions: [
+          {
+            id: historyId,
+            project_id: project.id,
+            agent: "claude",
+            title: historyTitle,
+            created_at: 1,
+            status: "completed",
+            custom_title: false,
+            title_requested: true,
+          },
+        ],
+      };
+    }
+    if (r.method === "rename_session") {
+      if (r.session_id === savedId) savedTitle = r.title.trim();
+      if (r.session_id === historyId) historyTitle = r.title.trim();
+      return {
+        kind: "session",
+        session: {
+          id: r.session_id,
+          project_id: project.id,
+          agent: "claude",
+          title: r.title.trim(),
+          created_at: 1,
+          status: "completed",
+          custom_title: true,
+          title_requested: true,
+          pinned_at: null,
+          unread: false,
+          archived: false,
+          native_id: "side-native",
+          model: null,
+          effort: null,
+          permission_mode: "inherit",
+        },
+      };
+    }
+    return { kind: "ok" };
+  });
+
+  render(<Workspace {...props} sessionId="parent" canOpenSideChat />);
+
+  // 1. Rename active persisted side-chat tab via the header `...` menu.
+  fireEvent.click(screen.getByRole("button", { name: "侧边聊天操作" }));
+  fireEvent.click(await screen.findByRole("menuitem", { name: "重命名" }));
+  const input = await screen.findByLabelText("会话名称");
+  fireEvent.change(input, { target: { value: "手动重命名的活跃侧聊" } });
+  fireEvent.click(screen.getByRole("button", { name: "保存" }));
+  await waitFor(() =>
+    expect(
+      screen.getByRole("tab", { name: "手动重命名的活跃侧聊" }),
+    ).toBeTruthy(),
+  );
+  expect(mocks.request).toHaveBeenCalledWith("local", {
+    method: "rename_session",
+    session_id: savedId,
+    title: "手动重命名的活跃侧聊",
+  });
+
+  // 2. Switch to draft side-chat tab and rename via `...` menu without creating a server session prematurely.
+  mocks.request.mockClear();
+  fireEvent.click(screen.getByRole("tab", { name: "侧边聊天 1" }));
+  fireEvent.click(screen.getByRole("button", { name: "侧边聊天操作" }));
+  fireEvent.click(await screen.findByRole("menuitem", { name: "重命名" }));
+  const draftInput = await screen.findByLabelText("会话名称");
+  fireEvent.change(draftInput, { target: { value: "草稿侧聊自定义标题" } });
+  fireEvent.click(screen.getByRole("button", { name: "保存" }));
+  await waitFor(() =>
+    expect(
+      screen.getByRole("tab", { name: "草稿侧聊自定义标题" }),
+    ).toBeTruthy(),
+  );
+  expect(mocks.request).not.toHaveBeenCalled();
+  expect(readWorkspace(props.workspaceId).tabs[0]).toMatchObject({
+    kind: "sideChat",
+    draft: true,
+    title: "草稿侧聊自定义标题",
+    customTitle: true,
+  });
+
+  // 3. History list only opens the selected side chat into a tab; rename then goes through the header `...` menu.
+  fireEvent.click(screen.getByRole("button", { name: "历史" }));
+  const historyRow = await screen.findByRole("button", {
+    name: /旧的历史侧聊标题/,
+  });
+  fireEvent.contextMenu(historyRow);
+  expect(screen.queryByRole("menuitem", { name: "重命名" })).toBeNull();
+  fireEvent.click(historyRow);
+  expect(screen.getByRole("tab", { name: "旧的历史侧聊标题" })).toBeTruthy();
+
+  fireEvent.click(screen.getByRole("button", { name: "侧边聊天操作" }));
+  fireEvent.click(await screen.findByRole("menuitem", { name: "重命名" }));
+  const historyInput = await screen.findByLabelText("会话名称");
+  fireEvent.change(historyInput, {
+    target: { value: "打开后重命名的历史侧聊" },
+  });
+  fireEvent.click(screen.getByRole("button", { name: "保存" }));
+  await waitFor(() =>
+    expect(
+      screen.getByRole("tab", { name: "打开后重命名的历史侧聊" }),
+    ).toBeTruthy(),
+  );
+  expect(mocks.request).toHaveBeenCalledWith("local", {
+    method: "rename_session",
+    session_id: historyId,
+    title: "打开后重命名的历史侧聊",
+  });
 });
 
 it("preserves open tabs across inactive and unanswered conversations until explicitly closed", async () => {

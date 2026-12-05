@@ -72,7 +72,21 @@ elif resume_id:
 project_store=pathlib.Path(os.environ['CLAUDE_CONFIG_DIR'])/'projects'/re.sub(r'[^a-zA-Z0-9]','-',os.path.realpath(os.getcwd()))
 store=project_store/(native_id+'.jsonl')
 if '--fork-session' in sys.argv or (resume_id and side_process):
-    assert (project_store/(resume_id+'.jsonl')).is_file()
+    parent_store=project_store/(resume_id+'.jsonl')
+    assert parent_store.is_file()
+    if '--fork-session' in sys.argv and '--no-session-persistence' not in sys.argv and not store.exists():
+        # Real Claude `--fork-session` copies the parent transcript and rewrites
+        # `sessionId` on every record (including `ai-title` and `custom-title`).
+        store.parent.mkdir(parents=True,exist_ok=True)
+        rewritten=[]
+        for raw_line in parent_store.read_text().splitlines():
+            if not raw_line.strip():
+                continue
+            entry=json.loads(raw_line)
+            if isinstance(entry,dict) and 'sessionId' in entry:
+                entry['sessionId']=native_id
+            rewritten.append(json.dumps(entry))
+        store.write_text('\n'.join(rewritten)+('\n' if rewritten else ''))
 readonly='--safe-mode' in sys.argv
 if resume_id and '--fork-session' not in sys.argv and side_process and not readonly and pathlib.Path('side-resume-hook-enabled').exists():
     # Model a SessionStart resume hook: initialization can write without a prompt.
@@ -83,7 +97,22 @@ if readonly:
     assert '--permission-mode=plan' in sys.argv
     assert json.loads(pathlib.Path(sys.argv[sys.argv.index('--settings')+1]).read_text())['disableAllHooks']
 name=next((arg.split('=',1)[1] for arg in sys.argv if arg.startswith('--name=')),None)
+persisted_ai_title=None
+persisted_custom_title=None
+if '--no-session-persistence' not in sys.argv and store.is_file():
+    for raw_line in store.read_text().splitlines():
+        if not raw_line.strip():
+            continue
+        entry=json.loads(raw_line)
+        if entry.get('type')=='ai-title' and entry.get('aiTitle'):
+            persisted_ai_title=entry['aiTitle']
+        elif entry.get('type')=='custom-title' and entry.get('customTitle'):
+            persisted_custom_title=entry['customTitle']
+if name is None and persisted_custom_title:
+    name=persisted_custom_title
 def metadata(value):
+    if '--no-session-persistence' in sys.argv:
+        return
     store.parent.mkdir(parents=True,exist_ok=True)
     with store.open('a') as f:f.write(json.dumps(value)+'\n')
 turns=0
@@ -139,6 +168,8 @@ for line in sys.stdin:
                 sys.exit(1)
             break
         if value['request']['subtype']=='generate_session_title':
+            if side_process:
+                assert value['request'].get('persist') is False
             description=value['request']['description'].split('\n\nAssistant reply:', 1)[0]
             if description.startswith('native-auto-title'):
                 pathlib.Path('fixture-title-context').write_text(value['request']['description'])
@@ -208,6 +239,10 @@ for line in sys.stdin:
             continue
         if '--no-session-persistence' not in sys.argv and not side_process:
             with open('fixture-agent-pid','w') as f:f.write(str(os.getpid()))
+        if '--fork-session' in sys.argv and persisted_custom_title:
+            # Real Claude `--fork-session` replays the inherited `custom-title`
+            # as a `session_title_changed` system frame under the child ID.
+            emit({'type':'system','subtype':'session_title_changed','title':persisted_custom_title,'session_id':native_id})
         discovered_commands=[{'name':'compact','description':'Compact history','argumentHint':'[instructions]','builtin':True},{'name':'project:check','description':os.path.basename(os.getcwd()),'argumentHint':'<target>'},{'name':'agents','description':'Native child agents','argumentHint':'','builtin':True}]
         for skills_dir in [pathlib.Path(os.environ['CLAUDE_CONFIG_DIR'])/'skills', pathlib.Path(os.getcwd())/'.claude'/'skills']:
             if skills_dir.is_dir():
@@ -221,6 +256,7 @@ for line in sys.stdin:
         resumed=resumed or turns>0
         turns+=1
         metadata({'type':'user','message':{'content':text},'sessionId':native_id})
+        if persisted_ai_title: metadata({'type':'ai-title','aiTitle':persisted_ai_title,'sessionId':native_id})
         if name: metadata({'type':'custom-title','customTitle':name,'sessionId':native_id})
         emit({'type':'system','subtype':'init','session_id':native_id,'tools':['Read','Glob','Grep','Skill'] if readonly else [],'mcp_servers':[]})
         if text=='model-skill-call':

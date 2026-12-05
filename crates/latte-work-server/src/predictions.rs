@@ -66,7 +66,7 @@ fn bounded(text: &str, bytes: usize, tail: bool) -> String {
         text[..boundary].into()
     }
 }
-fn visible_prompt(prompt: &str) -> &str {
+pub(crate) fn visible_prompt(prompt: &str) -> &str {
     // App manifests are not user prose; never read their referenced files.
     let markers = [
         "<latte-work",

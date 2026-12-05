@@ -154,6 +154,7 @@ fn isolated_config(effective: &Value) -> Result<Value> {
 }
 
 pub(crate) fn start_generate(
+    agent: &str,
     session_id: &str,
     binary: &str,
     cwd: &str,
@@ -161,7 +162,8 @@ pub(crate) fn start_generate(
     description: &str,
     native_provider: Option<&NativeProvider>,
 ) -> Result<JobHandle<String>> {
-    let (binary, cwd, config, description, native_provider) = (
+    let (agent, binary, cwd, config, description, native_provider) = (
+        agent.to_owned(),
         binary.to_owned(),
         cwd.to_owned(),
         config.clone(),
@@ -169,7 +171,7 @@ pub(crate) fn start_generate(
         native_provider.cloned(),
     );
     codex_jobs::registry().start(JobScope::session(session_id), JobKind::Title, move |owner| Box::pin(async move {
-        let result = structured(owner, &binary, &cwd, &config, &description, native_provider.as_ref(), INSTRUCTIONS,
+        let result = structured(owner, &agent, &binary, &cwd, &config, &description, native_provider.as_ref(), INSTRUCTIONS,
             json!({"type":"object","properties":{"title":{"type":"string"}},"required":["title"],"additionalProperties":false})).await?;
         super::titles::valid(result["title"].as_str().unwrap_or_default()).map(str::to_owned).context("标题摘要无效")
     }))
@@ -198,6 +200,7 @@ pub(crate) fn start_predict(
                 crate::predictions::validate(
                     structured(
                         owner,
+                        "codex",
                         &binary,
                         &cwd,
                         &config,
@@ -216,6 +219,7 @@ pub(crate) fn start_predict(
 #[allow(clippy::too_many_arguments)]
 async fn structured(
     owner: &mut ChildOwner,
+    agent: &str,
     binary: &str,
     cwd: &str,
     config: &LaunchConfig,
@@ -230,7 +234,11 @@ async fn structured(
     command.envs(&config.environment.0);
     let provider_id = format!("latte-title-{}", uuid::Uuid::new_v4());
     if let Some(provider) = &config.provider {
-        super::codex::configure_provider(&mut command, provider, &provider_id)?;
+        if agent == "traex" {
+            super::traex::provider::configure(&mut command, provider, &provider_id)?;
+        } else {
+            super::codex::configure_provider(&mut command, provider, &provider_id)?;
+        }
     }
     command
         .stdin(Stdio::piped())
@@ -250,12 +258,23 @@ async fn structured(
         wire.rpc("title-init", "initialize", json!({"clientInfo":{"name":"latte-work","version":"0.1.0"},"capabilities":{"experimentalApi":true}})).await?;
         wire.send(json!({"method":"initialized"})).await?;
         let effective = wire.rpc("title-config", "config/read", json!({"cwd":cwd,"includeLayers":false})).await?;
-        let isolated = isolated_config(&effective["config"])?;
+        let mut isolated = isolated_config(&effective["config"])?;
+        if agent == "traex"
+            && let Some(selection) = &config.traex_model
+        {
+            isolated["model_backend_variant"] = json!(selection.backend_variant);
+        }
         let provider = if config.provider.is_some() { provider_id.as_str() } else {
             native_provider.context("缺少首轮原生 Provider 配置快照")?.verify(&effective["config"])?
         };
         let custom_profile = effective["config"]["default_permissions"].as_str().filter(|s| !s.starts_with(':'));
-        let mut params = json!({"cwd":cwd,"model":config.model,"modelProvider":provider,
+        let model = config
+            .traex_model
+            .as_ref()
+            .filter(|_| agent == "traex")
+            .map(|m| &m.model)
+            .or(config.model.as_ref());
+        let mut params = json!({"cwd":cwd,"model":model,"modelProvider":provider,
             "ephemeral":true,"runtimeWorkspaceRoots":[],"environments":[],"dynamicTools":[],"selectedCapabilityRoots":[],
             "config":isolated,"baseInstructions":instructions,"developerInstructions":""});
         if let Some(profile) = custom_profile { params["permissions"] = json!(profile); }
@@ -271,7 +290,7 @@ async fn structured(
             "outputSchema":schema
         }})).await?;
         let mut turn: Option<String> = None;
-        let mut response = None;
+        let mut response: Option<String> = None;
         // A completed notification may precede the turn/start RPC response.
         // The wire's total byte/message bounds also bound this short buffer.
         let mut early = std::collections::VecDeque::new();
@@ -303,7 +322,13 @@ async fn structured(
             } else if message["method"] == "turn/completed" && turn.is_some()
                 && params["turn"]["id"].as_str() == turn.as_deref() {
                 if params["turn"]["status"] != "completed" { bail!("标题摘要未完成"); }
-                return Ok(serde_json::from_str(response.as_deref().context("结构化摘要为空")?)?);
+                let raw = response.as_deref().context("结构化摘要为空")?.trim();
+                let fenced = raw
+                    .strip_prefix("```")
+                    .and_then(|rest| rest.split_once('\n').map(|(_, body)| body))
+                    .and_then(|body| body.rsplit_once("```").map(|(json_body, _)| json_body.trim()));
+                return Ok(serde_json::from_str(raw)
+                    .or_else(|err| fenced.map_or(Err(err), serde_json::from_str))?);
             } else if params["turnId"].as_str() == turn.as_deref() && turn.is_some()
                 && matches!(message["method"].as_str(), Some("item/started" | "item/completed")) {
                 match params["item"]["type"].as_str() {
