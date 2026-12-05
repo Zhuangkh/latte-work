@@ -3,8 +3,8 @@
   "mode": "system",
   "light": {
     "accent": "#2B5CD9",
-    "background": "#FFFFFF",
-    "foreground": "#0F0F0F",
+    "background": "#F8F7F4",
+    "foreground": "#181816",
     "contrast": 50,
     "translucentSidebar": false,
     "uiFont": "system",
@@ -16,8 +16,8 @@
   },
   "dark": {
     "accent": "#7CA6F2",
-    "background": "#121212",
-    "foreground": "#F2F2F2",
+    "background": "#161514",
+    "foreground": "#F2F0EC",
     "contrast": 50,
     "translucentSidebar": false,
     "uiFont": "system",

@@ -44,22 +44,128 @@ export const presets: Record<
   Record<string, Pick<ThemeConfig, "accent" | "background" | "foreground">>
 > = {
   dark: {
-    Latte: { accent: "#7CA6F2", background: "#121212", foreground: "#F2F2F2" },
+    Continue: {
+      accent: "#7CA6F2",
+      background: "#161514",
+      foreground: "#F2F0EC",
+    },
     Material: {
       accent: "#82AAFF",
       background: "#1E272C",
       foreground: "#F5F7FA",
     },
-    Graphite: {
-      accent: "#B9A3FF",
-      background: "#202024",
-      foreground: "#ECECF0",
+    GitHub: {
+      accent: "#58A6FF",
+      background: "#0D1117",
+      foreground: "#E6EDF3",
+    },
+    One: {
+      accent: "#61AFEF",
+      background: "#21252B",
+      foreground: "#E6EAF2",
+    },
+    "Tokyo Night": {
+      accent: "#7AA2F7",
+      background: "#1A1B26",
+      foreground: "#E1E7FA",
+    },
+    Catppuccin: {
+      accent: "#CBA6F7",
+      background: "#1E1E2E",
+      foreground: "#E6E9F8",
+    },
+    Nord: {
+      accent: "#88C0D0",
+      background: "#242933",
+      foreground: "#ECEFF4",
+    },
+    "Rosé Pine": {
+      accent: "#EBBCBA",
+      background: "#191724",
+      foreground: "#E6E4F5",
+    },
+    Ayu: {
+      accent: "#FFAD66",
+      background: "#131721",
+      foreground: "#E6E1CF",
+    },
+    Solarized: {
+      accent: "#55B2F5",
+      background: "#002B36",
+      foreground: "#EEE8D5",
+    },
+    Everforest: {
+      accent: "#A7C080",
+      background: "#232A2E",
+      foreground: "#EAE4CA",
+    },
+    Gruvbox: {
+      accent: "#FABD2F",
+      background: "#1D2021",
+      foreground: "#EBDBB2",
     },
   },
   light: {
-    Latte: { accent: "#2B5CD9", background: "#FFFFFF", foreground: "#0F0F0F" },
-    Paper: { accent: "#806044", background: "#FAF7F2", foreground: "#2C2824" },
-    Mint: { accent: "#247564", background: "#F4F8F6", foreground: "#1D312B" },
+    Continue: {
+      accent: "#2B5CD9",
+      background: "#F8F7F4",
+      foreground: "#181816",
+    },
+    Material: {
+      accent: "#2962FF",
+      background: "#F7F9FB",
+      foreground: "#263238",
+    },
+    GitHub: {
+      accent: "#0969DA",
+      background: "#F6F8FA",
+      foreground: "#1F2328",
+    },
+    One: {
+      accent: "#2F6FEB",
+      background: "#FAFAFA",
+      foreground: "#23272E",
+    },
+    "Tokyo Night": {
+      accent: "#2B6CB0",
+      background: "#F2F4F8",
+      foreground: "#1F2335",
+    },
+    Catppuccin: {
+      accent: "#5C6BC0",
+      background: "#EFF1F5",
+      foreground: "#1E2030",
+    },
+    Nord: {
+      accent: "#4C6A92",
+      background: "#ECEFF4",
+      foreground: "#2E3440",
+    },
+    "Rosé Pine": {
+      accent: "#A84A67",
+      background: "#FAF4ED",
+      foreground: "#26233A",
+    },
+    Ayu: {
+      accent: "#B35000",
+      background: "#FCFCFD",
+      foreground: "#24292F",
+    },
+    Solarized: {
+      accent: "#1E70B8",
+      background: "#FDF6E3",
+      foreground: "#073642",
+    },
+    Everforest: {
+      accent: "#357A24",
+      background: "#FAF6E8",
+      foreground: "#2D353B",
+    },
+    Gruvbox: {
+      accent: "#AF3A03",
+      background: "#FBF1C7",
+      foreground: "#282828",
+    },
   },
 };
 
@@ -71,11 +177,13 @@ const LEGACY_LATTE_DEFAULTS: Record<
     { accent: "#F2F2F2", background: "#181818", foreground: "#F2F2F2" },
     { accent: "#E0A458", background: "#161616", foreground: "#F0F0F0" },
     { accent: "#E5A454", background: "#121212", foreground: "#F2F2F2" },
+    { accent: "#7CA6F2", background: "#121212", foreground: "#F2F2F2" },
   ],
   light: [
     { accent: "#2563EB", background: "#FFFFFF", foreground: "#181818" },
     { accent: "#A66022", background: "#FFFFFF", foreground: "#111111" },
     { accent: "#A66022", background: "#FFFFFF", foreground: "#0F0F0F" },
+    { accent: "#2B5CD9", background: "#FFFFFF", foreground: "#0F0F0F" },
   ],
 };
 
@@ -89,7 +197,7 @@ function migrateLegacyDefaultTheme(
       theme.background === legacy.background &&
       theme.foreground === legacy.foreground,
   );
-  return isLegacyDefault ? { ...theme, ...presets[kind].Latte } : theme;
+  return isLegacyDefault ? { ...theme, ...presets[kind].Continue } : theme;
 }
 
 export function migrateLegacyAppearance(
@@ -118,7 +226,7 @@ export function migrateLegacyAppearance(
 }
 export function defaultTheme(kind: ThemeKind): ThemeConfig {
   return {
-    ...presets[kind].Latte,
+    ...presets[kind].Continue,
     contrast: 50,
     translucentSidebar: false,
     uiFont: "system",
@@ -433,17 +541,23 @@ export function themeTokens(theme: ThemeConfig): Record<string, string> {
   const surface = dark
     ? shiftLightness(bg, 0.026 * scale, 0.72)
     : shiftLightness(bg, -0.012 * scale, 0.85);
-  const card = dark ? shiftLightness(bg, 0.026 * scale, 0.72) : bg;
-  const elevated = dark ? shiftLightness(bg, 0.044 * scale, 0.72) : bg;
+  const card = dark
+    ? shiftLightness(bg, 0.026 * scale, 0.72)
+    : shiftLightness(bg, 0.032 * scale, 0.15);
+  const elevated = dark
+    ? shiftLightness(bg, 0.044 * scale, 0.72)
+    : shiftLightness(bg, 0.036 * scale, 0.12);
   const input = dark
     ? shiftLightness(bg, -0.014 * scale, 0.88)
     : shiftLightness(bg, -0.018 * scale, 0.88);
-  const composer = dark ? shiftLightness(bg, 0.032 * scale, 0.72) : bg;
-  const controlBg = dark ? fg + "0a" : bg;
+  const composer = dark
+    ? shiftLightness(bg, 0.032 * scale, 0.72)
+    : shiftLightness(bg, 0.034 * scale, 0.12);
+  const controlBg = dark ? fg + "0a" : shiftLightness(bg, 0.032 * scale, 0.15);
 
   const surfaces = [bg, sidebarBase, surface, card, elevated, input, composer];
   const textSecondary = ensureContrast(
-    step(dark ? 0.72 : 0.68),
+    step(dark ? 0.72 : 0.74),
     surfaces,
     fg,
     6.2,
@@ -484,6 +598,26 @@ export function themeTokens(theme: ThemeConfig): Record<string, string> {
   const btnElevatedHover = dark
     ? shiftLightness(bg, 0.088 * scale, 0.72)
     : shiftLightness(bg, -0.024 * scale, 0.85);
+  const brandSoftAlpha = dark ? 0x24 / 255 : 0x1c / 255;
+  const accentRgb = rgb(accent);
+  const brandSoftSurfaces = [bg, sidebarBase, surface, card, elevated].map(
+    (s) => {
+      const baseRgb = rgb(s);
+      const r = Math.round(
+        baseRgb[0] * (1 - brandSoftAlpha) + accentRgb[0] * brandSoftAlpha,
+      );
+      const g = Math.round(
+        baseRgb[1] * (1 - brandSoftAlpha) + accentRgb[1] * brandSoftAlpha,
+      );
+      const b = Math.round(
+        baseRgb[2] * (1 - brandSoftAlpha) + accentRgb[2] * brandSoftAlpha,
+      );
+      return (
+        "#" + [r, g, b].map((v) => v.toString(16).padStart(2, "0")).join("")
+      );
+    },
+  );
+  const brandText = ensureContrast(accent, brandSoftSurfaces, fg, 4.65);
 
   return {
     "--color-shell": shell,
@@ -519,6 +653,7 @@ export function themeTokens(theme: ThemeConfig): Record<string, string> {
         : "#121212",
     "--color-brand": accent,
     "--color-brand-soft": accent + (dark ? "24" : "1c"),
+    "--color-brand-text": brandText,
     "--color-action": action,
     "--color-action-hover": actionHover,
     "--color-on-action":

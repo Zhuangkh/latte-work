@@ -66,6 +66,8 @@ import {
 } from "./InlineReferenceInput";
 import { ComposerRichInput } from "./ComposerRichInput";
 import { Badge } from "./ui";
+import { ComposerWinterDecor } from "./WelcomeSnow";
+import type { WelcomeEffect } from "./welcomeSnowStore";
 import {
   hasRichComposerMarkdown,
   smartPasteTransform,
@@ -113,6 +115,10 @@ interface Props {
   prediction?: ComposerPrediction | null;
   predictionBlocked?: boolean;
   onDismissPrediction?: (id: string) => void;
+  welcomeEffect?: WelcomeEffect;
+  winterDecor?: boolean;
+  runningStream?: boolean;
+  winterInstantExit?: boolean;
   skillCreator?: boolean;
   onRemoveSkillCreator?: () => void;
   focusRequest?: number;
@@ -1474,6 +1480,15 @@ export function Composer(props: Props) {
       }}
       onDrop={dropFiles}
     >
+      {(props.winterDecor !== undefined ||
+        props.runningStream !== undefined) && (
+        <ComposerWinterDecor
+          effect={props.welcomeEffect}
+          active={!!props.winterDecor && !menu && !dragging}
+          runningStream={!!props.runningStream && !menu && !dragging}
+          instantExit={props.winterInstantExit}
+        />
+      )}
       <input
         type="file"
         multiple

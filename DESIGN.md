@@ -93,7 +93,7 @@ import {
 | `ui/Form.tsx` | `Field`, `TextInput`, `InputGroup`, `TextArea`, `SearchInput`, `Switch`, `Checkbox`, `Slider`, `ColorField`, `ChoiceGroup` | Size-locked inputs (`lg:36`, `md:32`, `sm:28`), input + trailing button groups, monospace ENV/code textareas, clearable search inputs, accessible `role="switch"` toggles, optical `Checkbox`, tabular range sliders, `#RRGGBB` color fields, and `role="radiogroup"` choice pills/cards. |
 | `ui/Surface.tsx` | `Card`, `CardHeader`, `CardFooter`, `CardList`, `Disclosure`, `Well`, `FloatingPill` | `10px` optical cards, dirty-state save footers, `1px` hairline-divided grouped record lists (`CardList`), `<details>` accordions (`Disclosure`), recessed `8px` slots (`Well`), and `28px` elevated floating pills (`FloatingPill`). |
 | `ui/ListRow.tsx` | `ItemRow`, `SettingRow`, `NavRow` | Compact `48–54px` structured record rows (`ItemRow` for Agents, Archived Chats, SSH hosts, Providers), two-column preference rows (`SettingRow`, provides `ControlSizeContext` `"md"`), and matte borderless 2-axis sidebar/nav rows (`NavRow`). |
-| `ui/Segmented.tsx` | `Segmented` | Mode switchers (`Unified / Split`, `源码 / 预览`, `浅色主题 / 深色主题`) with `10px` recessed track and `8px` elevated active thumb (`default:28px` or `md:32px`). |
+| `ui/Segmented.tsx` | `Segmented` | Mode switchers (`Unified / Split`, `源码 / 预览`) with `10px` recessed track and `8px` elevated active thumb (`default:28px` or `md:32px`). |
 | `ui/Tabs.tsx` | `Tabs` | Category tab strips (`variant="pill" \| "underline"`, `role="tablist"` with roving arrow-key focus and tabular item counts, e.g. Skills scope tabs). |
 | `ui/Table.tsx` | `DataTable` | `10px` framed compact data tables with muted headers, `1px` hairline dividers, and tabular numerals (e.g. Provider model catalog). |
 | `ui/Overlay.tsx` | `Popover`, `MenuTitle`, `MenuRow`, `MenuSeparator`, `Dialog` | Viewport-clamped `10px` elevated menus and standardized `14px` modal dialogs (`sm:380`, `md:480`, `lg:600`) atop `Modal.tsx`'s nested `inert` focus containment stack. |
@@ -317,7 +317,7 @@ To keep every page visually calm, dense, and cohesive:
    `1px` `--color-border-subtle` hairlines, with summary `<Badge>`s and `size="sm"`
    subtle or ghost action buttons on the right.
 3. **Preference Rows & Global Switcher Rules (`SettingRow` / `Select` / `Segmented`)**:
-   - **Static 2–4 view modes** (`浅色主题 | 深色主题`, `Unified | Split`, `源码 | 预览`):
+   - **Static 2–4 view modes** (`Unified | Split`, `源码 | 预览`):
      use `<Segmented>`.
    - **Dynamic entity scopes** (`运行主机`, `技能所在主机`, `所有项目`): place
      `<Select size="md">` with a leading icon in `.settings-pane-actions` or
@@ -334,27 +334,35 @@ To keep every page visually calm, dense, and cohesive:
 
 ## 5. Perceptual OKLCH Palette, Optical Surfaces & Signals
 
-- **OKLCH Derivation, Pure Achromatic Base & Glacier Slate Blue Point Accent (`appearance.ts`)**:
-  - **Built-in Presets**:
-    - Dark: `Latte` (deep obsidian `#121212` canvas / `#0D0D0D` shell, `#F2F2F2`
-      chalk ink, `#7CA6F2` Glacier Slate Blue point accent — cleanly decoupled
-      from semantic warning amber `#E8B658`), `Material` (`#1E272C`), `Graphite`
-      (`#202024`) with damped surface/border chroma so tinted dark themes stay
-      crisp rather than muddy.
-    - Light: `Latte` (pure paper `#FFFFFF` canvas / `#F8F8F8` shell, `#0F0F0F`
-      jet ink, `#2B5CD9` deep slate-blue point accent), `Paper` (`#FAF7F2`),
-      `Mint` (`#F4F8F6`).
+- **OKLCH Derivation, Warm Obsidian / Warm Alabaster Base & Glacier Slate Blue Point Accent (`appearance.ts`)**:
+  - **12 Symmetric Built-in Presets (`Continue`, `Material`, `GitHub`, `One`, `Tokyo Night`, `Catppuccin`, `Nord`, `Rosé Pine`, `Ayu`, `Solarized`, `Everforest`, `Gruvbox`)**:
+    - Every preset name is paired 1:1 across Dark and Light modes:
+      - Dark: `Continue` (default Warm Obsidian `#161514` canvas / `#100F0E`
+        shell, `#F2F0EC` warm alabaster ink, `#7CA6F2` Glacier Slate Blue point
+        accent — cleanly decoupled from semantic warning amber `#E8B658`),
+        `Material` (`#1E272C`), `GitHub` (`#0D1117`), `One` (`#21252B`),
+        `Tokyo Night` (`#1A1B26`), `Catppuccin` (`#1E1E2E`), `Nord` (`#242933`),
+        `Rosé Pine` (`#191724`), `Ayu` (`#131721`), `Solarized` (`#002B36`),
+        `Everforest` (`#232A2E`), and `Gruvbox` (`#1D2021`) with damped
+        surface/border chroma so tinted dark themes stay crisp rather than muddy.
+      - Light: `Continue` (default Warm Alabaster `#F8F7F4` canvas / `#EFEEE9`
+        shell with elevated `#FFFFFF` cards & composer, `#181816` warm charcoal
+        ink, `#2B5CD9` deep slate-blue point accent), `Material` (`#F7F9FB`),
+        `GitHub` (`#F6F8FA`), `One` (`#FAFAFA`), `Tokyo Night` (`#F2F4F8`),
+        `Catppuccin` (`#EFF1F5`), `Nord` (`#ECEFF4`), `Rosé Pine` (`#FAF4ED`),
+        `Ayu` (`#FCFCFD`), `Solarized` (`#FDF6E3`), `Everforest` (`#FAF6E8`),
+        and `Gruvbox` (`#FBF1C7`).
     - **Legacy Default Migration**: `readAppearance()` seamlessly upgrades
-      untouched legacy `Latte` color triples in `localStorage` to the current
-      `Latte` preset while preserving custom palettes, contrast, vibrancy, and
+      untouched legacy default color triples in `localStorage` to the current
+      `Continue` preset while preserving custom palettes, contrast, vibrancy, and
       font preferences.
   - **4-Step Editorial Luminosity Ladder**: Interpolates in OKLab/OKLCH while
     preserving clear figure-ground contrast (`> 6.5:1` contrast drop between
     primary and secondary ink) and WCAG AA `>= 4.5:1` legibility for all
     primary, secondary, and muted UI text across all seven surface planes
     (`canvas`, `sidebar`, `surface`, `card`, `elevated`, `input`, `composer`):
-    1. `--color-text`: High-polarity primary ink (`#F2F2F2` `16.7:1` dark /
-       `#0F0F0F` `19.2:1` light).
+    1. `--color-text`: High-polarity primary ink (`#F2F0EC` `16.2:1` dark /
+       `#181816` `16.8:1` light).
     2. `--color-text-secondary`: Calm reading support (`>= 6.2:1` across all
        surfaces; `#B5B5B5` `~9.7:1` dark / `#4E4E4E` `~8.3:1` light).
     3. `--color-text-muted`: Quiet metadata, timestamps, step counts, and
@@ -370,16 +378,60 @@ To keep every page visually calm, dense, and cohesive:
     optical bloom) + `caret-color`,
     active sidebar session/nav capsule (`2.5px × 14px`), selected project folder
     icon, `TurnNavigator` `aria-current="location"` bar, `BrandLogo` working
-    pupil glint, and the Welcome empty-state ambient spotlight. Because default
+    pupil glint, and the Welcome empty-state ambient spotlight + built-in
+    atmospheric effects (`WelcomeSnow.tsx`, `welcomeSnowStore.ts`). Because default
     Glacier Slate Blue (`#7CA6F2` / `#2B5CD9`) is decoupled from warning amber
     (`--color-warning` `#E8B658`), the focused Composer remains unmistakable
     without colliding with elevated permission warnings.
-  - **Light-Mode White-on-White & Ink Polarity**: In light themes, `StageIsland`,
-    `Card`, `CardList`, `Disclosure`, `Composer`, and form controls
-    (`--color-control-bg`) remain crisp canvas white (`#FFFFFF` in default light)
-    separated purely by `1px` `--color-border-subtle` / `--color-border`
-    hairlines (`#F0F0F0` / `#E6E6E6`) and pure achromatic diffusion shadows,
-    paired with solid `#0F0F0F` primary commit CTAs (`--color-action`).
+  - **Ambient Motion & Task Lifecycle Atmosphere (`WelcomeSnowStage` & `ComposerWinterDecor`)**:
+    - `.welcome-ambient-spotlight` renders a smooth multi-stop radial spotlight
+      derived from `--color-primary` strictly on unsaved blank New Task stages
+      (`!session && !preparingHistory && events.length === 0`), paired with subtle
+      overlay noise dithering to prevent 8-bit gradient banding on dark displays.
+      Switching to any existing session (`Boolean(session)` or `preparingHistory`)
+      disables the spotlight and effect layers with `transition: none` on Frame 0
+      so uncached history loads maintain a uniform `--color-canvas` background
+      with zero gradient flash before messages render.
+    - **Dual-Control Preference (`latte-work.ambient-motion.v2`)**: **Settings →
+      Appearance** separates a global **Interface Motion** (`界面动效`) master
+      `<Switch>` from an **Effect Style** (`动效风格`) `<Select>` (`自适应`
+      adaptive day/night & polarity resolver plus `雾凇飘雪`, `细雨落檐`,
+      `静谧极光`, `浮光微萤`, `深夜星轨`, `落樱微风`). Toggling the master
+      switch off (or clicking the blank welcome stage's top-right `隐藏动效 ×`
+      `<FloatingPill>`) disables every ambient effect across the workspace while
+      preserving the remembered style for later re-enablement.
+    - When enabled, blank New Task stages render a `30fps`-capped,
+      theme-adaptive `<canvas>` effect confined to a central spotlight envelope
+      (attenuated behind `.welcome h1` for crisp text legibility and harmonized
+      with `.composer`), paired with `.composer-snow-crest` +
+      `.composer-frost-clip` for `rime-snow` or `.composer-effect-sheen` for the
+      other five styles (softening on `.composer:focus-within` and suppressed
+      whenever autocomplete menus, drag overlays, approvals, or questions open).
+      Submitting the first prompt smoothly fades out the welcome layer (`560ms`)
+      and cancels `requestAnimationFrame` completely (`0%` idle CPU/GPU during
+      active coding sessions, and paused immediately when `settingsOpen`,
+      `document.hidden`, `preparingHistory`, or `prefers-reduced-motion: reduce`
+      is active).
+    - **Task Lifecycle & Focus Motion** (pure GPU-composited CSS, all gated on
+      `data-ambient-motion="on"` and disabled under `prefers-reduced-motion`):
+      - Active running sessions render a subtle `1.5px` style-matched top-edge
+        stream (`.composer-running-stream`) along `.composer`.
+      - Pending approval and question cards gently pulse (`3.6s`) to catch
+        peripheral attention without jarring flashes.
+      - Long-running tasks (`>= 15s`) emit a single `880ms` emerald-primary
+        completion glint (`.conversation-completion-glint`) along the top edge
+        when transitioning to `completed`.
+      - Collapsing the sidebar into Focus Mode reveals a serene static top-edge
+        ambient wash (`.conversation-focus-ambient`) on active conversations.
+  - **Light-Mode 3-Tier Paper Elevation & Ink Polarity**: In light themes, the
+    shell/sidebar recedes softly below the daylight canvas (`#EFEEE9` vs
+    `#F8F7F4` in default Warm Alabaster), while `Card`, `CardList`, `Composer`,
+    and form controls (`--color-control-bg`) lift cleanly to crisp `#FFFFFF`
+    separated by `1px` `--color-border-subtle` / `--color-border` hairlines and
+    soft diffusion shadows, paired with solid `#181816` primary commit CTAs
+    (`--color-action`). This off-white canvas also provides optical headroom so
+    all six built-in light-mode welcome effects remain clearly legible without
+    glare.
   - **Placeholder Contrast Invariant**: `--color-placeholder` equals the contrast-
     verified `--color-text-muted` token directly (`opacity: 1`), never diluted
     with background `color-mix`, so empty composer and search prompts remain

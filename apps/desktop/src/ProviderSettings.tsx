@@ -627,7 +627,7 @@ export function ProviderSettings({
                     ) : (
                       <>
                         <Button
-                          variant="subtle"
+                          variant="ghost"
                           size="sm"
                           disabled={busy}
                           onClick={() => edit(p)}

@@ -255,8 +255,17 @@ export function Slider({
 }) {
   const fallbackId = useId();
   const inputId = id ?? fallbackId;
+  const clamped = Math.min(max, Math.max(min, value));
+  const progress = max > min ? ((clamped - min) / (max - min)) * 100 : 0;
   return (
-    <div className={cx("ui-slider", className)}>
+    <div
+      className={cx("ui-slider", className)}
+      style={
+        {
+          "--slider-progress": `${progress.toFixed(2)}%`,
+        } as React.CSSProperties
+      }
+    >
       <input
         id={inputId}
         type="range"

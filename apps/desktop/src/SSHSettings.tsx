@@ -481,7 +481,7 @@ export function SSHSettings({
                         <RefreshCw size={14} />
                       </IconButton>
                       <Button
-                        variant="subtle"
+                        variant="ghost"
                         size="sm"
                         disabled={!!workingHost || busy}
                         onClick={() => {

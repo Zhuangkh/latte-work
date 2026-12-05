@@ -166,7 +166,7 @@ it("edits, persists, restores and resets only the selected palette", () => {
       }) as HTMLInputElement
     ).value,
   ).toBe("#FF0000");
-  fireEvent.click(screen.getByRole("button", { name: "浅色主题" }));
+  fireEvent.click(screen.getByRole("button", { name: "浅色" }));
   fireEvent.change(screen.getByRole("textbox", { name: "强调色" }), {
     target: { value: "#336699" },
   });
@@ -250,13 +250,13 @@ it("migrates untouched legacy Latte palettes while preserving explicit serif cho
   expect(migrated.mode).toBe("dark");
   expect(migrated.dark).toEqual({
     ...baselineUserSerif.dark,
-    ...presets.dark.Latte,
+    ...presets.dark.Continue,
     contentFont: "serif",
     uiWeight: "500",
   });
   expect(migrated.light).toEqual({
     ...baselineUserSerif.light,
-    ...presets.light.Latte,
+    ...presets.light.Continue,
     contentFont: "serif",
     uiWeight: "500",
   });
@@ -356,15 +356,31 @@ it("migrates untouched legacy Latte palettes while preserving explicit serif cho
 });
 
 it("keeps default text and actions readable with clear editorial hierarchy across every surface in both modes", () => {
-  expect(presets.dark.Latte).toEqual({
+  expect(Object.keys(presets.dark)).toEqual([
+    "Continue",
+    "Material",
+    "GitHub",
+    "One",
+    "Tokyo Night",
+    "Catppuccin",
+    "Nord",
+    "Rosé Pine",
+    "Ayu",
+    "Solarized",
+    "Everforest",
+    "Gruvbox",
+  ]);
+  expect(Object.keys(presets.dark)).toHaveLength(12);
+  expect(Object.keys(presets.light)).toEqual(Object.keys(presets.dark));
+  expect(presets.dark.Continue).toEqual({
     accent: "#7CA6F2",
-    background: "#121212",
-    foreground: "#F2F2F2",
+    background: "#161514",
+    foreground: "#F2F0EC",
   });
-  expect(presets.light.Latte).toEqual({
+  expect(presets.light.Continue).toEqual({
     accent: "#2B5CD9",
-    background: "#FFFFFF",
-    foreground: "#0F0F0F",
+    background: "#F8F7F4",
+    foreground: "#181816",
   });
 
   for (const kind of ["light", "dark"] as const) {
@@ -390,9 +406,13 @@ it("keeps default text and actions readable with clear editorial hierarchy acros
       "composer",
     ]) {
       const background = tokens[`--color-${surface}`];
-      // Default surfaces are pure achromatic zinc/paper (R = G = B); custom palettes remain user controlled.
-      expect(background.slice(1, 3)).toBe(background.slice(3, 5));
-      expect(background.slice(3, 5)).toBe(background.slice(5, 7));
+      // Default Warm Obsidian / Warm Alabaster surfaces stay ultra-restrained neutral warm stone (never garish tint).
+      const r = parseInt(background.slice(1, 3), 16);
+      const g = parseInt(background.slice(3, 5), 16);
+      const b = parseInt(background.slice(5, 7), 16);
+      expect(r).toBeGreaterThanOrEqual(g);
+      expect(g).toBeGreaterThanOrEqual(b);
+      expect(r - b).toBeLessThanOrEqual(8);
       for (const text of ["text", "text-secondary"]) {
         expect(
           contrastRatio(tokens[`--color-${text}`], background),
@@ -417,12 +437,16 @@ it("keeps default text and actions readable with clear editorial hierarchy acros
     }
   }
 
-  // Light mode preserves crisp White-on-White cards, inputs, and composer with jet-ink polarity CTAs.
+  // Light mode lifts Card, Composer, and form controls to crisp #FFFFFF floating over Warm Alabaster canvas and recessed sidebar.
   const lightTokens = themeTokens(defaultAppearance().light);
-  expect(lightTokens["--color-card"]).toBe("#FFFFFF");
-  expect(lightTokens["--color-composer"]).toBe("#FFFFFF");
-  expect(lightTokens["--color-control-bg"]).toBe("#FFFFFF");
-  expect(lightTokens["--color-action"].toUpperCase()).toBe("#0F0F0F");
+  expect(lightTokens["--color-canvas"]).toBe("#F8F7F4");
+  expect(lightTokens["--color-card"].toUpperCase()).toBe("#FFFFFF");
+  expect(lightTokens["--color-composer"].toUpperCase()).toBe("#FFFFFF");
+  expect(lightTokens["--color-control-bg"].toUpperCase()).toBe("#FFFFFF");
+  expect(
+    contrastRatio(lightTokens["--color-sidebar"], "#FFFFFF"),
+  ).toBeGreaterThan(contrastRatio(lightTokens["--color-canvas"], "#FFFFFF"));
+  expect(lightTokens["--color-action"].toUpperCase()).toBe("#181816");
 });
 
 it("opens one file picker and applies the documented JSON without a second import panel", async () => {
@@ -681,6 +705,42 @@ it("derives a cohesive monotonic border and focus-ring ramp without stark white 
         expect(tokens["--focus-ring-inset"]).toContain(
           tokens["--color-focus-ring"],
         );
+
+        // Brand badge text (--color-brand-text) must clear WCAG AA >= 4.5:1 over sRGB-composited --color-brand-soft.
+        const soft = tokens["--color-brand-soft"];
+        const softAlpha = parseInt(soft.slice(7, 9), 16) / 255;
+        const softRgb = [
+          parseInt(soft.slice(1, 3), 16),
+          parseInt(soft.slice(3, 5), 16),
+          parseInt(soft.slice(5, 7), 16),
+        ];
+        for (const baseHex of [
+          tokens["--color-canvas"],
+          tokens["--color-sidebar"].slice(0, 7),
+          tokens["--color-surface"],
+          tokens["--color-card"],
+          tokens["--color-elevated"],
+        ]) {
+          const baseRgb = [
+            parseInt(baseHex.slice(1, 3), 16),
+            parseInt(baseHex.slice(3, 5), 16),
+            parseInt(baseHex.slice(5, 7), 16),
+          ];
+          const composited =
+            "#" +
+            [0, 1, 2]
+              .map((i) =>
+                Math.round(
+                  baseRgb[i] * (1 - softAlpha) + softRgb[i] * softAlpha,
+                )
+                  .toString(16)
+                  .padStart(2, "0"),
+              )
+              .join("");
+          expect(
+            contrastRatio(tokens["--color-brand-text"], composited),
+          ).toBeGreaterThanOrEqual(4.5);
+        }
       }
     }
   }

@@ -1,8 +1,6 @@
 import { copyText } from "./clipboard";
-import { AppearancePreview } from "./AppearancePreview";
-import { MessageContent } from "./MessageContent";
 import { SettingsPane } from "./SettingsPane";
-import { useEffect, useRef, useState, type CSSProperties } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Check, Copy, RotateCcw, Upload } from "lucide-react";
 import { useAppearance } from "./AppearanceProvider";
 import {
@@ -12,12 +10,17 @@ import {
   minimumThemeContrast,
   parseAppearance,
   presets,
-  resolveTheme,
-  themeTokens,
   type ThemeConfig,
-  type ThemeKind,
   type ThemeMode,
 } from "./appearance";
+import {
+  effectStyleLabel,
+  isWelcomeEffectStyle,
+  setAmbientMotionEnabled,
+  setAmbientMotionStyle,
+  useResolvedAmbientMotion,
+  WELCOME_EFFECT_STYLE_OPTIONS,
+} from "./welcomeSnowStore";
 import {
   Button,
   CardList,
@@ -25,7 +28,6 @@ import {
   NoticeBanner,
   Section,
   SectionHeader,
-  Segmented,
   Select,
   SettingRow,
   Slider,
@@ -96,33 +98,28 @@ export function AppearanceSettings({
   closeDisabled?: boolean;
 } = {}) {
   const { settings, kind, error, update } = useAppearance();
-  const [editing, setEditing] = useState<ThemeKind>(kind);
+  const ambientMotion = useResolvedAmbientMotion(kind);
   const [transferring, setTransferring] = useState(false);
   const [notice, setNotice] = useState("");
   const [importError, setImportError] = useState("");
+  const [snowError, setSnowError] = useState("");
   const fileInput = useRef<HTMLInputElement>(null);
-  const theme = settings[editing];
+  const theme = settings[kind];
   const preset =
-    Object.entries(presets[editing]).find(
+    Object.entries(presets[kind]).find(
       ([, p]) =>
         p.accent === theme.accent &&
         p.background === theme.background &&
         p.foreground === theme.foreground,
     )?.[0] ?? "custom";
   const patch = (value: Partial<ThemeConfig>) =>
-    update({ ...settings, [editing]: { ...theme, ...value } });
+    update({ ...settings, [kind]: { ...theme, ...value } });
 
   function importJson(text: string) {
     try {
       const next = parseAppearance(text);
       update(next);
       setImportError("");
-      setEditing(
-        resolveTheme(
-          next.mode,
-          window.matchMedia("(prefers-color-scheme: dark)").matches,
-        ),
-      );
       setNotice("已导入浅色、深色主题及主题模式。");
     } catch (e) {
       setImportError(String((e as Error).message));
@@ -147,13 +144,6 @@ export function AppearanceSettings({
               aria-pressed={settings.mode === mode.value}
               onClick={() => {
                 update({ ...settings, mode: mode.value });
-                setEditing(
-                  mode.value === "system"
-                    ? window.matchMedia("(prefers-color-scheme: dark)").matches
-                      ? "dark"
-                      : "light"
-                    : mode.value,
-                );
               }}
             >
               <span
@@ -180,109 +170,66 @@ export function AppearanceSettings({
         </div>
       </Section>
 
-      <div className="appearance-editor-heading" style={{ margin: 0 }}>
-        <Segmented
-          label="编辑主题"
-          roleType="group"
-          size="md"
-          value={editing}
-          onChange={setEditing}
-          options={[
-            { value: "light", label: "浅色主题" },
-            { value: "dark", label: "深色主题" },
-          ]}
-        />
-        <span>{editing === kind ? "当前使用" : "切换主题模式后应用"}</span>
-      </div>
-
-      <div
-        className="appearance-preview"
-        style={themeTokens(theme) as CSSProperties}
-        aria-label="主题预览"
-      >
-        <div className="appearance-preview-copy markdown">
-          <MessageContent
-            text={`### 让想法变成作品
-
-这是聊天正文的预览。中文、English 和 \`inline code\` 保持清晰，**重点信息**稍作强调。
-
-- 清晰的行距与段落留白，适合阅读较长的回复。
-- [链接与强调色](#appearance-controls)与正文保持同一阅读节奏。`}
+      <CardList>
+        <SettingRow
+          label="界面动效"
+          description="开启空白页与任务状态的动态效果"
+        >
+          <Switch
+            label="界面动效"
+            checked={ambientMotion.enabled}
+            onChange={(checked) =>
+              setSnowError(setAmbientMotionEnabled(checked))
+            }
           />
-        </div>
-        <div className="appearance-preview-code">
-          <div>
-            <span>−</span>
-            <code>const theme = "default";</code>
-          </div>
-          <div>
-            <span>+</span>
-            <code>const theme = "your style";</code>
-          </div>
-        </div>
-      </div>
-
-      <div
-        className="appearance-preview"
-        style={themeTokens(theme) as CSSProperties}
-      >
-        <AppearancePreview />
-      </div>
-
-      <CardList id="appearance-controls">
-        <SettingRow label={editing === "dark" ? "深色主题" : "浅色主题"}>
-          <Button
-            variant="subtle"
+        </SettingRow>
+        <SettingRow
+          label="动效风格"
+          description={
+            ambientMotion.style === "auto"
+              ? `随主题与时间切换，当前为${effectStyleLabel(ambientMotion.resolved)}`
+              : undefined
+          }
+        >
+          <Select
+            label="动效风格"
+            variant="ghost"
             size="sm"
-            leading={<Upload size={13.5} />}
-            disabled={transferring}
-            title="选择 JSON 文件，导入浅色、深色主题及主题模式"
-            onClick={() => {
-              setNotice("");
-              setImportError("");
-              fileInput.current?.click();
-            }}
-          >
-            导入
-          </Button>
-          <Button
-            variant="subtle"
-            size="sm"
-            leading={<Copy size={13.5} />}
-            disabled={transferring}
-            title="复制包含浅色、深色主题及主题模式的 JSON"
-            onClick={async () => {
-              setImportError("");
-              setNotice("");
-              setTransferring(true);
-              try {
-                await copyText(JSON.stringify(settings, null, 2));
-                setNotice("已复制完整主题 JSON，可保存为 .json 文件后导入。");
-              } catch {
-                setImportError("无法写入剪贴板，请重试或检查系统剪贴板权限。");
-              } finally {
-                setTransferring(false);
+            minMenuWidth={168}
+            align="end"
+            disabled={!ambientMotion.enabled}
+            value={ambientMotion.style}
+            options={WELCOME_EFFECT_STYLE_OPTIONS.map((item) => ({
+              value: item.value,
+              label: item.label,
+            }))}
+            onChange={(value) => {
+              if (isWelcomeEffectStyle(value)) {
+                setSnowError(setAmbientMotionStyle(value));
               }
             }}
-          >
-            复制主题
-          </Button>
+          />
+        </SettingRow>
+      </CardList>
+
+      <CardList id="appearance-controls">
+        <SettingRow label={kind === "dark" ? "深色主题" : "浅色主题"}>
           <Select
             label="主题预设"
             variant="ghost"
             size="sm"
-            minMenuWidth={150}
+            minMenuWidth={168}
             align="end"
             value={preset}
             options={[
-              ...Object.keys(presets[editing]).map((value) => ({
+              ...Object.keys(presets[kind]).map((value) => ({
                 value,
                 label: value,
               })),
               { value: "custom", label: "自定义" },
             ]}
             onChange={(v) => {
-              if (presets[editing][v]) patch(presets[editing][v]);
+              if (presets[kind][v]) patch(presets[kind][v]);
             }}
           />
         </SettingRow>
@@ -380,14 +327,51 @@ export function AppearanceSettings({
       })()}
 
       <div className="appearance-footer" style={{ margin: 0 }}>
-        <span>未安装的字体会自动使用备用字体。</span>
+        <div className="appearance-footer-group">
+          <Button
+            variant="ghost"
+            size="sm"
+            leading={<Upload size={13.5} />}
+            disabled={transferring}
+            title="选择 JSON 文件，导入浅色、深色主题及主题模式"
+            onClick={() => {
+              setNotice("");
+              setImportError("");
+              fileInput.current?.click();
+            }}
+          >
+            导入
+          </Button>
+          <Button
+            variant="ghost"
+            size="sm"
+            leading={<Copy size={13.5} />}
+            disabled={transferring}
+            title="复制包含浅色、深色主题及主题模式的 JSON"
+            onClick={async () => {
+              setImportError("");
+              setNotice("");
+              setTransferring(true);
+              try {
+                await copyText(JSON.stringify(settings, null, 2));
+                setNotice("已复制完整主题 JSON，可保存为 .json 文件后导入。");
+              } catch {
+                setImportError("无法写入剪贴板，请重试或检查系统剪贴板权限。");
+              } finally {
+                setTransferring(false);
+              }
+            }}
+          >
+            复制主题
+          </Button>
+        </div>
         <Button
-          variant="subtle"
-          size="md"
-          leading={<RotateCcw size={14} />}
+          variant="ghost"
+          size="sm"
+          leading={<RotateCcw size={13.5} />}
           onClick={() => {
-            update({ ...settings, [editing]: defaultTheme(editing) });
-            setNotice("已恢复当前编辑主题的默认设置。");
+            update({ ...settings, [kind]: defaultTheme(kind) });
+            setNotice("已恢复当前主题的默认设置。");
           }}
         >
           恢复此主题默认值
@@ -423,6 +407,7 @@ export function AppearanceSettings({
       />
 
       {importError && <NoticeBanner tone="danger">{importError}</NoticeBanner>}
+      {snowError && <NoticeBanner tone="danger">{snowError}</NoticeBanner>}
       {error && <NoticeBanner tone="danger">{error}</NoticeBanner>}
       <p role="status" className="appearance-notice">
         {notice}
