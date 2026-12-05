@@ -83,6 +83,10 @@ export type Session = {
    * Close acknowledgement carried only on a side-write confirmation response.
    */
   agent_closed_by_confirmation?: boolean;
+  /**
+   * Elapsed inactivity duration in milliseconds computed on the host clock; live server projection.
+   */
+  idle_ms?: number;
 };
 export type RecentCursor = { updated_at: number; id: string };
 export type RecentSession = { session: Session; updated_at: number };

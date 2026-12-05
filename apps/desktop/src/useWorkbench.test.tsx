@@ -4324,3 +4324,96 @@ it("keeps draft workspaceId stable across selectTaskProject round-trips and rota
   expect(thirdDraftWorkspaceId).toMatch(/^draft:/);
   expect(thirdDraftWorkspaceId).not.toBe(secondDraftWorkspaceId);
 });
+
+it("wakes backed-off event polling immediately on follow-up send without waiting 5s", async () => {
+  const existing = {
+    ...session(),
+    id: "settled-session",
+    status: "completed" as const,
+    agent_session_open: true,
+    agent_session_busy: false,
+  };
+  let storedEvents: Event[] = [
+    {
+      seq: 1,
+      session_id: existing.id,
+      at: 1,
+      event: { kind: "user", text: "Initial turn", request_id: "req-1" },
+    },
+    {
+      seq: 2,
+      session_id: existing.id,
+      at: 2,
+      event: { kind: "state", status: "completed", message: null },
+    },
+  ];
+  let currentStatus: Session["status"] = "completed";
+  const base = mocks.request.getMockImplementation()!;
+  mocks.request.mockImplementation(async (host: string, req: Request) => {
+    if (req.method === "sessions")
+      return {
+        kind: "sessions",
+        sessions: [{ ...existing, status: currentStatus }],
+      };
+    if (req.method === "history")
+      return {
+        kind: "history",
+        session: { ...existing, status: currentStatus },
+        events: storedEvents,
+        has_more: false,
+        needs_earlier: false,
+        before: null,
+      };
+    if (req.method === "poll")
+      return {
+        kind: "events",
+        session: { ...existing, status: currentStatus },
+        events: storedEvents.filter((entry) => entry.seq > req.after),
+        has_more: false,
+      };
+    if (req.method === "send_queued") {
+      currentStatus = "running";
+      storedEvents = [
+        ...storedEvents,
+        {
+          seq: 3,
+          session_id: existing.id,
+          at: 3,
+          event: { kind: "user", text: req.text, request_id: req.request_id },
+        },
+      ];
+      return { kind: "accepted", duplicate: false };
+    }
+    return base(host, req);
+  });
+
+  const hook = renderHook(useWorkbench);
+  await act(async () => {});
+  await act(async () =>
+    hook.result.current.openSession({ ...existing, hostId: "local" }),
+  );
+  // Advance well past the 6x650ms initial window so the poll timer sits at 5000ms back-off.
+  for (let step = 0; step < 10; step++) {
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(2000);
+    });
+  }
+  const pollsBeforeSend = mocks.request.mock.calls.filter(
+    ([, req]) => req.method === "poll" && req.after < Number.MAX_SAFE_INTEGER,
+  ).length;
+
+  await act(async () => {
+    await hook.result.current.send("Follow-up prompt", null, null, null);
+  });
+
+  const pollsAfterSend = mocks.request.mock.calls.filter(
+    ([, req]) => req.method === "poll" && req.after < Number.MAX_SAFE_INTEGER,
+  ).length;
+  expect(pollsAfterSend).toBeGreaterThan(pollsBeforeSend);
+  expect(
+    hook.result.current.events.some(
+      (entry) =>
+        entry.event.kind === "user" && entry.event.text === "Follow-up prompt",
+    ),
+  ).toBe(true);
+});

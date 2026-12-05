@@ -1,5 +1,25 @@
 import type { Event } from "./protocol";
 
+const eventCharLengths = new WeakMap<Event, number>();
+
+function serializedCharLength(event: Event): number {
+  let cached = eventCharLengths.get(event);
+  if (cached === undefined) {
+    cached = JSON.stringify(event).length;
+    eventCharLengths.set(event, cached);
+  }
+  return cached;
+}
+
+function estimateEventsBytes(events: readonly Event[]): number {
+  if (events.length === 0) return 4;
+  let chars = 2 + (events.length - 1);
+  for (const event of events) {
+    chars += serializedCharLength(event);
+  }
+  return chars * 2;
+}
+
 /** Bounded history windows; live status still comes from the host on every poll. */
 export class HistoryCache {
   private entries = new Map<
@@ -14,7 +34,7 @@ export class HistoryCache {
   private size = 0;
   constructor(
     private maxEntries = 12,
-    private maxSize = 64 * 1024 * 1024,
+    private maxSize = 16 * 1024 * 1024,
   ) {}
   get(scope: string) {
     const entry = this.entries.get(scope);
@@ -46,7 +66,7 @@ export class HistoryCache {
     this.entries.delete(scope);
     // UTF-16 storage estimate, including event metadata; oversized histories
     // remain viewable but are not retained for another conversation.
-    const size = JSON.stringify(events).length * 2;
+    const size = estimateEventsBytes(events);
     if (size > this.maxSize) return;
     this.entries.set(scope, { events, size, hasEarlier, before });
     this.size += size;

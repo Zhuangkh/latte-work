@@ -8,11 +8,20 @@ import {
   openArtifact,
   openBrowser,
   openSideChatTab,
+  readWorkspace,
   sideChatId,
   useWorkspaceState,
   type WorkspaceTab as Tab,
 } from "./workspaceState";
-import { useEffect, useId, useLayoutEffect, useRef, useState } from "react";
+import {
+  memo,
+  useCallback,
+  useEffect,
+  useId,
+  useLayoutEffect,
+  useRef,
+  useState,
+} from "react";
 import {
   Bot,
   ChevronRight,
@@ -145,6 +154,7 @@ const labels = {
   subagents: "子智能体",
   subagent: "子智能体",
 };
+const NOOP = () => {};
 const icons = {
   taskInfo: Info,
   sideChat: MessageCircle,
@@ -210,7 +220,13 @@ export function Workspace({
   const [state, update] = useWorkspaceState(workspaceId);
   const expanded = state.expanded;
   const conversationActive = expanded && state.conversationActive;
-  // Keep each visited conversation mounted so switching preserves its emulator.
+  const toggleExpanded = useCallback(
+    () => update((current) => ({ expanded: !current.expanded })),
+    [update],
+  );
+  // Keep visited conversation workspaces mounted so open tabs (including
+  // unanswered/draft side chats, file trees, diff scopes, and scroll state)
+  // remain intact until explicitly closed; memoized non-selected pages stay inert.
   const [pages, setPages] = useState<
     {
       key: string;
@@ -223,16 +239,16 @@ export function Workspace({
   useEffect(() => {
     const key = workspaceId;
     setPages((pages) => {
-      const synced = pages.map((page) =>
+      const updated = pages.map((page) =>
         page.key === key
-          ? { ...page, hostId, hostName, project, sessionId }
+          ? { key, hostId, hostName, project, sessionId }
           : page.hostId === hostId && project && page.project?.id === project.id
             ? { ...page, hostName, project }
             : page,
       );
-      return pages.some((p) => p.key === key)
-        ? synced
-        : [...synced, { key, hostId, hostName, project, sessionId }];
+      return updated.some((page) => page.key === key)
+        ? updated
+        : [...updated, { key, hostId, hostName, project, sessionId }];
     });
   }, [workspaceId, hostId, hostName, project, sessionId]);
   return (
@@ -259,19 +275,19 @@ export function Workspace({
             parentEvents={selected ? parentEvents : undefined}
             openFile={selected ? openFile : undefined}
             lastTurnVersion={selected ? lastTurnVersion : undefined}
-            conversationTitle={conversationTitle}
+            conversationTitle={selected ? conversationTitle : ""}
             sidebarOpen={sidebarOpen}
-            toggleSidebar={toggleSidebar}
-            sidebarPreview={sidebarPreview}
+            toggleSidebar={selected ? toggleSidebar : undefined}
+            sidebarPreview={selected ? sidebarPreview : undefined}
             hostId={selected ? hostId : page.hostId}
             hostName={selected ? hostName : page.hostName}
             project={selected ? project : page.project}
             selected={selected}
             active={selected && visible}
             connected={selected && connected && !!project}
-            expanded={expanded}
-            expand={() => update((state) => ({ expanded: !state.expanded }))}
-            close={close}
+            expanded={selected && expanded}
+            expand={selected ? toggleExpanded : NOOP}
+            close={selected ? close : NOOP}
           />
         );
       })}
@@ -279,7 +295,7 @@ export function Workspace({
   );
 }
 
-function WorkspacePage({
+const WorkspacePage = memo(function WorkspacePage({
   workspaceId,
   subagents,
   overview,
@@ -935,7 +951,7 @@ function WorkspacePage({
       )}
     </div>
   );
-}
+});
 
 function AddMenu({
   trigger,

@@ -1,11 +1,23 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
-import { Folder, FolderPlus, Pencil, Server, X } from "lucide-react";
+import {
+  ArrowLeft,
+  ChevronRight,
+  Clock,
+  Folder,
+  FolderPlus,
+  Pencil,
+  Server,
+  X,
+} from "lucide-react";
 import { chooseProjectFolder, message, revealProject } from "./api";
 import { isHiddenOrInert } from "./Modal";
 import {
+  INACTIVE_SESSION_THRESHOLDS,
   openProjectSessions,
+  inactiveProjectSessions,
   needsCloseConfirmation,
   closeProjectSessions,
+  supportsInactiveSessions,
   type CloseProjectResult,
 } from "./projectSessions";
 import type { HostedProject } from "./projectCatalog";
@@ -38,8 +50,9 @@ export function ProjectActions({
   state: Workbench;
 }) {
   const [view, setView] = useState<
-    "menu" | "edit" | "remove" | "close" | "close-result"
+    "menu" | "inactive" | "edit" | "remove" | "close" | "close-result"
   >("menu");
+  const [closeMode, setCloseMode] = useState<"all" | "inactive">("all");
   const [opened, setOpened] = useState<Session[]>();
   const [closeTargets, setCloseTargets] = useState<Session[]>([]);
   const [closeResult, setCloseResult] = useState<CloseProjectResult>({
@@ -57,6 +70,7 @@ export function ProjectActions({
   const folderButton = useRef<HTMLButtonElement>(null);
   const removeButton = useRef<HTMLButtonElement>(null);
   const editFocusTarget = useRef<"folder" | "remove" | null>(null);
+  const previousView = useRef(view);
   const opener = useRef(document.activeElement as HTMLElement | null);
   const mounted = useRef(true);
 
@@ -108,7 +122,7 @@ export function ProjectActions({
   }
 
   useEffect(() => {
-    if (view !== "menu") return;
+    if (view !== "menu" && view !== "inactive") return;
     let disposed = false;
     let timer: ReturnType<typeof setTimeout>;
     const load = async () => {
@@ -139,6 +153,23 @@ export function ProjectActions({
   );
 
   useLayoutEffect(() => {
+    if (view === "menu" && previousView.current === "inactive") {
+      document
+        .querySelector<HTMLButtonElement>(
+          ".project-context-menu [data-inactive]",
+        )
+        ?.focus();
+    } else if (view === "inactive" && previousView.current === "menu") {
+      document
+        .querySelector<HTMLButtonElement>(
+          ".project-context-menu button:not(:disabled)",
+        )
+        ?.focus();
+    }
+    previousView.current = view;
+  }, [view]);
+
+  useLayoutEffect(() => {
     if (view !== "edit" || remoteBrowser || !editFocusTarget.current) return;
     const target = editFocusTarget.current;
     editFocusTarget.current = null;
@@ -149,7 +180,7 @@ export function ProjectActions({
   }, [view, remoteBrowser, trimmedPath]);
 
   useEffect(() => {
-    if (view === "menu") return;
+    if (view === "menu" || view === "inactive") return;
     const key = (e: KeyboardEvent) => {
       if (e.key !== "Escape" || isHiddenOrInert(dialogBody.current)) return;
       e.preventDefault();
@@ -223,6 +254,7 @@ export function ProjectActions({
   }
 
   async function closeAll() {
+    setCloseMode("all");
     setBusy(true);
     setError("");
     try {
@@ -232,6 +264,29 @@ export function ProjectActions({
       if (!targets.length) return;
       if (needsCloseConfirmation(targets)) setView("close");
       else await performClose(targets);
+    } catch (cause) {
+      setError(message(cause));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function closeInactive(minIdleMs: number) {
+    setCloseMode("inactive");
+    setBusy(true);
+    setError("");
+    try {
+      const latest = await openProjectSessions(project.hostId, project.id);
+      setOpened(latest);
+      if (!supportsInactiveSessions(latest))
+        throw new Error("当前 Server 未提供对话活跃时间，请更新 Server 后重试");
+      const targets = inactiveProjectSessions(latest, minIdleMs);
+      setCloseTargets(targets);
+      if (!targets.length) {
+        close();
+        return;
+      }
+      await performClose(targets, false);
     } catch (cause) {
       setError(message(cause));
     } finally {
@@ -261,7 +316,10 @@ export function ProjectActions({
     );
   };
 
-  if (view === "menu") {
+  const menuView = view === "menu" || view === "inactive";
+  const inactiveSupported = !!opened && supportsInactiveSessions(opened);
+
+  if (menuView) {
     return (
       <Popover
         open
@@ -269,62 +327,136 @@ export function ProjectActions({
         minWidth={204}
         role="menu"
         label={`${project.name} 项目操作`}
+        className="project-context-menu"
         restoreFocusOnEscape={false}
         onContextMenu={(e) => e.preventDefault()}
-        onClose={() => {
-          if (!busy) close();
+        onKeyDown={(e) => {
+          if (e.key === "ArrowLeft" && view === "inactive") {
+            e.preventDefault();
+            e.stopPropagation();
+            setView("menu");
+          } else if (
+            e.key === "ArrowRight" &&
+            (document.activeElement as HTMLElement)?.dataset.inactive === "true"
+          ) {
+            e.preventDefault();
+            e.stopPropagation();
+            setView("inactive");
+          }
+        }}
+        onClose={(fromEscape) => {
+          if (busy) return;
+          if (fromEscape && view === "inactive") {
+            setView("menu");
+            return;
+          }
+          close();
         }}
       >
-        <MenuRow
-          role="menuitem"
-          leading={<Pencil size={15} />}
-          onClick={() => {
-            setError("");
-            setRemoveFromEdit(false);
-            setRemoteBrowser(false);
-            setView("edit");
-          }}
-        >
-          编辑
-        </MenuRow>
-        {project.hostId === "local" && (
+        {view === "inactive" ? (
           <>
+            <MenuRow
+              role="menuitem"
+              disabled={busy}
+              leading={<ArrowLeft size={15} />}
+              onClick={() => setView("menu")}
+            >
+              返回
+            </MenuRow>
+            <MenuSeparator />
+            {INACTIVE_SESSION_THRESHOLDS.map((item) => {
+              const matches =
+                opened && inactiveSupported
+                  ? inactiveProjectSessions(opened, item.ms)
+                  : [];
+              return (
+                <MenuRow
+                  key={item.hours}
+                  role="menuitem"
+                  disabled={busy || !inactiveSupported || matches.length === 0}
+                  leading={<X size={15} />}
+                  title={
+                    matches.length
+                      ? `关闭超过 ${item.hours} 小时未活动的空闲会话，保留聊天记录`
+                      : `当前没有超过 ${item.hours} 小时未活动的空闲会话`
+                  }
+                  onClick={() => void closeInactive(item.ms)}
+                >
+                  {`${item.label}（${matches.length}）`}
+                </MenuRow>
+              );
+            })}
+          </>
+        ) : (
+          <>
+            <MenuRow
+              role="menuitem"
+              leading={<Pencil size={15} />}
+              onClick={() => {
+                setError("");
+                setRemoveFromEdit(false);
+                setRemoteBrowser(false);
+                setView("edit");
+              }}
+            >
+              编辑
+            </MenuRow>
+            {project.hostId === "local" && (
+              <>
+                <MenuSeparator />
+                <MenuRow
+                  role="menuitem"
+                  leading={<Folder size={15} />}
+                  onClick={finder}
+                >
+                  在 Finder 中显示
+                </MenuRow>
+              </>
+            )}
             <MenuSeparator />
             <MenuRow
               role="menuitem"
-              leading={<Folder size={15} />}
-              onClick={finder}
+              data-inactive="true"
+              disabled={busy || !opened?.length || !inactiveSupported}
+              leading={<Clock size={15} />}
+              trailing={<ChevronRight size={13.5} />}
+              title={
+                error ||
+                (opened && opened.length > 0 && !inactiveSupported
+                  ? "当前 Server 未提供对话活跃时间，请更新 Server 后使用"
+                  : "按不活跃时长关闭空闲 Agent 会话，保留聊天记录")
+              }
+              onClick={() => setView("inactive")}
             >
-              在 Finder 中显示
+              关闭不活跃对话
+            </MenuRow>
+            <MenuRow
+              role="menuitem"
+              disabled={busy || !opened?.length}
+              leading={<X size={15} />}
+              title={error || "关闭此项目已打开的 Agent 会话，保留聊天记录"}
+              onClick={() => void closeAll()}
+            >
+              {opened === undefined
+                ? "关闭全部对话"
+                : `关闭全部对话（${opened.length}）`}
+            </MenuRow>
+            <MenuSeparator />
+            <MenuRow
+              role="menuitem"
+              danger
+              disabled={busy}
+              leading={<X size={15} />}
+              onClick={() => {
+                setError("");
+                setRemoveFromEdit(false);
+                setView("remove");
+              }}
+            >
+              移除项目
             </MenuRow>
           </>
         )}
-        <MenuSeparator />
-        <MenuRow
-          role="menuitem"
-          disabled={busy || !opened?.length}
-          leading={<X size={15} />}
-          title={error || "关闭此项目已打开的 Agent 会话，保留聊天记录"}
-          onClick={() => void closeAll()}
-        >
-          {opened === undefined
-            ? "关闭全部对话"
-            : `关闭全部对话（${opened.length}）`}
-        </MenuRow>
-        <MenuSeparator />
-        <MenuRow
-          role="menuitem"
-          danger
-          disabled={busy}
-          leading={<X size={15} />}
-          onClick={() => {
-            setError("");
-            setRemoveFromEdit(false);
-            setView("remove");
-          }}
-        >
-          移除项目
-        </MenuRow>
         {error && <NoticeBanner tone="danger">{error}</NoticeBanner>}
       </Popover>
     );
@@ -335,7 +467,9 @@ export function ProjectActions({
       ? "编辑项目"
       : view === "remove"
         ? "移除项目"
-        : "关闭全部对话";
+        : closeMode === "inactive"
+          ? "关闭不活跃对话"
+          : "关闭全部对话";
   const isRemoteBrowseView = Boolean(
     view === "edit" && remoteBrowser && remoteHost,
   );

@@ -230,11 +230,11 @@ button svg {
 .brand:hover .brand-mark[data-mood="idle"] .brand-logo-gaze {
   transform: translate(11px, -2px);
 }
-/* Idle: rock-solid 96% of the time with one calm blink every 9s (#5 study) */
-.brand-mark[data-mood="idle"] .brand-logo-pupils {
+/* Idle: zero continuous GPU keyframe animation at rest; blink only on hover */
+.brand:hover .brand-mark[data-mood="idle"] .brand-logo-pupils {
   animation: brand-idle-pupils 9s ease-in-out infinite;
 }
-.brand-mark[data-mood="idle"] .brand-logo-blink-lids {
+.brand:hover .brand-mark[data-mood="idle"] .brand-logo-blink-lids {
   animation: brand-idle-blink 9s ease-in-out infinite;
 }
 /* Working: purposeful forward peek toward C opening + subtle right-eye glint (#3 + #5) */

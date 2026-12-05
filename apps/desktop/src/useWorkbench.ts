@@ -53,6 +53,13 @@ import type {
 } from "./protocol";
 import { appendEvents } from "./transcript";
 import { LIVE_POLL_MS } from "./usePollingSnapshot";
+import {
+  replaceSessionIfChanged,
+  SESSION_POLL_WAKE_EVENT,
+  sameSession,
+  sameSessionList,
+  wakeSessionPoll,
+} from "./sessionEquality";
 import { HistoryCache } from "./historyCache";
 import {
   clearSubagentHostCache,
@@ -319,7 +326,11 @@ export function useWorkbench() {
             method: "pinned_sessions",
           });
           if (!disposed && result.kind === "sessions") {
-            setPinCache((old) => ({ ...old, [target.id]: result.sessions }));
+            setPinCache((old) =>
+              sameSessionList(old[target.id], result.sessions)
+                ? old
+                : { ...old, [target.id]: result.sessions },
+            );
           }
         } catch {
           /* Host discovery/reconnect handles offline hosts. Keep cached shortcuts. */
@@ -762,9 +773,11 @@ export function useWorkbench() {
             const selected = old.find(
               (s) => s.id === selectedSessionId.current,
             );
-            return selected && !r.sessions.some((s) => s.id === selected.id)
-              ? [...r.sessions, selected]
-              : r.sessions;
+            const next =
+              selected && !r.sessions.some((s) => s.id === selected.id)
+                ? [...r.sessions, selected]
+                : r.sessions;
+            return sameSessionList(old, next) ? old : next;
           });
           setSessionId((id) => sessionAfterRefresh(id, desired, draft.current));
         }
@@ -797,6 +810,8 @@ export function useWorkbench() {
     const windowed = cachedHello(host)?.history_window === true;
     let initialWindow = replaying && windowed;
     let before: number | null = null;
+    let idlePolls = 0;
+    let inFlight = false;
     const connectionVersion = hostConnectionVersions[hostId] ?? 0;
     const sourceServer = hostHellos.current.get(hostId)?.server_id;
     const predictionScope = JSON.stringify([
@@ -895,6 +910,9 @@ export function useWorkbench() {
       });
     }
     const poll = async () => {
+      if (inFlight || disposed) return;
+      inFlight = true;
+      clearTimeout(timer);
       try {
         // Capture before transport starts: Send may finish while this frame is in flight.
         const epoch = predictionEpoch.current;
@@ -940,11 +958,12 @@ export function useWorkbench() {
           setHasEarlierHistory(r.has_more);
           setHistoryReadyScope(scope);
           setSessions((previous) =>
-            previous.map((s) => (s.id === r.session.id ? r.session : s)),
+            replaceSessionIfChanged(previous, r.session),
           );
           replay = [];
           initialWindow = false;
           replaying = false;
+          idlePolls = 0;
           timer = setTimeout(() => void poll(), LIVE_POLL_MS);
           return;
         }
@@ -994,21 +1013,86 @@ export function useWorkbench() {
           }
           if (disposed) return;
           setSessions((previous) =>
-            previous.map((s) => (s.id === r.session.id ? r.session : s)),
+            replaceSessionIfChanged(previous, r.session),
           );
-          timer = setTimeout(() => void poll(), r.has_more ? 0 : LIVE_POLL_MS);
+          if (r.has_more) {
+            idlePolls = 0;
+            timer = setTimeout(() => void poll(), 0);
+          } else {
+            const sessionActive =
+              r.session.status === "running" ||
+              r.session.status === "waiting" ||
+              !!r.session.agent_session_busy ||
+              r.composer_prediction?.status === "pending" ||
+              sending.current;
+            if (sessionActive || r.events.length > 0) {
+              idlePolls = 0;
+              timer = setTimeout(() => void poll(), LIVE_POLL_MS);
+            } else {
+              idlePolls += 1;
+              // Keep 650ms responsiveness right after turn settlement for async
+              // title/prediction updates, then back off while completely idle.
+              const hidden = document.visibilityState === "hidden";
+              const delay =
+                idlePolls <= 6 && !hidden
+                  ? LIVE_POLL_MS
+                  : Math.min(
+                      LIVE_POLL_MS *
+                        2 ** Math.min(Math.max(0, idlePolls - 6), 3),
+                      hidden ? 10_000 : 5000,
+                    );
+              timer = setTimeout(() => void poll(), delay);
+            }
+          }
         }
       } catch (e) {
         if (!disposed && !(e instanceof HostConnectionError)) {
           setError(message(e));
           timer = setTimeout(() => void poll(), 5000);
         }
+      } finally {
+        inFlight = false;
+        if (wakePending && !disposed) {
+          wakePending = false;
+          clearTimeout(timer);
+          idlePolls = 0;
+          void poll();
+        }
       }
     };
+    let wakePending = false;
+    const wake = () => {
+      if (disposed) return;
+      if (idlePolls === 0 && !inFlight) return;
+      idlePolls = 0;
+      clearTimeout(timer);
+      if (inFlight) {
+        wakePending = true;
+        return;
+      }
+      void poll();
+    };
+    const onVisibilityChange = () => {
+      if (document.visibilityState === "visible" && idlePolls > 6) {
+        wake();
+      }
+    };
+    const onSessionActivity = (event: globalThis.Event) => {
+      const detail = (
+        event as CustomEvent<{ hostId?: string; sessionId?: string }>
+      ).detail;
+      if (detail?.hostId === hostId && detail?.sessionId === sessionId) {
+        wake();
+      }
+    };
+    document.addEventListener("visibilitychange", onVisibilityChange);
+    window.addEventListener(SESSION_POLL_WAKE_EVENT, onSessionActivity);
     void poll();
     return () => {
       disposed = true;
       clearTimeout(timer);
+      document.removeEventListener("visibilitychange", onVisibilityChange);
+      window.removeEventListener(SESSION_POLL_WAKE_EVENT, onSessionActivity);
     };
   }, [sessionId, projectId, hostId, connected, hostConnectionVersions[hostId]]);
   useEffect(() => {
@@ -1117,18 +1201,25 @@ export function useWorkbench() {
     hostConnectionVersions[hostId],
   ]);
   function updateSession(targetHostId: string, value: Session) {
-    setPinCache((old) => ({
-      ...old,
-      [targetHostId]: [
-        ...(old[targetHostId] ?? []).filter((s) => s.id !== value.id),
-        ...(value.pinned_at !== null && !value.archived ? [value] : []),
-      ],
-    }));
+    setPinCache((old) => {
+      const prevList = old[targetHostId] ?? [];
+      const shouldInclude = value.pinned_at !== null && !value.archived;
+      const existing = prevList.find((s) => s.id === value.id);
+      if (!shouldInclude && !existing) return old;
+      if (shouldInclude && existing && sameSession(existing, value)) return old;
+      const nextList = [
+        ...prevList.filter((s) => s.id !== value.id),
+        ...(shouldInclude ? [value] : []),
+      ];
+      return sameSessionList(prevList, nextList)
+        ? old
+        : { ...old, [targetHostId]: nextList };
+    });
     if (
       selection.current.hostId === targetHostId &&
       selection.current.projectId === value.project_id
     )
-      setSessions((old) => old.map((s) => (s.id === value.id ? value : s)));
+      setSessions((old) => replaceSessionIfChanged(old, value));
   }
   function notifySideChatStatus(
     targetHostId: string,
@@ -1249,6 +1340,15 @@ export function useWorkbench() {
     if (result.kind === "session") updateSession(targetHostId, result.session);
     else if (result.kind !== "ok" && result.kind !== "side_chat_closed")
       throw new Error("会话操作失败");
+    if (
+      "session_id" in action &&
+      typeof action.session_id === "string" &&
+      action.method !== "close_agent_session" &&
+      action.method !== "mark_session_unread" &&
+      !(action.method === "archive_session" && action.archived)
+    ) {
+      wakeSessionPoll(targetHostId, action.session_id);
+    }
     return result;
   }
   function openSession(target: HostedSession) {
@@ -1563,6 +1663,7 @@ export function useWorkbench() {
     sending.current = true;
     invalidatePrediction();
     let retireUnadmitted = () => {};
+    let wakeTargetId: string | null = null;
     try {
       const target =
         session ?? (await persistSession(navigationRevision.current));
@@ -1664,6 +1765,7 @@ export function useWorkbench() {
         ),
       );
       setError("");
+      wakeTargetId = target.id;
       return true;
     } catch (e) {
       if (e instanceof ServerRequestError && e.code === "send_not_admitted")
@@ -1672,6 +1774,7 @@ export function useWorkbench() {
       return false;
     } finally {
       sending.current = false;
+      if (wakeTargetId) wakeSessionPoll(hostId, wakeTargetId);
     }
   }
   async function addProject(e: React.FormEvent) {

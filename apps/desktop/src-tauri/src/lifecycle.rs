@@ -298,6 +298,7 @@ pub fn quit(app: tauri::AppHandle) {
             eprintln!("退出关闭记录未更新：{error}");
         }
         state.close_ack.lock().await.take();
+        crate::browser::close_all(&app);
         crate::source_preview::close().await;
         exit(&app);
     });

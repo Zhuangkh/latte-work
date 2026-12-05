@@ -18,6 +18,10 @@ import { BrowserSiteInfo, type SiteInfo } from "./BrowserSiteInfo";
 import { rememberSiteIcon } from "./SiteIcon";
 import { browserPreview } from "./browserPreview";
 type BrowserTab = Extract<WorkspaceTab, { kind: "browser" }>;
+export const MAX_RETAINED_BROWSERS = 6;
+export const BROWSER_IDLE_TTL_MS = 2 * 60 * 60 * 1000;
+const retainedHiddenBrowsers = new Map<string, () => void>();
+
 export function BrowserPane({
   workspaceId,
   tab,
@@ -45,7 +49,10 @@ export function BrowserPane({
   const activeRef = useRef(active);
   activeRef.current = active;
   const quitting = useRef(false);
-  const initial = useRef(tab.url);
+  const visitedRef = useRef(visited);
+  visitedRef.current = visited;
+  const latestUrl = useRef(tab.url);
+  latestUrl.current = tab.url;
   const [revision, retry] = useState(0);
   function enqueue(work: () => Promise<unknown>) {
     const result = queue.current.catch(() => undefined).then(work);
@@ -69,8 +76,35 @@ export function BrowserPane({
   useEffect(() => setAddress(tab.url), [tab.url]);
   useAppClose("浏览器", async () => {
     quitting.current = true;
-    if (native) await enqueue(() => invoke("browser_close", { id: nativeId }));
+    retainedHiddenBrowsers.delete(nativeId);
+    if (native && visitedRef.current)
+      await enqueue(() => invoke("browser_close", { id: nativeId }));
   });
+  useEffect(() => {
+    if (active || !visited || !native) {
+      retainedHiddenBrowsers.delete(nativeId);
+      return;
+    }
+    const hibernate = () => {
+      retainedHiddenBrowsers.delete(nativeId);
+      setReady(false);
+      setVisited(false);
+    };
+    retainedHiddenBrowsers.delete(nativeId);
+    retainedHiddenBrowsers.set(nativeId, hibernate);
+    while (retainedHiddenBrowsers.size > MAX_RETAINED_BROWSERS) {
+      const oldestKey = retainedHiddenBrowsers.keys().next().value;
+      if (oldestKey === undefined || oldestKey === nativeId) break;
+      const evict = retainedHiddenBrowsers.get(oldestKey);
+      retainedHiddenBrowsers.delete(oldestKey);
+      evict?.();
+    }
+    const timer = setTimeout(hibernate, BROWSER_IDLE_TTL_MS);
+    return () => {
+      clearTimeout(timer);
+      retainedHiddenBrowsers.delete(nativeId);
+    };
+  }, [active, visited, nativeId]);
   useEffect(() => {
     if (!visited) return;
     if (!native) {
@@ -79,7 +113,8 @@ export function BrowserPane({
     }
     let disposed = false;
     let metadataVersion = 0;
-    let metadataUrl = initial.current;
+    const launchUrl = latestUrl.current;
+    let metadataUrl = launchUrl;
     setReady(false);
     const listeners = [
       listen<{ id: string; url: string; title?: string; record?: boolean }>(
@@ -158,7 +193,7 @@ export function BrowserPane({
       // Create hidden, then the geometry effect exposes the selected surface.
       await invoke("browser_create", {
         id: nativeId,
-        url: initial.current,
+        url: launchUrl,
         bounds: { x: 0, y: 44, width: 1, height: 1 },
       });
       if (!disposed) setReady(true);
@@ -177,7 +212,7 @@ export function BrowserPane({
     };
   }, [nativeId, workspaceId, revision, visited]);
   useEffect(() => {
-    if (!ready || !native) return;
+    if (!active || !ready || !native) return;
     let disposed = false;
     let frame = 0;
     let last = "";

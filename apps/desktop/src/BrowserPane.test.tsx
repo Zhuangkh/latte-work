@@ -8,7 +8,11 @@ import {
 } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { renderWithStatus as render } from "./test/renderWithStatus";
-import { BrowserPane } from "./BrowserPane";
+import {
+  BROWSER_IDLE_TTL_MS,
+  BrowserPane,
+  MAX_RETAINED_BROWSERS,
+} from "./BrowserPane";
 import { SiteIcon } from "./SiteIcon";
 import { readWorkspace, updateWorkspace } from "./workspaceState";
 import { appClose } from "./appLifecycle";
@@ -497,4 +501,173 @@ it("does not recreate cleared history from reload or late title events", async (
     }),
   );
   expect(readBrowserHistory()[0].title).toBe("Late title");
+});
+
+it("disconnects document.body MutationObserver while inactive and re-observes on re-activation", async () => {
+  const bodyObservers = new Set<MutationObserver>();
+  const originalObserve = MutationObserver.prototype.observe;
+  const originalDisconnect = MutationObserver.prototype.disconnect;
+  vi.spyOn(MutationObserver.prototype, "observe").mockImplementation(function (
+    this: MutationObserver,
+    target: Node,
+    options?: MutationObserverInit,
+  ) {
+    if (
+      target === document.body &&
+      options?.attributeFilter?.includes("hidden")
+    ) {
+      bodyObservers.add(this);
+    }
+    return originalObserve.call(this, target, options);
+  });
+  vi.spyOn(MutationObserver.prototype, "disconnect").mockImplementation(
+    function (this: MutationObserver) {
+      bodyObservers.delete(this);
+      return originalDisconnect.call(this);
+    },
+  );
+  const view = render(<BrowserPane {...props} active />);
+  await waitFor(() =>
+    expect(mocks.invoke).toHaveBeenCalledWith(
+      "browser_sync",
+      expect.objectContaining({
+        bounds: expect.objectContaining({ width: 320 }),
+      }),
+    ),
+  );
+  expect(bodyObservers.size).toBe(1);
+
+  view.rerender(<BrowserPane {...props} active={false} />);
+  await waitFor(() =>
+    expect(mocks.invoke).toHaveBeenLastCalledWith(
+      "browser_sync",
+      expect.objectContaining({ bounds: null }),
+    ),
+  );
+  expect(bodyObservers.size).toBe(0);
+
+  mocks.invoke.mockClear();
+  mocks.preview.mockClear();
+  const dialog = document.createElement("div");
+  dialog.setAttribute("role", "dialog");
+  document.body.append(dialog);
+  await act(() => new Promise((resolve) => requestAnimationFrame(resolve)));
+  expect(mocks.preview).not.toHaveBeenCalled();
+  expect(mocks.invoke).not.toHaveBeenCalled();
+  dialog.remove();
+
+  view.rerender(<BrowserPane {...props} active />);
+  await waitFor(() =>
+    expect(mocks.invoke).toHaveBeenLastCalledWith(
+      "browser_sync",
+      expect.objectContaining({
+        bounds: expect.objectContaining({ width: 320 }),
+      }),
+    ),
+  );
+  expect(bodyObservers.size).toBe(1);
+});
+
+it("evicts the oldest hidden surface beyond MAX_RETAINED_BROWSERS and restores its latest URL", async () => {
+  const count = MAX_RETAINED_BROWSERS + 2;
+  const tabs = Array.from({ length: count }, (_, index) => ({
+    id: `tab-${index}`,
+    kind: "browser" as const,
+    url: `https://tab-${index}.example/`,
+    title: `Tab ${index}`,
+  }));
+  const renderPanes = (activeIndex: number, firstUrl = tabs[0].url) => (
+    <>
+      {tabs.map((tab, index) => (
+        <BrowserPane
+          key={tab.id}
+          workspaceId={props.workspaceId}
+          tab={index === 0 ? { ...tab, url: firstUrl } : tab}
+          active={index === activeIndex}
+        />
+      ))}
+    </>
+  );
+
+  const view = render(renderPanes(0));
+  await waitFor(() =>
+    expect(
+      mocks.invoke.mock.calls.filter(([cmd]) => cmd === "browser_create"),
+    ).toHaveLength(1),
+  );
+  const firstId = mocks.invoke.mock.calls.find(
+    ([cmd]) => cmd === "browser_create",
+  )![1].id as string;
+  const navigatedUrl = "https://navigated.example/updated";
+  act(() =>
+    mocks.events.get("browser-location")?.({
+      payload: { id: firstId, url: navigatedUrl, record: true },
+    }),
+  );
+  view.rerender(renderPanes(0, navigatedUrl));
+
+  for (let index = 1; index < count - 1; index++) {
+    view.rerender(renderPanes(index, navigatedUrl));
+    await waitFor(() =>
+      expect(
+        mocks.invoke.mock.calls.filter(([cmd]) => cmd === "browser_create"),
+      ).toHaveLength(index + 1),
+    );
+  }
+  expect(
+    mocks.invoke.mock.calls.filter(([cmd]) => cmd === "browser_close"),
+  ).toHaveLength(0);
+
+  view.rerender(renderPanes(count - 1, navigatedUrl));
+  await waitFor(() =>
+    expect(mocks.invoke).toHaveBeenCalledWith("browser_close", { id: firstId }),
+  );
+
+  mocks.invoke.mockClear();
+  view.rerender(renderPanes(0, navigatedUrl));
+  await waitFor(() =>
+    expect(mocks.invoke).toHaveBeenCalledWith(
+      "browser_create",
+      expect.objectContaining({ id: firstId, url: navigatedUrl }),
+    ),
+  );
+});
+
+it("hibernates a hidden surface after BROWSER_IDLE_TTL_MS and restores it on re-selection", async () => {
+  vi.useFakeTimers();
+  try {
+    const view = render(<BrowserPane {...props} active />);
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(20);
+    });
+    const created = mocks.invoke.mock.calls.find(
+      ([cmd]) => cmd === "browser_create",
+    );
+    expect(created).toBeTruthy();
+    const id = created![1].id as string;
+
+    view.rerender(<BrowserPane {...props} active={false} />);
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(BROWSER_IDLE_TTL_MS - 1_000);
+    });
+    expect(mocks.invoke).not.toHaveBeenCalledWith("browser_close", { id });
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(1_000);
+    });
+    expect(mocks.invoke).toHaveBeenCalledWith("browser_close", { id });
+
+    mocks.invoke.mockClear();
+    view.rerender(<BrowserPane {...props} active />);
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(20);
+    });
+    expect(mocks.invoke).toHaveBeenCalledWith(
+      "browser_create",
+      expect.objectContaining({ id, url: props.tab.url }),
+    );
+  } finally {
+    cleanup();
+    vi.useRealTimers();
+  }
 });

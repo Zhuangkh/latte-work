@@ -22,6 +22,7 @@ import { request, message } from "./api";
 import { HostConnectionError } from "./connectionErrors";
 import type { Request, QueuedMessage } from "./protocol";
 import { usePollingSnapshot, LIVE_POLL_MS } from "./usePollingSnapshot";
+import { wakeSessionPoll } from "./sessionEquality";
 import { useStatusIssues } from "./statusNotices";
 import { userMessageContent } from "./annotations";
 import { Button, IconButton, MenuRow, StatusSignal } from "./ui";
@@ -234,15 +235,22 @@ export function MessageQueue({
       throw new Error("此 Server 不支持消息排队，请更新 Server");
     return response;
   }, [hostId, sessionId]);
+  const [queueHasWork, setQueueHasWork] = useState(false);
+  const pollInterval =
+    running || queueHasWork || !!feedback || !!recover ? LIVE_POLL_MS : 5000;
   const state = usePollingSnapshot(
     scope,
     active && connected && !!sessionId,
     read,
     initial,
-    `${revision}:${reload}:${running}`,
-    LIVE_POLL_MS,
+    `${revision}:${reload}:${running}:${latestEventSeq ?? ""}`,
+    pollInterval,
     0,
   );
+  useEffect(() => {
+    const nextHasWork = state.data.entries.length > 0 || state.data.paused;
+    setQueueHasWork((prev) => (prev === nextHasWork ? prev : nextHasWork));
+  }, [state.data.entries.length, state.data.paused]);
   useEffect(() => {
     const confirmReceipt = (
       id: string,
@@ -377,6 +385,13 @@ export function MessageQueue({
       }
       errorDispatch.current = null;
       setError("");
+      if (
+        sessionId &&
+        (command.method === "resume_message_queue" ||
+          command.method === "dispatch_queued_message")
+      ) {
+        wakeSessionPoll(hostId, sessionId);
+      }
       if (command.method === "dispatch_queued_message")
         setFeedback({
           id: command.request_id,

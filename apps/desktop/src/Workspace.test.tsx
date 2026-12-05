@@ -964,3 +964,90 @@ it("forwards active session or side-chat ID and selected repo_path when creating
   );
   setSelectedGitRepository("local", project, undefined);
 });
+
+it("preserves open tabs across inactive and unanswered conversations until explicitly closed", async () => {
+  const keptShell: TerminalInfo = {
+    id: "kept-shell",
+    project_id: project.id,
+    title: "zsh",
+    exited: false,
+    exit_code: null,
+  };
+  const unansweredWorkspace = "ws-unanswered-session";
+  const otherWorkspaces = [
+    "ws-other-1",
+    "ws-other-2",
+    "ws-other-3",
+    "ws-other-4",
+  ];
+  const sideId = crypto.randomUUID();
+  updateWorkspace(unansweredWorkspace, {
+    tabs: [
+      { id: "files", kind: "files", file: "README.md" },
+      { id: `sideChat:${sideId}`, kind: "sideChat", draft: true },
+      { id: keptShell.id, kind: "terminal", terminal: keptShell },
+    ],
+    current: `sideChat:${sideId}`,
+    visible: true,
+  });
+  for (const id of otherWorkspaces) {
+    updateWorkspace(id, {
+      tabs: [{ id: "files", kind: "files" }],
+      current: "files",
+      visible: true,
+    });
+  }
+  mocks.request.mockImplementation(
+    async (_host: string, req: Request): Promise<Response> =>
+      req.method === "terminals"
+        ? { kind: "terminals", terminals: [keptShell] }
+        : { kind: "ok" },
+  );
+
+  const renderSideChat = vi.fn((tab: { id: string }, active: boolean) => (
+    <div data-testid={`side-${tab.id}`} data-active={String(active)}>
+      Unanswered side chat
+    </div>
+  ));
+
+  const view = render(
+    <Workspace
+      {...props}
+      workspaceId={unansweredWorkspace}
+      canOpenSideChat
+      renderSideChat={renderSideChat}
+    />,
+  );
+  await act(async () => {});
+  expect(screen.getByText("Unanswered side chat")).toBeTruthy();
+
+  for (const id of otherWorkspaces) {
+    view.rerender(
+      <Workspace
+        {...props}
+        workspaceId={id}
+        canOpenSideChat
+        renderSideChat={renderSideChat}
+      />,
+    );
+    await act(async () => {});
+  }
+
+  // Re-opening the unanswered conversation after visiting many others keeps every tab intact.
+  view.rerender(
+    <Workspace
+      {...props}
+      workspaceId={unansweredWorkspace}
+      canOpenSideChat
+      renderSideChat={renderSideChat}
+    />,
+  );
+  await act(async () => {});
+  expect(mocks.disposed).not.toHaveBeenCalled();
+  expect(screen.getAllByRole("tab")).toHaveLength(3);
+  expect(
+    screen.getByRole("tab", { name: "侧边聊天" }).getAttribute("aria-selected"),
+  ).toBe("true");
+  expect(screen.getByText("Unanswered side chat")).toBeTruthy();
+  expect(screen.getByText("Shell kept-shell")).toBeTruthy();
+});

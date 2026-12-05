@@ -58,6 +58,12 @@ one daemon holds an exclusive file lock per canonical state directory (the
 standard user state directory is the default). Clients use a private Unix socket;
 SSH runs the same binary's `connect` bridge. The bridge starts the daemon when
 absent, then forwards bytes. Disconnecting a bridge does not stop the daemon.
+If a daemon's bound `control.sock` is unlinked or replaced while no client
+connections, terminals or auxiliary jobs are active and all managed Agent sessions
+are idle (`safe_to_close`), its periodic orphan check drains those idle sessions and
+exits cleanly (`LATTE_WORK_ORPHAN_CHECK_MS` overrides the 30-second interval for
+tests); active turns, pending approvals/questions, background work and open terminals
+are intentionally preserved rather than forcibly killed.
 Native `host_request` failures from a broken client carry the private
 `HOST_CONNECTION_LOST:` prefix (not a wire-protocol change). The WebView reports
 that host as disconnected even for metadata requests, while Server/application
@@ -741,7 +747,16 @@ continuation or a child history read does not discard the user's choice when the
 completed process returns; a new group still starts collapsed.
 
 Opening an unarchived conversation also opens its native Agent session, even without
-sending a message. Switching conversations preserves all opened sessions. The
+sending a message. Switching conversations preserves all opened sessions (an optional
+`LATTE_WORK_IDLE_SESSION_TTL_MS` override with a `15,000 ms` minimum floor — above
+the 10s hidden-window poll ceiling — can auto-release background idle runtimes that
+have stopped receiving foreground `Poll` reads without altering durable status or
+`native_id`). `ProjectAgentSessions` projects each managed session's host-clock
+`idle_ms` inactivity duration alongside live open/busy flags so the project context
+menu can close idle sessions inactive for `>= 2h / 12h / 24h` (`关闭不活跃对话`) free of
+client/SSH clock skew and without touching running, waiting, busy or active side-chat
+families; older servers that omit `idle_ms` disable the inactive submenu rather than
+guessing from `created_at`. The
 conversation menu's Close releases the native runtime and returns the selected
 conversation to a draft; history remains on the host. Stop interrupts one turn
 and keeps the native session open. Native reconnect restores every App-owned
@@ -766,8 +781,10 @@ failure replaces the connection and reconciles the owned sessions without sendin
 prompts. Disconnected hosts retry independently, including hosts whose conversations
 are not selected; healthy hosts are never reinitialized by those retries.
 Returning to an opened conversation reuses its completed history and polls
-after the last sequence number. The in-memory history cache is bounded to 12
-conversations and 16 MiB; a changed daemon identity invalidates that host's cache.
+after the last sequence number; settled conversations back off their poll interval
+after initial post-turn checks and pause background list refreshes while the window
+is hidden, resuming immediately on visibility or activity. The in-memory history cache is bounded to 12
+conversations and 16 MiB (with subagent transcript caching bounded to 24 MiB); a changed daemon identity invalidates that host's cache.
 Reading-position restoration is independent of transport and cache availability.
 
 Each host keeps independent persistent request lanes for history/UI reads, Agent
@@ -1271,7 +1288,15 @@ WebView, not the whole window. Browser commands validate their caller and URLs;
 remote pages cannot navigate to the App origin, custom protocols or URLs with
 credentials. The App CSP keeps `frame-src 'none'`; no iframe is used. New-window
 requests create workspace tabs; downloads use the native transfer and explicit save
-flow described above. Closing a tab releases its native surface; hiding it retains navigation.
+flow described above. Closing a tab releases its native surface; hiding it retains up to six MRU hidden
+native surfaces and hibernates hidden surfaces after two hours of inactivity
+(keeping the tab open and recreating its surface at the latest URL when reselected),
+while inactive panes disconnect geometry/overlay observers. The native host caps
+concurrent `browser-*` child WebViews at 16 and closes all child surfaces whenever
+the `main` WebView reloads or the application quits, preventing orphaned `WebContent`
+processes. `Workspace` keeps visited conversation pages mounted (with memoized inert
+props while unselected) so open tabs and their internal state remain intact across
+inactive or unanswered conversations until explicitly closed.
 Dock reopening uses the native Window handle because a multi-WebView window is
 no longer a WebviewWindow. Server/Agent execution and SSH contracts are unchanged.
 

@@ -12310,3 +12310,223 @@ async fn receipt_tracked_claude_background_tasks_gate_session_close_confirmation
             if session.agent_session_open == Some(false) && session.agent_close_pending.is_some()
     ));
 }
+
+#[tokio::test]
+async fn idle_agent_session_releases_process_after_ttl_and_resumes_on_next_turn() {
+    let host = Host::start_with_environment(&[(
+        "LATTE_WORK_IDLE_SESSION_TTL_MS",
+        std::ffi::OsStr::new("15000"),
+    )])
+    .await;
+    let mut client = host.client().await;
+    let idle_project = tempfile::tempdir().unwrap();
+    let busy_project = tempfile::tempdir().unwrap();
+
+    // A waiting session must never be evicted while awaiting approval.
+    let busy_sid = session(&mut client, busy_project.path()).await;
+    send(&mut client, &busy_sid, "hold-open", "approve").await;
+    let _approval_id = permission(&wait(&mut client, &busy_sid, Status::Waiting).await);
+    let busy_pid = agent_pid(busy_project.path());
+
+    // An idle completed session releases its resident native process after TTL.
+    let idle_sid = session(&mut client, idle_project.path()).await;
+    send(&mut client, &idle_sid, "turn-1", "hello").await;
+    wait(&mut client, &idle_sid, Status::Completed).await;
+    let first_pid = agent_pid(idle_project.path());
+    let Response::Session {
+        session: after_first,
+    } = ask(
+        &mut client,
+        Request::Session {
+            session_id: idle_sid.clone(),
+        },
+    )
+    .await
+    else {
+        panic!("expected session response");
+    };
+    assert_eq!(after_first.agent_session_open, Some(true));
+    let native_id = after_first.native_id.expect("native_id must be recorded");
+    let Response::ProjectAgentSessions {
+        sessions: open_rows,
+        ..
+    } = ask(
+        &mut client,
+        Request::ProjectAgentSessions {
+            project_id: after_first.project_id.clone(),
+            after: None,
+        },
+    )
+    .await
+    else {
+        panic!("expected project_agent_sessions response");
+    };
+    assert_eq!(open_rows.len(), 1);
+    assert!(
+        open_rows[0]
+            .idle_ms
+            .is_some_and(|idle| idle.is_finite() && (0.0..60_000.0).contains(&idle)),
+        "project_agent_sessions must project server-computed idle_ms"
+    );
+
+    // Foreground conversations actively polled by the UI (including at the 10s hidden-window
+    // interval) must stay open past the 15s minimum TTL floor.
+    for delay_secs in [7, 9] {
+        tokio::time::sleep(Duration::from_secs(delay_secs)).await;
+        let Response::Events {
+            session: polled, ..
+        } = ask(
+            &mut client,
+            Request::Poll {
+                session_id: idle_sid.clone(),
+                after: 0.0,
+            },
+        )
+        .await
+        else {
+            panic!("expected poll response");
+        };
+        assert_eq!(polled.agent_session_open, Some(true));
+    }
+    assert!(
+        kill(Pid::from_raw(first_pid), None).is_ok(),
+        "actively polled foreground session must not be evicted"
+    );
+
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while kill(Pid::from_raw(first_pid), None).is_ok() {
+        assert!(
+            Instant::now() < deadline,
+            "owned process {first_pid} survived idle TTL"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let session_deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        let Response::Session { session: current } = ask(
+            &mut client,
+            Request::Session {
+                session_id: idle_sid.clone(),
+            },
+        )
+        .await
+        else {
+            panic!("expected session response");
+        };
+        if current.agent_session_open == Some(false) {
+            assert_eq!(current.status, Status::Completed);
+            assert_eq!(current.native_id.as_deref(), Some(native_id.as_str()));
+            assert!(current.agent_close_pending.is_none());
+            break;
+        }
+        assert!(
+            Instant::now() < session_deadline,
+            "session remained open past idle TTL"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    let Response::Sessions { sessions } = ask(
+        &mut client,
+        Request::Sessions {
+            project_id: after_first.project_id.clone(),
+        },
+    )
+    .await
+    else {
+        panic!("expected project sessions");
+    };
+    assert!(
+        sessions
+            .iter()
+            .all(|s| s.agent_session_open == Some(false) && s.agent_session_busy == Some(false))
+    );
+    assert!(
+        kill(Pid::from_raw(busy_pid), None).is_ok(),
+        "waiting session process must stay alive across idle TTL"
+    );
+
+    // Subsequent input transparently resumes the same native session ID.
+    assert!(matches!(
+        send(&mut client, &idle_sid, "turn-2", "model").await,
+        Response::Accepted { duplicate: false }
+    ));
+    let events = wait(&mut client, &idle_sid, Status::Completed).await;
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(&e.event, EventKind::Text { text } if text == "resumed:default"))
+    );
+    let Response::Session {
+        session: after_second,
+    } = ask(
+        &mut client,
+        Request::Session {
+            session_id: idle_sid,
+        },
+    )
+    .await
+    else {
+        panic!("expected session response");
+    };
+    assert_eq!(after_second.native_id.as_deref(), Some(native_id.as_str()));
+}
+
+#[tokio::test]
+async fn orphan_daemon_exits_when_control_socket_is_removed_while_idle() {
+    let dir = tempfile::Builder::new()
+        .prefix("lw-orphan-")
+        .tempdir_in("/tmp")
+        .unwrap();
+    let env = [("LATTE_WORK_ORPHAN_CHECK_MS", std::ffi::OsStr::new("50"))];
+    let bridge = fixture_bridge::prepare(
+        dir.path(),
+        &env,
+        Path::new(env!("CARGO_BIN_EXE_latte-continue-server")),
+    );
+    let mut child = Host::spawn(dir.path(), &env);
+    let ready_deadline = Instant::now() + Duration::from_secs(10);
+    while !dir.path().join("control.sock").exists() {
+        assert!(Instant::now() < ready_deadline, "server readiness timeout");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    let project = tempfile::tempdir().unwrap();
+    let mut client = Client::local(&bridge, Some(dir.path())).await.unwrap();
+    let sid = session(&mut client, project.path()).await;
+    assert!(matches!(
+        ask(
+            &mut client,
+            Request::OpenAgentSession {
+                session_id: sid,
+                provider: None,
+            }
+        )
+        .await,
+        Response::Ok
+    ));
+    let opened_pid = agent_pid(project.path());
+    drop(client);
+
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    assert!(
+        child.try_wait().unwrap().is_none(),
+        "daemon must remain running while control.sock is intact"
+    );
+
+    std::fs::remove_file(dir.path().join("control.sock")).unwrap();
+    let exit_deadline = Instant::now() + Duration::from_secs(5);
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break status;
+        }
+        if Instant::now() >= exit_deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("orphaned idle daemon did not exit after control.sock removal");
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    };
+    assert!(status.success(), "orphaned daemon exited with {status}");
+    assert_gone(opened_pid).await;
+}

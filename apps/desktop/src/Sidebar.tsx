@@ -34,6 +34,7 @@ import {
   recentSessions,
   type HostedSession,
 } from "./sessionNavigation";
+import { sameSessionList } from "./sessionEquality";
 import { useRecentSessions } from "./useRecentSessions";
 import { useStatusIssues, type StatusIssue } from "./statusNotices";
 import { ProjectActions } from "./ProjectActions";
@@ -246,7 +247,9 @@ export function Sidebar({
   useEffect(() => {
     if (!projectId || !connected) return;
     const key = `${hostId}:${projectId}`;
-    setSessionCache((old) => ({ ...old, [key]: sessions }));
+    setSessionCache((old) =>
+      sameSessionList(old[key], sessions) ? old : { ...old, [key]: sessions },
+    );
   }, [hostId, projectId, connected, sessions]);
   const backgroundProjects = JSON.stringify(
     projects
@@ -264,9 +267,14 @@ export function Sidebar({
   useEffect(() => {
     let disposed = false;
     let timer: ReturnType<typeof setTimeout>;
-    const refresh = async () => {
+    const refresh = async (fromTimer = false) => {
+      if (fromTimer && document.visibilityState === "hidden") {
+        if (!disposed) timer = setTimeout(() => void refresh(true), 5000);
+        return;
+      }
       const targets: { hostId: string; id: string }[] =
         JSON.parse(backgroundProjects);
+      const updates = new Map<string, typeof sessions>();
       for (const project of targets) {
         if (disposed) return;
         const key = `${project.hostId}:${project.id}`;
@@ -276,15 +284,27 @@ export function Sidebar({
             project_id: project.id,
           });
           if (!disposed && result.kind === "sessions") {
-            setSessionCache((old) => ({ ...old, [key]: result.sessions }));
+            updates.set(key, result.sessions);
           }
         } catch {
           // Keep the last known state; reconnect remains an explicit host action.
         }
       }
-      if (!disposed) timer = setTimeout(() => void refresh(), 5000);
+      if (!disposed && updates.size > 0) {
+        setSessionCache((old) => {
+          let next: typeof old | null = null;
+          for (const [key, list] of updates) {
+            if (!sameSessionList(old[key], list)) {
+              next ??= { ...old };
+              next[key] = list;
+            }
+          }
+          return next ?? old;
+        });
+      }
+      if (!disposed) timer = setTimeout(() => void refresh(true), 5000);
     };
-    void refresh();
+    void refresh(false);
     return () => {
       disposed = true;
       clearTimeout(timer);
@@ -1097,6 +1117,33 @@ export function Sidebar({
           point={context.point}
           state={{
             ...state,
+            sessionAction: async (targetHostId, action) => {
+              const result = await state.sessionAction(targetHostId, action);
+              if (
+                action.method === "close_agent_session" &&
+                (result?.kind === "ok" || result?.kind === "side_chat_closed")
+              ) {
+                const cacheKey = `${targetHostId}:${context.project.id}`;
+                setSessionCache((old) =>
+                  old[cacheKey]
+                    ? {
+                        ...old,
+                        [cacheKey]: old[cacheKey].map((s) =>
+                          s.id === action.session_id
+                            ? {
+                                ...s,
+                                agent_session_open: false,
+                                agent_session_busy: false,
+                              }
+                            : s,
+                        ),
+                      }
+                    : old,
+                );
+                recent.reload(targetHostId);
+              }
+              return result;
+            },
             updateProject: async (targetHostId, id, name, path) => {
               const closed = await state.updateProject(
                 targetHostId,

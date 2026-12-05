@@ -35,37 +35,51 @@ export function usePollingSnapshot<T>(
     let lastSignal = latestSignal.current;
     let lastInterval = latestInterval.current;
     let timer: ReturnType<typeof setTimeout> | undefined;
-    const load = async () => {
+    const load = async (fromTimer = false) => {
       clearTimeout(timer);
       if (disposed) return;
       if (pending) {
-        queued = true;
+        if (!fromTimer) queued = true;
         return;
       }
       pending = true;
-      setState((old) =>
-        old.scope === scope
-          ? {
-              ...old,
-              loading: old.capturedVersion !== connectionVersion || !!old.error,
-            }
-          : {
-              scope,
-              data: initial,
-              loading: true,
-              error: "",
-              capturedVersion: -1,
-            },
-      );
+      setState((old) => {
+        if (old.scope !== scope) {
+          return {
+            scope,
+            data: initial,
+            loading: true,
+            error: "",
+            capturedVersion: -1,
+          };
+        }
+        const nextLoading =
+          old.capturedVersion !== connectionVersion || !!old.error;
+        return old.loading === nextLoading
+          ? old
+          : { ...old, loading: nextLoading };
+      });
       try {
         const data = await read();
         if (!disposed)
-          setState({
-            scope,
-            data,
-            loading: false,
-            error: "",
-            capturedVersion: connectionVersion,
+          setState((old) => {
+            if (
+              fromTimer &&
+              old.scope === scope &&
+              !old.loading &&
+              !old.error &&
+              old.capturedVersion === connectionVersion &&
+              JSON.stringify(old.data) === JSON.stringify(data)
+            ) {
+              return old;
+            }
+            return {
+              scope,
+              data,
+              loading: false,
+              error: "",
+              capturedVersion: connectionVersion,
+            };
           });
       } catch (cause) {
         if (!disposed)
@@ -80,9 +94,9 @@ export function usePollingSnapshot<T>(
         if (!disposed) {
           if (queued) {
             queued = false;
-            void load();
+            void load(false);
           } else if (latestInterval.current > 0)
-            timer = setTimeout(() => void load(), latestInterval.current);
+            timer = setTimeout(() => void load(true), latestInterval.current);
         }
       }
     };

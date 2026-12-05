@@ -285,3 +285,77 @@ it("browses remote directories when editing an SSH project and returns to edit v
     "/work/next",
   );
 });
+
+it("disables Close Inactive Conversations on legacy servers without idle_ms while keeping Close All enabled", async () => {
+  render(<ProjectActions {...props()} />);
+  await screen.findByRole("menuitem", { name: "关闭全部对话（2）" });
+  const inactiveItem = screen.getByRole("menuitem", {
+    name: "关闭不活跃对话",
+  }) as HTMLButtonElement;
+  expect(inactiveItem.disabled).toBe(true);
+  expect(inactiveItem.title).toContain("更新 Server");
+});
+
+it("opens Close Inactive Conversations submenu, shows 2h/12h/24h counts, supports keyboard navigation, and closes only matching idle sessions", async () => {
+  const hour = 60 * 60 * 1000;
+  rows = [
+    { ...session("active-20m"), idle_ms: 20 * 60 * 1000 },
+    { ...session("idle-3h"), idle_ms: 3 * hour },
+    { ...session("idle-14h"), idle_ms: 14 * hour },
+    { ...session("idle-30h"), idle_ms: 30 * hour },
+    { ...session("busy-36h", true), idle_ms: 36 * hour },
+  ];
+  const p = props();
+  render(<ProjectActions {...p} />);
+  await screen.findByRole("menuitem", { name: "关闭全部对话（5）" });
+
+  const trigger = screen.getByRole("menuitem", {
+    name: "关闭不活跃对话",
+  }) as HTMLButtonElement;
+  expect(trigger.disabled).toBe(false);
+  trigger.focus();
+  fireEvent.keyDown(trigger, { key: "ArrowRight" });
+
+  await screen.findByRole("menuitem", { name: "返回" });
+  expect(
+    screen.getByRole("menuitem", { name: "2 小时以上（3）" }),
+  ).toBeTruthy();
+  expect(
+    screen.getByRole("menuitem", { name: "12 小时以上（2）" }),
+  ).toBeTruthy();
+  expect(
+    screen.getByRole("menuitem", { name: "24 小时以上（1）" }),
+  ).toBeTruthy();
+
+  // Escape returns to the main project menu and restores focus to the submenu trigger.
+  fireEvent.keyDown(window, { key: "Escape" });
+  const restoredTrigger = await screen.findByRole("menuitem", {
+    name: "关闭不活跃对话",
+  });
+  expect(document.activeElement).toBe(restoredTrigger);
+  expect(p.close).not.toHaveBeenCalled();
+
+  fireEvent.click(restoredTrigger);
+  fireEvent.click(
+    await screen.findByRole("menuitem", { name: "12 小时以上（2）" }),
+  );
+  await waitFor(() => expect(p.close).toHaveBeenCalledOnce());
+  expect(mocks.closeSession.mock.calls).toEqual([
+    [
+      "remote",
+      {
+        method: "close_agent_session",
+        session_id: "idle-14h",
+        only_if_idle: true,
+      },
+    ],
+    [
+      "remote",
+      {
+        method: "close_agent_session",
+        session_id: "idle-30h",
+        only_if_idle: true,
+      },
+    ],
+  ]);
+});

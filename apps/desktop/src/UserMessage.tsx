@@ -6,14 +6,14 @@ import {
   hasUserMessageMarkdown,
 } from "./MessageContent";
 import { MessageTimestamp } from "./MessageTimestamp";
-import { useMemo } from "react";
+import { memo, useMemo } from "react";
 import { FileText, Folder } from "lucide-react";
 import { AttachmentImage } from "./AttachmentImage";
 import { referenceKind } from "./referenceMessage";
 import { userMessageContent } from "./annotations";
 import { AnnotationSummary } from "./AnnotationUI";
 
-export function UserMessage({
+export const UserMessage = memo(function UserMessage({
   text,
   at,
   hostId = "local",
@@ -125,4 +125,4 @@ export function UserMessage({
       </div>
     </ImageGalleryBoundary>
   );
-}
+});

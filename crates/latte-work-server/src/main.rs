@@ -241,6 +241,30 @@ async fn forward(stream: UnixStream) -> Result<()> {
     tokio::select! {result=tokio::io::copy(&mut input,&mut writer)=>{result?;},result=tokio::io::copy(&mut reader,&mut output)=>{result?;}}
     Ok(())
 }
+fn socket_identity(path: &Path) -> Option<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    meta.file_type()
+        .is_socket()
+        .then_some((meta.dev(), meta.ino()))
+}
+
+fn orphan_check_interval() -> Duration {
+    std::env::var("LATTE_WORK_ORPHAN_CHECK_MS")
+        .ok()
+        .and_then(|raw| raw.parse::<u64>().ok())
+        .filter(|ms| *ms >= 25)
+        .map(Duration::from_millis)
+        .unwrap_or(Duration::from_secs(30))
+}
+
+struct ActiveConnectionGuard(Arc<std::sync::atomic::AtomicUsize>);
+impl Drop for ActiveConnectionGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
 async fn serve(dir: &Path) -> Result<()> {
     let _lock = lock(dir)?;
     let socket = dir.join("control.sock");
@@ -276,22 +300,56 @@ async fn serve(dir: &Path) -> Result<()> {
     };
     let listener = UnixListener::bind(&socket)?;
     std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o600))?;
+    let bound_socket = socket_identity(&socket);
+    let active_connections = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     eprintln!(
         "Continue server {} listening at {}",
         service.server_id,
         socket.display()
     );
     let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+    let check_period = orphan_check_interval();
+    let mut orphan_check =
+        tokio::time::interval_at(tokio::time::Instant::now() + check_period, check_period);
+    orphan_check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
         tokio::select! {
-            result=listener.accept()=>{let (stream,_)=result?;let service=service.clone();tokio::spawn(async move {if let Err(e)=connection(stream,service).await {eprintln!("client disconnected: {e}");}});},
+            result=listener.accept()=>{
+                let (stream,_)=result?;
+                let service=service.clone();
+                active_connections.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let guard = ActiveConnectionGuard(active_connections.clone());
+                tokio::spawn(async move {
+                    let _guard = guard;
+                    if let Err(e)=connection(stream,service).await {
+                        eprintln!("client disconnected: {e}");
+                    }
+                });
+            },
+            _=orphan_check.tick()=>{
+                if bound_socket.is_some()
+                    && socket_identity(&socket) != bound_socket
+                    && active_connections.load(std::sync::atomic::Ordering::SeqCst) == 0
+                    && service.runs.lock().is_ok_and(|runs| {
+                        runs.values()
+                            .all(|run| run.safe_to_close.load(std::sync::atomic::Ordering::SeqCst))
+                    })
+                    && service.terminals.lock().is_ok_and(|terminals| terminals.is_empty())
+                    && agents::codex_jobs::registry().inventory().is_empty()
+                {
+                    eprintln!("Continue server {}: control socket removed while idle; exiting", service.server_id);
+                    break;
+                }
+            },
             _=tokio::signal::ctrl_c()=>break,
-        _=terminate.recv()=>break,
-        _=service.lifecycle.shutdown.notified()=>break,
+            _=terminate.recv()=>break,
+            _=service.lifecycle.shutdown.notified()=>break,
         }
     }
     drain_service(&service).await?;
-    std::fs::remove_file(socket)?;
+    if bound_socket.is_some() && socket_identity(&socket) == bound_socket {
+        let _ = std::fs::remove_file(socket);
+    }
     Ok(())
 }
 async fn drain_service(service: &Service) -> Result<()> {
@@ -1741,20 +1799,23 @@ async fn dispatch_admitted(
             })?;
             Response::SubagentTranscript { events, truncated }
         }
-        Request::Poll { session_id, after } => db(&s.database, |d| {
-            let session = d.session(&session_id)?;
-            let (events, has_more) = d.events(&session_id, after)?;
-            let composer_prediction = d
-                .side_parent(&session_id)
-                .ok()
-                .and_then(|parent| predictions::snapshot(&session, parent.is_some()));
-            Ok(Response::Events {
-                session,
-                events,
-                has_more,
-                composer_prediction,
-            })
-        })?,
+        Request::Poll { session_id, after } => {
+            runtime::touch_session(&s.runs, &session_id);
+            db(&s.database, |d| {
+                let session = d.session(&session_id)?;
+                let (events, has_more) = d.events(&session_id, after)?;
+                let composer_prediction = d
+                    .side_parent(&session_id)
+                    .ok()
+                    .and_then(|parent| predictions::snapshot(&session, parent.is_some()));
+                Ok(Response::Events {
+                    session,
+                    events,
+                    has_more,
+                    composer_prediction,
+                })
+            })?
+        }
         Request::EventContent {
             session_id,
             seq,
@@ -2796,6 +2857,7 @@ mod send_admission_tests {
                 control,
                 safe_to_close: Arc::default(),
                 session_open: Arc::default(),
+                last_client_poll: Arc::default(),
             },
         );
         let config = service
@@ -2970,6 +3032,7 @@ mod send_admission_tests {
                     control: gate_control,
                     safe_to_close: Arc::new(std::sync::atomic::AtomicBool::new(true)),
                     session_open: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+                    last_client_poll: Arc::default(),
                 },
             );
 

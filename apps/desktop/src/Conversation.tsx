@@ -21,7 +21,14 @@ import { QuestionCard } from "./QuestionCard";
 import { ApprovalCard } from "./ApprovalCard";
 import { activityTranscript } from "./activity";
 import { ComposerAction } from "./ComposerAction";
-import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import { MessageActionsProvider } from "./MessageContent";
 import { useSessionMessageActions } from "./useSessionMessageActions";
 import { DraftStore, useDraft, type Draft } from "./drafts";
@@ -210,23 +217,29 @@ export function Conversation({
     () => draft.annotations ?? [],
     [draft.annotations],
   );
-  function saveAnnotation(entry: Annotation) {
-    const existing = drafts.get(draftKey).annotations ?? [];
-    const next = existing.some((item) => item.id === entry.id)
-      ? existing.map((item) => (item.id === entry.id ? entry : item))
-      : [...existing, entry];
-    const error = annotationError(next);
-    if (error) return error;
-    drafts.update(draftKey, { annotations: next });
-    return null;
-  }
-  function removeAnnotation(id: string) {
-    drafts.update(draftKey, {
-      annotations: (drafts.get(draftKey).annotations ?? []).filter(
-        (entry) => entry.id !== id,
-      ),
-    });
-  }
+  const saveAnnotation = useCallback(
+    (entry: Annotation) => {
+      const existing = drafts.get(draftKey).annotations ?? [];
+      const next = existing.some((item) => item.id === entry.id)
+        ? existing.map((item) => (item.id === entry.id ? entry : item))
+        : [...existing, entry];
+      const error = annotationError(next);
+      if (error) return error;
+      drafts.update(draftKey, { annotations: next });
+      return null;
+    },
+    [draftKey, drafts],
+  );
+  const removeAnnotation = useCallback(
+    (id: string) => {
+      drafts.update(draftKey, {
+        annotations: (drafts.get(draftKey).annotations ?? []).filter(
+          (entry) => entry.id !== id,
+        ),
+      });
+    },
+    [draftKey, drafts],
+  );
   const setText = (text: string) => drafts.update(draftKey, { text });
   const root = useRef<HTMLElement>(null);
   const modelPicker = useRef<ModelPickerHandle>(null);
@@ -339,6 +352,7 @@ export function Conversation({
     (liveSessionState === "opening" || liveSessionState === "restoring");
   const [away, setAway] = useState(false);
   const turns = useMemo(() => turnTranscript(events), [events]);
+  const latestTurnRequestId = useMemo(() => latestRequestId(events), [events]);
   const { dispatchedReceipts, latestEventSeq } = useMemo(() => {
     const receipts = new Map<
       string,
@@ -434,12 +448,16 @@ export function Conversation({
     stopGeneration.current++;
     setStopping(false);
   }, [draftKey, active]);
-  const workingStatus = executionStatus(
-    session,
-    events,
-    connected,
-    stopping,
-    sendingInCurrentScope,
+  const workingStatus = useMemo(
+    () =>
+      executionStatus(
+        session,
+        events,
+        connected,
+        stopping,
+        sendingInCurrentScope,
+      ),
+    [session, events, connected, stopping, sendingInCurrentScope],
   );
   const repeatedOutput = useMemo(
     () =>
@@ -1019,8 +1037,7 @@ export function Conversation({
                                   !["running", "waiting"].includes(
                                     session.status,
                                   ) &&
-                                  latestRequestId(events) ===
-                                    v.changes.request_id
+                                  latestTurnRequestId === v.changes.request_id
                                 }
                                 changes={v.changes}
                                 open={(path) =>
@@ -1628,9 +1645,10 @@ export function Conversation({
   );
 }
 
-function latestRequestId(events: Event[]) {
-  const event = [...events]
-    .reverse()
-    .find((event) => event.event.kind === "user")?.event;
-  return event?.kind === "user" ? event.request_id : undefined;
+function latestRequestId(events: readonly Event[]) {
+  for (let i = events.length - 1; i >= 0; i--) {
+    const ev = events[i].event;
+    if (ev.kind === "user") return ev.request_id;
+  }
+  return undefined;
 }

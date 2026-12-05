@@ -1,10 +1,18 @@
+import { memo } from "react";
+
 const keywords = new Set(
   "as async await break case catch class const continue def delete do else enum export extern false finally fn for from function if impl import in interface let loop match mod move mut new None null of pass private pub public return self static struct super switch this throw trait true try type typeof use var void while with yield".split(
     " ",
   ),
 );
 /** Render escaped lexical tokens; unfamiliar file types remain plain text. */
-export function CodeSyntax({ text, path }: { text: string; path?: string }) {
+export const CodeSyntax = memo(function CodeSyntax({
+  text,
+  path,
+}: {
+  text: string;
+  path?: string;
+}) {
   if (
     !path ||
     !/\.(rs|[cm]?[jt]sx?|py|json|css|sh|bash|zsh|ya?ml|toml)$/.test(path)
@@ -39,4 +47,4 @@ export function CodeSyntax({ text, path }: { text: string; path?: string }) {
       })}
     </>
   );
-}
+});

@@ -1,6 +1,29 @@
 import { useEffect, useRef, useState } from "react";
 import { message, request } from "./api";
 import type { RecentCursor, RecentSession } from "./protocol";
+import { sameSession } from "./sessionEquality";
+
+function sameRecentSessions(
+  a: readonly RecentSession[] | undefined,
+  b: readonly RecentSession[],
+): boolean {
+  if (a === b) return true;
+  if (!a || a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) {
+    if (
+      a[i].updated_at !== b[i].updated_at ||
+      !sameSession(a[i].session, b[i].session)
+    )
+      return false;
+  }
+  return true;
+}
+
+function sameCursor(a: RecentCursor | null, b: RecentCursor | null): boolean {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  return a.updated_at === b.updated_at && a.id === b.id;
+}
 
 class UnsupportedRecentHistory extends Error {}
 
@@ -31,29 +54,38 @@ export function useRecentSessions(
     for (const hostId of targets) {
       let pending = false;
       let reloadQueued = false;
-      const read = async (more = false) => {
+      const read = async (more = false, fromTimer = false) => {
         if (disposed) return;
+        if (fromTimer && document.visibilityState === "hidden") {
+          timers.set(
+            hostId,
+            setTimeout(() => void read(false, true), 5000),
+          );
+          return;
+        }
         if (pending) {
-          if (!more) reloadQueued = true;
+          if (!more && !fromTimer) reloadQueued = true;
           return;
         }
         pending = true;
         clearTimeout(timers.get(hostId));
         const depth = (depths.current.get(hostId) ?? 1) + (more ? 1 : 0);
         depths.current.set(hostId, depth);
-        setHosts((previous) => ({
-          ...previous,
-          [hostId]: {
-            ...(previous[hostId] ?? {
-              sessions: [],
-              next: null,
-              loaded: false,
-              error: "",
-              errorKind: null,
-            }),
-            loading: true,
-          },
-        }));
+        if (!fromTimer) {
+          setHosts((previous) => ({
+            ...previous,
+            [hostId]: {
+              ...(previous[hostId] ?? {
+                sessions: [],
+                next: null,
+                loaded: false,
+                error: "",
+                errorKind: null,
+              }),
+              loading: true,
+            },
+          }));
+        }
         let retryAutomatically = true;
         try {
           const sessions: RecentSession[] = [];
@@ -76,17 +108,31 @@ export function useRecentSessions(
             if (!next) break;
           }
           depths.current.set(hostId, depth);
-          setHosts((previous) => ({
-            ...previous,
-            [hostId]: {
-              sessions,
-              next,
-              loaded: true,
-              loading: false,
-              error: "",
-              errorKind: null,
-            },
-          }));
+          setHosts((previous) => {
+            const existing = previous[hostId];
+            if (
+              existing &&
+              existing.loaded &&
+              !existing.loading &&
+              !existing.error &&
+              existing.errorKind === null &&
+              sameCursor(existing.next, next) &&
+              sameRecentSessions(existing.sessions, sessions)
+            ) {
+              return previous;
+            }
+            return {
+              ...previous,
+              [hostId]: {
+                sessions,
+                next,
+                loaded: true,
+                loading: false,
+                error: "",
+                errorKind: null,
+              },
+            };
+          });
         } catch (cause) {
           const detail = message(cause);
           const unsupported =
@@ -124,7 +170,7 @@ export function useRecentSessions(
             } else if (retryAutomatically)
               timers.set(
                 hostId,
-                setTimeout(() => void read(), 5000),
+                setTimeout(() => void read(false, true), 5000),
               );
           }
         }

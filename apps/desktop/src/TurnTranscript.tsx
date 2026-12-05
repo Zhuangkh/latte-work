@@ -34,7 +34,13 @@ export function turnTranscript(events: Event[]) {
     const first = items[0];
     const user = first?.type === "user" && !first.handoff ? first : undefined;
     if (user) items.shift();
-    const end = [...events].reverse().find((e) => e.event.kind === "state");
+    let end: Event | undefined;
+    for (let i = events.length - 1; i >= 0; i--) {
+      if (events[i].event.kind === "state") {
+        end = events[i];
+        break;
+      }
+    }
     const completed =
       end?.event.kind === "state" && end.event.status === "completed";
     const stopped =

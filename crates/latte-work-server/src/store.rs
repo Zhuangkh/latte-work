@@ -914,6 +914,19 @@ impl Store {
             .context("会话不存在")?;
         Ok(serde_json::from_str(&data)?)
     }
+    pub fn session_updated_at(&self, id: &str, created_at: f64) -> Result<f64> {
+        let updated: Option<f64> = self
+            .db
+            .query_row(
+                "SELECT e.at FROM events e WHERE e.session_id=?1
+                 AND json_extract(e.data,'$.kind') IN ('user','queued_message_sent','text','tool','tool_result','approval','approval_resolved','subagent')
+                 ORDER BY e.seq DESC LIMIT 1",
+                [id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(updated.unwrap_or(created_at))
+    }
     pub fn create_session(&self, project_id: String, agent: String) -> Result<Session> {
         self.create_session_with_id(project_id, agent, Uuid::new_v4())
     }
@@ -947,6 +960,7 @@ impl Store {
             side_write_pending: None,
             agent_close_pending: None,
             agent_closed_by_confirmation: None,
+            idle_ms: None,
         };
         self.db.execute(
             "INSERT INTO sessions VALUES (?1,?2,?3)",

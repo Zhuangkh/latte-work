@@ -1,4 +1,5 @@
 import {
+  memo,
   useEffect,
   useLayoutEffect,
   useRef,
@@ -676,7 +677,7 @@ function rangeAnchorRect(range: Range): Rect {
   return first ?? box;
 }
 
-export function AnnotatedMessage({
+export const AnnotatedMessage = memo(function AnnotatedMessage({
   text,
   message,
   entries,
@@ -1308,4 +1309,4 @@ export function AnnotatedMessage({
         ))}
     </article>
   );
-}
+});

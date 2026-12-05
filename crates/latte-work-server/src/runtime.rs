@@ -36,6 +36,23 @@ use transport::Transport;
 pub type Database = Arc<Mutex<Store>>;
 pub type Runs = Arc<Mutex<HashMap<String, Run>>>;
 const TURN_LIMIT: Duration = Duration::from_secs(24 * 3600);
+/// Minimum opt-in idle TTL (15s), strictly above the desktop's 10s hidden-window poll ceiling
+/// so an actively selected foreground conversation is never evicted between polls.
+const MIN_IDLE_SESSION_TTL_MS: u64 = 15_000;
+
+fn parse_idle_session_ttl(raw: Option<&str>) -> Option<Duration> {
+    raw.and_then(|value| value.parse::<u64>().ok())
+        .filter(|ms| *ms >= MIN_IDLE_SESSION_TTL_MS)
+        .map(Duration::from_millis)
+}
+
+fn idle_session_ttl() -> Option<Duration> {
+    parse_idle_session_ttl(
+        std::env::var("LATTE_WORK_IDLE_SESSION_TTL_MS")
+            .ok()
+            .as_deref(),
+    )
+}
 const CLOSE_PENDING: &str = "原生会话的关闭状态待确认，请核对主机上的 Agent 和后台任务。";
 const SIDE_CLOSE_PENDING: &str = "本地侧边聊天已关闭，后台写入待确认。";
 const RECONFIGURE_BLOCKED: &str = "当前会话仍有后台任务或待确认状态，无法更换模型、Provider、权限或思考强度；请沿用当前配置发送，消息未发送";
@@ -153,6 +170,16 @@ pub struct Run {
     pub control: mpsc::Sender<Control>,
     pub safe_to_close: Arc<AtomicBool>,
     pub session_open: Arc<AtomicBool>,
+    pub last_client_poll: Arc<Mutex<Option<tokio::time::Instant>>>,
+}
+
+pub fn touch_session(runs: &Runs, id: &str) {
+    if let Ok(map) = runs.lock()
+        && let Some(run) = map.get(id)
+        && let Ok(mut guard) = run.last_client_poll.lock()
+    {
+        *guard = Some(tokio::time::Instant::now());
+    }
 }
 pub struct SendTurn {
     pub request_id: String,
@@ -276,14 +303,17 @@ pub fn project_agent_sessions(
         .collect();
     ids.sort();
     db(database, |store| {
+        let now = crate::store::now();
         let mut sessions = Vec::new();
         let mut bytes = 0;
         let mut next = None;
         for id in ids {
-            let session = store.session(&id)?;
+            let mut session = store.session(&id)?;
             if session.project_id != project_id {
                 continue;
             }
+            let updated_at = store.session_updated_at(&session.id, session.created_at)?;
+            session.idle_ms = Some((now - updated_at).max(0.0));
             let size = serde_json::to_vec(&session)?.len();
             if size > 256 * 1024 {
                 bail!("会话元数据超出读取上限");
@@ -836,12 +866,14 @@ fn control_for(
         let (tx, rx) = mpsc::channel(16);
         let safe_to_close = Arc::new(AtomicBool::new(false));
         let session_open = Arc::new(AtomicBool::new(false));
+        let last_client_poll = Arc::new(Mutex::new(Some(tokio::time::Instant::now())));
         map.insert(
             session.id.clone(),
             Run {
                 control: tx.clone(),
                 safe_to_close: safe_to_close.clone(),
                 session_open: session_open.clone(),
+                last_client_poll: last_client_poll.clone(),
             },
         );
         tokio::spawn(actor(
@@ -853,6 +885,7 @@ fn control_for(
             rx,
             safe_to_close,
             session_open,
+            last_client_poll,
         ));
         Ok(tx)
     }
@@ -2724,6 +2757,7 @@ async fn actor(
     mut controls: mpsc::Receiver<Control>,
     safe_to_close: Arc<AtomicBool>,
     session_open: Arc<AtomicBool>,
+    last_client_poll: Arc<Mutex<Option<tokio::time::Instant>>>,
 ) {
     struct Immediate {
         turn: SendTurn,
@@ -2735,7 +2769,11 @@ async fn actor(
     let mut process: Option<Process> = None;
     let mut queued_configs = HashMap::<String, LaunchConfig>::new();
     let mut opening: Vec<oneshot::Sender<Result<(), String>>> = Vec::new();
+    let mut idle_since: Option<tokio::time::Instant> = None;
+    let mut idle_recheck_at: Option<tokio::time::Instant> = None;
+    let idle_ttl = idle_session_ttl();
     loop {
+        let idle_evict_deadline = idle_ttl.and_then(|ttl| idle_since.map(|since| since + ttl));
         let init_deadline = process
             .as_ref()
             .filter(|p| !p.close_blocked && p.initializing())
@@ -2793,6 +2831,7 @@ async fn actor(
                         let _ = reply.send(Err("关闭记录写入失败，请重试关闭后再打开".into()));
                         continue;
                     }
+                    idle_since = None;
                     let result = async {
                         if process.is_none() {
                             let current = db(&database, |s| s.session(&session.id))?;
@@ -3340,6 +3379,70 @@ async fn actor(
                 }
             )),
             _ = deadline(handoff_deadline) => Err(anyhow::anyhow!("Agent 未在 24 小时内确认已交付的消息，处理结果待确认；不会自动重发")),
+            _ = deadline(idle_recheck_at) => {
+                idle_recheck_at = None;
+                Ok(())
+            },
+            _ = deadline(idle_evict_deadline) => {
+                let now = tokio::time::Instant::now();
+                let recently_polled = idle_ttl.and_then(|ttl| {
+                    last_client_poll
+                        .lock()
+                        .ok()
+                        .and_then(|guard| *guard)
+                        .filter(|polled| now.saturating_duration_since(*polled) < ttl)
+                });
+                if let Some(polled) = recently_polled {
+                    idle_since = Some(polled);
+                    continue;
+                }
+                idle_since = None;
+                if safe_to_close.load(Ordering::SeqCst)
+                    && opening.is_empty()
+                    && immediate.is_none()
+                    && forwarded.is_empty()
+                    && queued_configs.is_empty()
+                    && agents::codex_jobs::registry()
+                        .scope_confirmed(&agents::codex_jobs::JobScope::session(&session.id))
+                    && db(&database, |s| {
+                        Ok((s.queue_state(&session.id)?.0 || s.queued(&session.id)?.is_empty())
+                            && s.pending_side_write(&session.id)?.is_none()
+                            && s.unconfirmed_agent_close(&session.id)?.is_none()
+                            && !s.session(&session.id)?.status.active())
+                    })
+                    .unwrap_or(false)
+                    && let Some(p) = process.as_mut().filter(|p| {
+                        p.transport.is_some()
+                            && p.state.ready
+                            && p.idle_for_close()
+                            && p.rename_reply.is_none()
+                            && p.title_job
+                                .as_ref()
+                                .is_none_or(tokio::task::JoinHandle::is_finished)
+                            && p.prediction_job
+                                .as_ref()
+                                .is_none_or(tokio::task::JoinHandle::is_finished)
+                    })
+                {
+                    let closed = p.close_confirmed(&database, &session.id).await;
+                    if closed.is_err() && !p.close_started {
+                        safe_to_close.store(false, Ordering::SeqCst);
+                        continue;
+                    }
+                    process = None;
+                    if closed.is_ok()
+                        && let Ok(mut map) = runs.lock()
+                        && controls.is_empty()
+                        && map
+                            .get(&session.id)
+                            .is_some_and(|run| run.control.strong_count() == 1)
+                    {
+                        map.remove(&session.id);
+                        break;
+                    }
+                }
+                Ok(())
+            },
         };
         if let Err(error) = result {
             forwarded.clear();
@@ -3655,13 +3758,53 @@ async fn actor(
             Ok(d.queue_state(&session.id)?.0 || d.queued(&session.id)?.is_empty())
         })
         .unwrap_or(false);
-        safe_to_close.store(
-            queue_idle
-                && immediate.is_none()
-                && forwarded.is_empty()
-                && process.as_ref().is_none_or(Process::idle_for_close),
-            Ordering::SeqCst,
-        );
+        let is_safe_to_close = queue_idle
+            && immediate.is_none()
+            && forwarded.is_empty()
+            && process.as_ref().is_none_or(Process::idle_for_close);
+        safe_to_close.store(is_safe_to_close, Ordering::SeqCst);
+        let process_idle_candidate = is_safe_to_close
+            && opening.is_empty()
+            && queued_configs.is_empty()
+            && process.as_ref().is_some_and(|p| {
+                p.transport.is_some() && p.state.ready && p.rename_reply.is_none()
+            })
+            && db(&database, |s| {
+                Ok(s.pending_side_write(&session.id)?.is_none()
+                    && s.unconfirmed_agent_close(&session.id)?.is_none())
+            })
+            .unwrap_or(false);
+        let auxiliary_idle = process_idle_candidate
+            && process.as_ref().is_some_and(|p| {
+                p.title_job
+                    .as_ref()
+                    .is_none_or(tokio::task::JoinHandle::is_finished)
+                    && p.prediction_job
+                        .as_ref()
+                        .is_none_or(tokio::task::JoinHandle::is_finished)
+            })
+            && agents::codex_jobs::registry()
+                .scope_confirmed(&agents::codex_jobs::JobScope::session(&session.id));
+        if let Some(ttl) = idle_ttl {
+            if auxiliary_idle {
+                let latest_poll = last_client_poll.lock().ok().and_then(|guard| *guard);
+                let anchor = match (idle_since, latest_poll) {
+                    (Some(since), Some(polled)) => since.max(polled),
+                    (Some(since), None) => since,
+                    (None, Some(polled)) => tokio::time::Instant::now().max(polled),
+                    (None, None) => tokio::time::Instant::now(),
+                };
+                idle_since = Some(anchor);
+                idle_recheck_at = None;
+            } else {
+                idle_since = None;
+                idle_recheck_at = process_idle_candidate
+                    .then(|| tokio::time::Instant::now() + ttl.min(Duration::from_secs(1)));
+            }
+        } else {
+            idle_since = None;
+            idle_recheck_at = None;
+        }
     }
     if let Some(p) = process.as_mut() {
         let _ = p.close_confirmed(&database, &session.id).await;
@@ -3860,6 +4003,7 @@ mod tests {
                 control,
                 safe_to_close: Arc::new(AtomicBool::new(true)),
                 session_open: Arc::new(AtomicBool::new(false)),
+                last_client_poll: Arc::default(),
             },
         );
         let result = tokio::time::timeout(
@@ -3893,6 +4037,7 @@ mod tests {
                 control: control.clone(),
                 safe_to_close: Arc::new(AtomicBool::new(true)),
                 session_open: Arc::new(AtomicBool::new(false)),
+                last_client_poll: Arc::default(),
             },
         );
         let responder = tokio::spawn(async move {
@@ -3968,6 +4113,7 @@ mod tests {
                 control,
                 safe_to_close: Arc::new(AtomicBool::new(true)),
                 session_open: Arc::new(AtomicBool::new(false)),
+                last_client_poll: Arc::default(),
             },
         );
         let config = crate::providers::ProviderStore::open(dir.path())
@@ -4149,6 +4295,7 @@ mod tests {
                     control,
                     safe_to_close: Arc::new(AtomicBool::new(true)),
                     session_open: Arc::new(AtomicBool::new(false)),
+                    last_client_poll: Arc::default(),
                 },
             );
         }
@@ -4650,6 +4797,7 @@ mod tests {
                     control,
                     safe_to_close: Arc::new(AtomicBool::new(true)),
                     session_open: Arc::new(AtomicBool::new(true)),
+                    last_client_poll: Arc::default(),
                 },
             )])));
             let id = session.id.clone();
@@ -4792,6 +4940,23 @@ mod tests {
             )
             .await
             .is_err()
+        );
+    }
+
+    #[test]
+    fn idle_session_ttl_enforces_minimum_floor_above_hidden_poll_interval() {
+        assert_eq!(parse_idle_session_ttl(None), None);
+        assert_eq!(parse_idle_session_ttl(Some("")), None);
+        assert_eq!(parse_idle_session_ttl(Some("50")), None);
+        assert_eq!(parse_idle_session_ttl(Some("10000")), None);
+        assert_eq!(parse_idle_session_ttl(Some("14999")), None);
+        assert_eq!(
+            parse_idle_session_ttl(Some("15000")),
+            Some(Duration::from_secs(15))
+        );
+        assert_eq!(
+            parse_idle_session_ttl(Some("120000")),
+            Some(Duration::from_secs(120))
         );
     }
 }
