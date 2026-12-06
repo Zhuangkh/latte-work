@@ -29,9 +29,9 @@ import { agentSessionLabels, agentSessionState } from "./agentSessionState";
 import { useHistoryLoadingIndicator } from "./useHistoryLoadingIndicator";
 import { SessionActions } from "./SessionActions";
 import {
-  effectiveSessionActivityStatus,
   hasActiveSideChat,
   recentSessions,
+  sessionSidebarActivity,
   type HostedSession,
 } from "./sessionNavigation";
 import { sameSessionList } from "./sessionEquality";
@@ -44,6 +44,7 @@ import type { HostedProject } from "./projectCatalog";
 import { message, request } from "./api";
 import { statusNames } from "./Conversation";
 import type { Session } from "./protocol";
+import type { SubagentsState } from "./useSubagents";
 import type { Workbench } from "./useWorkbench";
 import type { SidebarPreview } from "./useSidebarPreview";
 const PROJECT_SESSION_LIMIT = 5;
@@ -68,12 +69,14 @@ function readProjectExpansion(): Record<string, boolean> {
 
 export function Sidebar({
   state,
+  subagents,
   historyPending = state.historyLoading,
   preview,
   onInteractionChange,
   statusCenter,
 }: {
   state: Workbench;
+  subagents?: SubagentsState;
   historyPending?: boolean;
   preview?: SidebarPreview;
   onInteractionChange?: (active: boolean) => void;
@@ -387,6 +390,30 @@ export function Sidebar({
       s,
       state.isHostConnected?.(s.hostId) ?? (s.hostId === hostId && connected),
     );
+  const activeSessionTaskState: "running" | "waiting" | undefined =
+    subagents && !subagents.loading && !subagents.error
+      ? subagents.tasks.some((t) => t.status === "running") ||
+        (subagents.backgroundTasks ?? []).some((t) => t.status === "running")
+        ? "running"
+        : subagents.tasks.some((t) => t.status === "paused") ||
+            (subagents.backgroundTasks ?? []).some((t) => t.status === "paused")
+          ? "waiting"
+          : undefined
+      : undefined;
+  const resolveSessionActivity = (s: HostedSession) => {
+    const sConnected =
+      state.isHostConnected?.(s.hostId) ?? (s.hostId === hostId && connected);
+    const sLiveState = liveSessionState(s);
+    const isSelected = s.hostId === hostId && s.id === sessionId;
+    return sessionSidebarActivity(s, {
+      hostConnected: sConnected,
+      agentOpen: sLiveState === "open",
+      activeTasks:
+        isSelected && sLiveState !== "unknown" && sLiveState !== "error"
+          ? activeSessionTaskState
+          : undefined,
+    });
+  };
   const contextSession = sessionContext?.session;
   const menuSession = contextSession
     ? {
@@ -435,20 +462,23 @@ export function Sidebar({
       : pendingAgent
         ? liveLabel
         : null;
-    const activityStatus = effectiveSessionActivityStatus(s);
+    const sConnected =
+      state.isHostConnected?.(s.hostId) ?? (s.hostId === hostId && connected);
+    const activity = resolveSessionActivity(s);
     const mainActive = ["running", "waiting"].includes(s.status);
-    const sideActive = hasActiveSideChat(s);
-    const sideOnlyRunning =
-      s.status !== "running" && s.side_chat_status === "running";
-    const sideOnlyWaiting =
-      s.status !== "running" &&
-      s.status !== "waiting" &&
-      s.side_chat_status === "waiting";
-    const taskStatusLabel = sideOnlyRunning
-      ? `${statusNames[s.status]} · 侧边聊天执行中`
-      : sideOnlyWaiting
-        ? `${statusNames[s.status]} · 侧边聊天等待确认`
-        : statusNames[s.status];
+    const sideActive = hasActiveSideChat(s, sConnected);
+    const taskStatusLabel =
+      activity.kind === "background"
+        ? `${statusNames[s.status]} · ${
+            activity.reason === "sideChat" ? "侧边聊天执行中" : "后台任务执行中"
+          }`
+        : activity.kind === "waiting" && activity.reason !== "main"
+          ? `${statusNames[s.status]} · ${
+              activity.reason === "sideChat"
+                ? "侧边聊天等待确认"
+                : "后台任务已暂停"
+            }`
+          : statusNames[s.status];
     const row = (
       <SessionHoverCard
         disabled={!!reorder.drag || !!pinReorder.drag}
@@ -509,15 +539,27 @@ export function Sidebar({
               >
                 <WorkingStatus label="" animated />
               </span>
-            ) : activityStatus === "running" ? (
+            ) : activity.kind === "running" ? (
+              <StatusSignal status="running" />
+            ) : activity.kind === "background" ? (
               <StatusSignal
-                status="running"
-                title={sideOnlyRunning ? "侧边聊天执行中" : undefined}
+                status="background"
+                title={
+                  activity.reason === "sideChat"
+                    ? "侧边聊天执行中"
+                    : "后台任务执行中"
+                }
               />
-            ) : activityStatus === "waiting" ? (
+            ) : activity.kind === "waiting" ? (
               <StatusSignal
                 status="waiting"
-                title={sideOnlyWaiting ? "侧边聊天等待确认" : undefined}
+                title={
+                  activity.reason === "sideChat"
+                    ? "侧边聊天等待确认"
+                    : activity.reason === "tasks"
+                      ? "后台任务已暂停"
+                      : undefined
+                }
               />
             ) : s.status === "failed" && s.unread ? (
               <StatusSignal status="failed" />
@@ -769,11 +811,17 @@ export function Sidebar({
               !loadingProjects[key] &&
               !projectErrors[key] &&
               noSessions;
-            const running = listedSessions.some(
-              (s) => effectiveSessionActivityStatus(s) === "running",
+            const listedActivities = listedSessions.map((s) =>
+              resolveSessionActivity({ ...s, hostId: p.hostId }),
             );
-            const waiting = listedSessions.some(
-              (s) => effectiveSessionActivityStatus(s) === "waiting",
+            const running = listedActivities.some(
+              (item) => item.kind === "running",
+            );
+            const backgroundRunning = listedActivities.some(
+              (item) => item.kind === "background",
+            );
+            const waiting = listedActivities.some(
+              (item) => item.kind === "waiting",
             );
             const unreadCompleted = listedSessions.some(
               (s) => s.status === "completed" && s.unread,
@@ -876,6 +924,11 @@ export function Sidebar({
                             <StatusSignal
                               status="running"
                               label="项目中有对话执行中"
+                            />
+                          ) : backgroundRunning ? (
+                            <StatusSignal
+                              status="background"
+                              label="项目中有后台任务执行中"
                             />
                           ) : waiting ? (
                             <StatusSignal

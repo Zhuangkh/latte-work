@@ -280,6 +280,12 @@ the subpixel:
   - **Safe `<br>` Cell Paragraph Splitting**: Convert literal `<br>` / `<br/>` /
     `<br />` tags (outside `code` / `inlineCode`, without enabling `rehype-raw`)
     into `6px`-spaced `.markdown-cell-block` paragraphs inside `<td>`.
+  - **CJK-Friendly Emphasis & Double-Tilde Strikethrough (`remarkCjkFriendly.ts`)**:
+    Relax CommonMark `*` / `**` flanking across CJK characters and CJK fullwidth /
+    typographic punctuation (e.g. `**故障：**全作业`, `请见**（注 1）**详情`) without
+    injecting invisible DOM characters, and configure `remark-gfm` with
+    `singleTilde: false` so range tildes (`` `FC-045`~`FC-066` ``, `10~20ms`) never
+    render as `<del>` while preserving explicit `~~strikethrough~~`.
 - **Icons**: Lucide icons at `15.5px` (`13px–14px` for auxiliary chevrons, search
   icons, and tool stream icons) with `stroke-width: 1.6`.
 
@@ -458,8 +464,13 @@ To keep every page visually calm, dense, and cohesive:
      `Select`, `ModelSelector`, context menus) indicate hover/focus strictly via
      soft row fills (`--color-hover` / `--color-row-selected`) with zero focus
      border rings (`box-shadow: none`).
-- **Five-State Semantic Signal Grammar (`StatusSignal`)**:
-  - `running`: 3-dot emerald pulse (`•••`, `--color-success`)
+- **Six-State Semantic Signal Grammar (`StatusSignal`)**:
+  - `running`: 3-dot emerald pulse (`•••`, `--color-success`) — reserved for
+    active main-conversation turns.
+  - `background`: Breathing emerald terminal prompt (`>_` `<TerminalPromptIcon animated />`,
+    `--color-success`) — used when the main conversation turn is idle while
+    subagents, background commands, or side chats are running, and on active
+    `ComposerTaskDock` triggers/rows.
   - `waiting`: Amber `CirclePause` (`13.5px`, `--color-warning`)
   - `unread`: `6px` sky-blue solid dot (`--color-unread`)
   - `failed`: Coral-red `CircleAlert` (`13.5px`, `--color-danger`)
@@ -488,8 +499,42 @@ To keep every page visually calm, dense, and cohesive:
   their own parent row's left edge** (`0px` at top level alongside prose/code
   blocks; `22px` inside `.activity-children`).
 
-### Graded Tool Failure Folding (`ToolGroup` + `activity.ts`)
+### Graded Tool Failure Folding & Terminal-Prompt Execution Icons (`ToolGroup` + `activity.ts`)
 
+- **Semantic Folded Process Summary (`ProcessSummary` in `TurnTranscript.tsx`)**:
+  - Completed turns fold pre-reply execution into a single-line `>_` trajectory
+    summary (`<TerminalPromptIcon />` + action breakdown such as `探索 6 处 · 编辑 2 个文件 · 运行 3 条命令`
+    or `思考推理`, partial failure count `N 项失败` when recovered failures occurred,
+    inline `<DiffStat>` `+add -del` for confirmed edits, compact tabular duration
+    `1m 26s`, and step/token counts in the hover tooltip).
+  - Stopped turns (`status === "stopped"`) fold tool segments while keeping prose
+    and rejected approvals visible: single-segment stopped turns render an amber
+    `CircleStop` (`--color-warning`) + semantic action breakdown + confirmed
+    `<DiffStat>` + compact duration + trailing `已停止` warning pill (`--color-warning`);
+    multi-segment stopped turns show one top `.turn-stop-summary` banner (`CircleStop`
+    + total step count + `<DiffStat>` + compact duration + `已停止` pill) so child
+    `ProcessSummary` segments do not repeat `已停止`.
+  - Unconfirmed tools never assert completed edits or reads (`发起 N 项操作`); if a
+    background task or async subagent from that turn is still active, the leading
+    `>_` prompt stays animated. When expanded, `.turn-process-content` separates
+    process logs from the final reply below with a `1px` `--color-border-subtle`
+    bottom hairline.
+- **Unified `>_` Terminal Prompt Execution Icon (`TerminalPromptIcon`)**:
+  - Pending `<ToolGroup>` headers and pending `<ToolRow>` items render a breathing
+    `14px` `<TerminalPromptIcon animated />` (`>_` chevron + softly pulsing cursor)
+    in place of a spinning loader ring.
+  - Once completed, `Bash`, `Monitor`, and subagent (`Task` / `Agent` / `Subagent`)
+    rows and groups settle into the static `>_` `<TerminalPromptIcon />`.
+- **Live Background Task & Async Subagent Stream Projection (`TurnTranscript.tsx`)**:
+  - Launch-receipt `Bash(run_in_background: true)` / `Monitor` and async `Agent`
+    tool calls reconcile by `tool_use_id` against live `subagents` and additive
+    `settled_background_tasks` snapshots so active items stay `pending` (`执行中`)
+    with `后台运行` / `调用子智能体` verbs until explicit terminal settlement, and
+    settle as `unconfirmed` (`结果待确认`) rather than fabricated `completed` if
+    an active entry disappears without a terminal record.
+  - Active `backgroundTasks` spawned inside subagents or carried over from earlier
+    turns merge into the latest turn's active `<ToolGroup>` alongside subagent rows
+    using the same calm unbolded row anatomy (`>_ 后台运行 <title>  执行中`).
 - **Keep Exploratory Failures Folded in Level-2 Phase Clusters**: Intermediate
   `failed` tool calls (e.g. probing whether a file exists or checking a command
   exit code before recovering) are grouped together with adjacent `completed` /
@@ -505,7 +550,10 @@ To keep every page visually calm, dense, and cohesive:
   2. **Escalated Failure (All Failed or Unrecovered Tail Halt)**: Level 1
      renders coral-red `CircleAlert` + trailing `失败` status pill **only** when
      every tool in the group failed, or when the turn ended `failed`/`stopped`
-     with no assistant recovery after a trailing failed tool.
+     with no assistant recovery after a trailing failed tool. Settled (`!pending`)
+     `<ToolGroup>` headers also display net confirmed `<DiffStat>` (`+add -del`)
+     across completed non-approximate file edits (counting `Write` `+N` only when
+     tool output explicitly confirms brand-new file creation).
 
 ### Unified Semantic Execution Wells (`ToolRow` & `ApprovalCard`)
 
@@ -557,7 +605,10 @@ var(--color-border)`) `.activity-well` containers:
     context, and general failures) + concise parsed title (`--color-text`,
     `font-weight: 500`) + single-line human detail (`--color-text-muted`,
     stripping raw `[1302]` numeric codes and `[trace_id]` / `[req_...]` tokens)
-    + `13px` rotating `ChevronRight`.
+    + optional compact turn duration (`· 28m 51s`, `tabular-nums`) + trailing
+    `执行失败` status pill when `parsed.title` names a specific upstream/rate-limit
+    cause + `13px` rotating `ChevronRight` (with step and output-token telemetry
+    in the hover tooltip).
   - **Single Contextual Recovery Button (`size="xs"`, `variant="subtle"`)**:
     Rendered on the right **only** on the latest halted turn (`模型设置` for
     `401`/`403` auth/quota failures; `继续` when tools, approvals, or prose
@@ -577,8 +628,8 @@ var(--color-border)`) `.activity-well` containers:
 
 - **`TurnNavigator` (`TURN_PAGE_SIZE = 12`)**:
   - Anchored along the left conversation gutter (`width: 28px`), rendering up to
-    **12** compact horizontal turn bars (`6px` resting, `16px` hover, `24px` solid
-    `--color-primary` for `aria-current="location"`).
+    **12** compact horizontal turn bars (`6px` resting, `10px` hover, `12px` solid
+    `--color-primary` — exact `2×` resting length — for `aria-current="location"`).
   - When a session exceeds 12 turns (or `hasEarlierHistory` on host), renders `^`
     (`上一页对话轮次`) and `v` (`下一页对话轮次`) pagination buttons that page the
     12-bar preview window (fetching earlier turns on demand with `LoaderCircle`)
@@ -598,21 +649,41 @@ var(--color-border)`) `.activity-well` containers:
     baseline drift.
 - **Composer Active Task Dock (`ComposerTaskDock.tsx`)**:
   - Left-aligned inside `.composer-context` (`height: var(--control-height-sm)`
-    `28px`, `border-radius: var(--radius-control)` `8px` — never `999px` pills),
-    rendering `子智能体` and `后台任务` subtle tactile triggers **only** while
+    `28px`, `border-radius: var(--radius-control)` `8px` — never `999px` pills,
+    paired directly above `<MessageQueue />` + `<Composer />` so pending
+    `.approval-dock` / `.question-dock` cards stack above `.composer-context`),
+    rendering borderless ghost `子智能体` and `后台任务` triggers (`transparent` at
+    rest, `--color-hover` on hover, matching `TaskProjectPicker`) **only** while
     `running` or `paused` items exist in that category (collapsed by default;
     zero idle chrome; unconfirmed/disconnected items downgrade to `unknown` and
     do not claim live activity).
-  - Each trigger displays `<StatusSignal>` (`running` 3-dot emerald pulse or
-    `waiting` amber pause) + label + tabular count (`tabular-nums`) + rotating
-    `13px` chevron.
-  - Clicking a trigger expands a `10px` `<Card className="composer-task-drawer">`
-    (`--color-card`, `--shadow-card`, `34px` header + `1px` hairline-divided
-    rows up to `max-height: 184px`) **directly above** `.composer-context` so the
-    clicked trigger never shifts beneath the cursor, showing live `1s`-ticking
-    elapsed durations (`--font-ui` + `tabular-nums`), raw shell commands in
-    `--font-code`, click-to-open subagent detail navigation, `Escape` focus
-    restoration, and automatic collapse as soon as active tasks finish.
+  - Each trigger displays `<StatusSignal>` (`background` `>_` emerald breathing
+    prompt or `waiting` amber pause) + label + tabular count (`tabular-nums`) +
+    rotating `13px` chevron.
+  - Clicking a trigger opens an anchored non-full-width `10px` elevated popover
+    (`.composer-task-drawer`: `width: min(360px, 100%)`, `--color-elevated`,
+    `--shadow-popover`, `32px` header + `6px`-rounded scrollable rows) floating
+    `6px` above the active trigger inside `.composer-context` (clamped within
+    composer bounds), showing live `1s`-ticking elapsed durations (`--font-ui` +
+    `tabular-nums`), raw shell commands in `--font-code`, click-to-open subagent
+    detail navigation, outside-click dismissal, `Escape` focus restoration, and
+    automatic collapse as soon as active tasks finish.
+- **Workspace Terminal Directory Switcher (`Workspace.tsx` + `terminalDirectoryHistory.ts`)**:
+  - When a `terminal` tab is active, renders a right-aligned `28px` borderless
+    `.terminal-dir-trigger` button in the workspace topbar displaying the live
+    short directory name (`FolderOpen` + live `cwd` badge + rotating chevron, zero
+    extra vertical height).
+  - Opens an elevated `.terminal-dir-popover` (`width: min(336px, calc(100vw - 24px))`)
+    with stateless repeatable jump actions for `工作区主目录` (`project.path`),
+    `Agent 工作目录` (resolved via `terminal_workdir` when distinct from root), up
+    to **12** per-project persisted MRU `最近目录` (`localStorage` with one-click
+    `清空`), and `返回上一目录` (`cd -`), each paired with a trailing `+` action to
+    spawn a new terminal tab in that directory.
+  - When the active PTY has no foreground child process group, clicking a target
+    sends a line-cleared POSIX-quoted `cd` (`\x05\x15cd -- '...'\r`); when
+    `foreground_busy` is true, clicking automatically opens a fresh terminal tab
+    in the target directory (`create_terminal` `cwd`) without polluting the
+    running foreground process.
 
 ### Rich WYSIWYG Markdown Composer & Ultra-Compact `@` / `/` Menus
 
@@ -645,6 +716,7 @@ var(--color-border)`) `.activity-well` containers:
   - Plain-text prompts render directly inside `.user-message` without extra DOM wrappers; prompts containing `@` inline file/directory references, Markdown links, bare `http(s)` URLs, inline/fenced code, emphasis, lists, blockquotes, or GFM tables render via `.user-message-markdown` while preserving single-newline (`\n`) soft breaks and exact raw-text copy via `CopyButton`.
   - Inline `@` file and directory references persist their character `offset` inside the reference manifest and render in-place inside `.user-message` via `.composer-inline-reference.user-inline-reference` (matching Composer's inline reference chip, with click-to-open and right-click file actions when available), while uploaded/pasted external attachments continue rendering in `.user-message-attachments`.
   - Web links (`[label](https://...)` and bare `https://...` autolinks, including URLs adjacent to Chinese fullwidth punctuation) render as interactive `<WebLink className="user-message-link">` pills (`Globe` icon + single-line `text-overflow: ellipsis` `.user-message-link-label` matching `.composer-link-pill` + full URL tooltip and right-click `LinkMenu`).
+  - Cross-conversation forwarded quotes (Main Chat -> Side Chat and Side Chat -> Main Chat) collapse out of `.user-message` into an annotation-style `<ForwardedQuoteSummary>` chip (`来自主对话` / `来自侧边对话`, or `· N 条` for multiple snippets) inside `.user-message-chips` right above the user bubble, opening the anchored `AnnotationPopover` on click while preserving full raw-text copy via `CopyButton`.
 - **Ultra-Compact `28px` `@` Reference & `/` Command Menus (`.composer-menu`)**:
   - **High-Density Chrome-Free List**: `10px` elevated popover (`padding: 4px`,
     `gap: 1px`, zero horizontal row dividers, zero redundant top title bar or

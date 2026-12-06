@@ -5,6 +5,7 @@ import {
   recentSessions,
   readPinnedCache,
   sessionKey,
+  sessionSidebarActivity,
   loadConversation,
   conversationMarkdown,
 } from "./sessionNavigation";
@@ -202,15 +203,95 @@ it("does not restore live Agent session state from the persistent pinned cache",
         {
           ...session("old"),
           agent_session_open: true,
+          agent_session_busy: true,
           side_chat_status: "running",
         },
       ],
     }),
   );
   expect(readPinnedCache().local[0].agent_session_open).toBeUndefined();
+  expect(readPinnedCache().local[0].agent_session_busy).toBeUndefined();
   expect(readPinnedCache().local[0].side_chat_status).toBeUndefined();
   expect(readPinnedCache().local[0].title).toBe("old");
   localStorage.clear();
+});
+
+it("classifies main running vs background tasks and side chats without inferring activity when disconnected", () => {
+  expect(
+    sessionSidebarActivity({
+      ...session("main"),
+      status: "running",
+      agent_session_busy: true,
+    }),
+  ).toEqual({ kind: "running" });
+
+  expect(
+    sessionSidebarActivity(
+      {
+        ...session("bg"),
+        status: "completed",
+        agent_session_open: true,
+        agent_session_busy: true,
+      },
+      { hostConnected: true, agentOpen: true },
+    ),
+  ).toEqual({ kind: "background", reason: "tasks" });
+
+  expect(
+    sessionSidebarActivity(
+      {
+        ...session("disconnected"),
+        status: "completed",
+        agent_session_open: true,
+        agent_session_busy: true,
+      },
+      { hostConnected: false, agentOpen: false },
+    ),
+  ).toEqual({ kind: "idle" });
+
+  expect(
+    sessionSidebarActivity({
+      ...session("side"),
+      status: "completed",
+      side_chat_status: "running",
+    }),
+  ).toEqual({ kind: "background", reason: "sideChat" });
+
+  // Offline host never claims side chat is still running or waiting.
+  expect(
+    sessionSidebarActivity(
+      {
+        ...session("side-offline"),
+        status: "completed",
+        side_chat_status: "running",
+      },
+      { hostConnected: false, agentOpen: false },
+    ),
+  ).toEqual({ kind: "idle" });
+  expect(
+    sessionSidebarActivity(
+      {
+        ...session("side-wait-offline"),
+        status: "completed",
+        side_chat_status: "waiting",
+      },
+      { hostConnected: false, agentOpen: false },
+    ),
+  ).toEqual({ kind: "idle" });
+
+  // Selected Codex/non-Claude session with empty `subagents` still preserves `agent_session_busy`.
+  expect(
+    sessionSidebarActivity(
+      {
+        ...session("codex-busy"),
+        agent: "codex",
+        status: "completed",
+        agent_session_open: true,
+        agent_session_busy: true,
+      },
+      { hostConnected: true, agentOpen: true, activeTasks: undefined },
+    ),
+  ).toEqual({ kind: "background", reason: "tasks" });
 });
 
 it("clears stale recent side_chat_status when live session omits the field", () => {

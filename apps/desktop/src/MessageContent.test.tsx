@@ -7,7 +7,12 @@ import {
   screen,
 } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { MessageActionsProvider, MessageContent } from "./MessageContent";
+import { annotationRange } from "./annotations";
+import {
+  MessageActionsProvider,
+  MessageContent,
+  UserMessageMarkdown,
+} from "./MessageContent";
 import type { Event } from "./protocol";
 import {
   buildSessionPathIndex,
@@ -888,5 +893,87 @@ describe("MessageContent session cd relative path resolution", () => {
     // Once resolved to externalPath on SSH, re-opening the menu exposes only path copy.
     fireEvent.contextMenu(chip2);
     expect(menuLabels()).toEqual(["复制路径"]);
+  });
+});
+
+describe("MessageContent CJK emphasis flanking and single-tilde range safety", () => {
+  it("renders **bold** adjacent to CJK fullwidth punctuation and CJK characters without corrupting annotation text offsets", () => {
+    const { container } = render(
+      <MessageContent
+        text={[
+          "**为什么能判定是原来的故障：**全作业共 11,542 个 Chat",
+          "**故障补充：**ModelService 调用与 **25%**的提升、**init()**函数、这是**“重点”**说明、请见**（注 1）**详情",
+          "对比 **A (v1)**与**B (v2)** 的结果",
+        ].join("\n\n")}
+      />,
+    );
+
+    const strongTexts = Array.from(container.querySelectorAll("strong")).map(
+      (el) => el.textContent,
+    );
+    expect(strongTexts).toEqual([
+      "为什么能判定是原来的故障：",
+      "故障补充：",
+      "25%",
+      "init()",
+      "“重点”",
+      "（注 1）",
+      "A (v1)",
+      "B (v2)",
+    ]);
+    expect(container.textContent).not.toContain("**");
+    expect(container.textContent).not.toContain("\u200b");
+
+    // Verify exact textContent offset slicing for inline session annotations.
+    const quote = "为什么能判定是原来的故障：全作业";
+    const start = container.textContent!.indexOf(quote);
+    expect(start).toBeGreaterThanOrEqual(0);
+    const range = annotationRange(container, {
+      id: "ann-1",
+      quote,
+      comment: "核对",
+      source: { message: 1, start, end: start + quote.length },
+    });
+    expect(range?.toString()).toBe(quote);
+  });
+
+  it("preserves ASCII multiplication, snake_case underscores, and inline code literals", () => {
+    const { container } = render(
+      <MessageContent
+        text={"2 * 3 * 4 = 24, foo_bar_baz, a*(b)*c, `**raw**`"}
+      />,
+    );
+    expect(container.querySelector("strong")).toBeNull();
+    expect(container.querySelector("em")).toBeNull();
+    expect(container.querySelector("code")?.textContent).toBe("**raw**");
+  });
+
+  it("does not render single-tilde range expressions as strikethrough while keeping double-tilde ~~strikethrough~~", () => {
+    const { container } = render(
+      <MessageContent
+        text={
+          "`Shard 3`（`FC-045`~`FC-066`）因上游 API 请求超时中断，已立即拆分为两个 11 题子分片（`FC-045`~`FC-055` 与 `FC-056`~`FC-066`）并行补跑；仅保留显式 ~~旧版方案~~ 删除线。"
+        }
+      />,
+    );
+
+    const dels = Array.from(container.querySelectorAll("del")).map(
+      (el) => el.textContent,
+    );
+    expect(dels).toEqual(["旧版方案"]);
+    expect(container.textContent).toContain("FC-045~FC-066");
+    expect(container.textContent).toContain("FC-045~FC-055");
+    expect(container.textContent).toContain("FC-056~FC-066");
+  });
+
+  it("applies the same CJK bold and single-tilde rules in UserMessageMarkdown", () => {
+    const { container } = render(
+      <UserMessageMarkdown
+        text={"**复现范围：**`FC-045`~`FC-055` 与 `FC-056`~`FC-066`"}
+      />,
+    );
+    expect(container.querySelector("strong")?.textContent).toBe("复现范围：");
+    expect(container.querySelector("del")).toBeNull();
+    expect(container.textContent).toContain("FC-045~FC-055");
   });
 });

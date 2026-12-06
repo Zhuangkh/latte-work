@@ -280,7 +280,7 @@ export function SideChatRecoveryDialog({
           )}
           <ImageGallery scope={`${hostId}:${sideId}`} active={connected}>
             <TurnTranscript events={events}>
-              {(item) => {
+              {(item, { turn }) => {
                 if (item.type === "user")
                   return (
                     <UserMessage
@@ -292,6 +292,7 @@ export function SideChatRecoveryDialog({
                       sessionId={session.id}
                       connected={connected}
                       active
+                      quoteSource="main"
                     />
                   );
                 if (item.type === "assistant")
@@ -330,7 +331,18 @@ export function SideChatRecoveryDialog({
                   value.status === "failed" &&
                   value.message
                 )
-                  return <TurnErrorRow message={value.message} />;
+                  return (
+                    <TurnErrorRow
+                      message={value.message}
+                      duration={
+                        turn.durationCompact && turn.durationCompact !== "0s"
+                          ? turn.durationCompact
+                          : undefined
+                      }
+                      stepCount={turn.stepCount}
+                      usage={turn.usage}
+                    />
+                  );
                 if (
                   value.kind === "state" &&
                   (value.message || value.status === "unknown")

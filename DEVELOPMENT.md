@@ -147,6 +147,19 @@ terminal through `close_terminal`. Live output is drained before closing; restor
 exited metadata also retires the tab. Disconnects and read failures keep the tab,
 and exiting a nested shell does not close a still-running parent shell. Failed
 cleanup remains visible for explicit retry rather than automatically replaying it.
+Active terminals also track live `cwd` changes (via OSC 7 sequences and non-blocking
+host process `cwd` checks) and PTY foreground-job occupancy (`foreground_busy`);
+the workspace topbar directory menu resolves the project root and active Agent
+working directory via `terminal_workdir`, retains up to 12 MRU recent directories
+per host/project, enforces `only_if_idle` line-cleared `cd` writes inside the
+serialized PTY writer thread after verifying PTY `termios` line-editor flags
+(`!ICANON && !ECHO`), shell prompt state (`OSC` prompt hooks across `zsh`, `bash`,
+and POSIX `sh`), and process-group membership (blocking builtin `read`, `PS2`
+continuations, `exec` replacements, and same-group foreground children), spawns a
+fresh terminal tab via `create_terminal` (`cwd`) whenever a foreground job owns
+the PTY or idle ownership cannot be confirmed (including when user shell startup
+overrides prompt hooks), and surfaces an explicit error
+notice if a legacy host ignores `create_terminal.cwd`.
 
 ## Agent adapter development
 
@@ -233,7 +246,10 @@ Cross-message selections and UI controls are excluded. Anchors validate the exac
 quote before highlighting, with no fuzzy relocation after history projection changes.
 
 The versioned annotation manifest is appended to ordinary prompt text before the
-existing file-reference manifest. It travels unchanged through Send, queue admission,
+existing file-reference manifest (and forwarded cross-chat quotes carry a
+versioned `latte-work-quotes:v1` manifest immediately before annotations so
+handwritten Markdown `> ` blockquotes are never misclassified as forwarded
+quotes). It travels unchanged through Send, queue admission,
 native Agent input and persisted user events; no protocol field or Server upgrade is
 required. Parsing collapses only a complete valid manifest and leaves unknown or
 malformed text visible. Limits are 20 entries, 8,000 UTF-16 quote units, 4,000 comment
@@ -315,8 +331,9 @@ separate grouped sections. Remote conversations display a muted trailing host ba
 same-host local conversations omit the badge. Selected conversations render as inline
 speech-bubble chips with a 350ms hover card (title, project, host, status) and
 click-to-jump navigation in both the composer and rendered user transcripts. Sent
-user messages also collapse side-chat and reply `> ...` quote blocks into a compact
-disclosure chip (`QuoteSummary`) matching `AnnotationSummary`.
+user messages also collapse cross-chat forwarded `> ...` quote blocks (marked with
+`latte-work-quotes:v1`) into a compact disclosure chip (`ForwardedQuoteSummary`)
+matching `AnnotationSummary`.
 
 Prompts serialize session references as backward-compatible `type: "file"` `session://`
 URIs (`session://<host_id>/<session_id>?h=...&p=...&cli=...`, while also accepting

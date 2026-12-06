@@ -1556,8 +1556,18 @@ async fn dispatch_admitted(
             .lock()
             .map_err(|_| anyhow::anyhow!("Provider 配置锁异常"))?
             .sync(&agent, snapshot)?,
-        Request::WriteTerminal { terminal_id, data } => {
-            terminal::write(&s.terminals, &terminal_id, data).await?
+        Request::WriteTerminal {
+            terminal_id,
+            data,
+            only_if_idle,
+        } => {
+            terminal::write(
+                &s.terminals,
+                &terminal_id,
+                data,
+                only_if_idle.unwrap_or(false),
+            )
+            .await?
         }
         Request::CreateTerminal {
             project_id,
@@ -1566,15 +1576,37 @@ async fn dispatch_admitted(
             rows,
             session_id,
             repo_path,
+            cwd,
         } => {
             let project = db(&s.database, |d| d.project(&project_id))?;
-            let preferred_cwd = agent_workdir::resolve_terminal_cwd(
-                s,
-                &project,
-                session_id.as_deref(),
-                repo_path.as_deref(),
-            )
-            .await;
+            let preferred_cwd =
+                if let Some(explicit) = cwd.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                    if explicit.len() > 4096 || explicit.contains('\0') {
+                        bail!("终端目录路径无效");
+                    }
+                    let raw = Path::new(explicit);
+                    if !raw.is_absolute() {
+                        bail!("终端目录必须为绝对路径");
+                    }
+                    let canonical = tokio::fs::canonicalize(raw)
+                        .await
+                        .with_context(|| format!("终端目标目录不存在：{explicit}"))?;
+                    let meta = tokio::fs::metadata(&canonical)
+                        .await
+                        .with_context(|| format!("无法读取终端目标目录：{explicit}"))?;
+                    if !meta.is_dir() {
+                        bail!("终端目标路径不是目录：{explicit}");
+                    }
+                    Some(canonical)
+                } else {
+                    agent_workdir::resolve_terminal_cwd(
+                        s,
+                        &project,
+                        session_id.as_deref(),
+                        repo_path.as_deref(),
+                    )
+                    .await
+                };
             let terminals = s.terminals.clone();
             tokio::task::spawn_blocking(move || {
                 terminals
@@ -1590,6 +1622,31 @@ async fn dispatch_admitted(
                     )
             })
             .await??
+        }
+        Request::TerminalWorkdir {
+            project_id,
+            session_id,
+            repo_path,
+        } => {
+            let project = db(&s.database, |d| d.project(&project_id))?;
+            let project_cwd = tokio::fs::canonicalize(&project.path)
+                .await
+                .unwrap_or_else(|_| PathBuf::from(&project.path))
+                .to_string_lossy()
+                .into_owned();
+            let agent_cwd = agent_workdir::resolve_terminal_cwd(
+                s,
+                &project,
+                session_id.as_deref(),
+                repo_path.as_deref(),
+            )
+            .await
+            .map(|p| p.to_string_lossy().into_owned())
+            .filter(|resolved| resolved != &project_cwd);
+            Response::TerminalWorkdir {
+                project_cwd,
+                agent_cwd,
+            }
         }
         Request::Terminals { project_id } => {
             db(&s.database, |d| d.project(&project_id))?;
@@ -2538,8 +2595,12 @@ async fn dispatch_admitted(
             d.session(&session_id)?;
             let page_offset = offset.unwrap_or(0);
             let (tasks, next_offset, reset) = d.subagents_page(&session_id, page_offset)?;
-            let background_tasks = (page_offset == 0 || reset)
+            let include_bg = page_offset == 0 || reset;
+            let background_tasks = include_bg
                 .then(|| d.active_background_tasks(&session_id))
+                .transpose()?;
+            let settled_background_tasks = include_bg
+                .then(|| d.settled_background_tasks(&session_id))
                 .transpose()?;
             let truncated = next_offset.is_some();
             Ok(Response::Subagents {
@@ -2548,6 +2609,7 @@ async fn dispatch_admitted(
                 next_offset,
                 reset: reset.then_some(true),
                 background_tasks,
+                settled_background_tasks,
             })
         })?,
         Request::SubagentHistory {

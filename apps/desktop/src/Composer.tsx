@@ -71,7 +71,11 @@ import { skillCreatorPrompt } from "./skillCreator";
 import { dragHasFiles } from "./fileDrag";
 import { AttachmentImage } from "./AttachmentImage";
 import { referenceKind } from "./referenceMessage";
-import { annotationPrompt, type Annotation } from "./annotations";
+import {
+  annotationPrompt,
+  forwardedQuotePrompt,
+  type Annotation,
+} from "./annotations";
 import {
   InlineReferenceInput,
   type InlineReferenceInputHandle,
@@ -1392,8 +1396,14 @@ export function Composer(props: Props) {
           inlineOffset: quotePrefixLen + offsetInTrimmedBase,
         };
       });
+      const withQuoteManifest = formattedQuotes.length
+        ? forwardedQuotePrompt(quotedText, {
+            count: formattedQuotes.length,
+            placement: isSkill ? "trailing" : "leading",
+          })
+        : quotedText;
       const prompt = referencePrompt(
-        annotationPrompt(quotedText, props.annotations ?? []),
+        annotationPrompt(withQuoteManifest, props.annotations ?? []),
         positionedReferences,
       );
       if (

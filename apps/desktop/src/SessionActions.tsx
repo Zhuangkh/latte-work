@@ -77,11 +77,11 @@ export function SessionActions({
 
   const menuView = view === "menu" || view === "copy";
   const active = ["running", "waiting"].includes(session.status);
-  const sideActive = hasActiveSideChat(session);
   const hostConnected =
     (session.hostId !== state.hostId || state.connected !== false) &&
     (!state.hostConnectionStatus ||
       state.hostConnectionStatus(session.hostId) === "connected");
+  const sideActive = hasActiveSideChat(session, hostConnected);
   const canClose =
     agentState === "open" ||
     (hostConnected &&

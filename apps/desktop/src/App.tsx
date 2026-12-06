@@ -129,13 +129,17 @@ export default function App() {
     (session.status === "running" ||
       session.status === "waiting" ||
       !!session.agent_session_busy);
+  const sidebarVisible = sidebarOpen || sidebarPreview.visible;
   const subagents = useSubagents(
     hostId,
     session?.id,
     connected,
     events,
     workbench.hostConnectionVersions?.[hostId] ?? 0,
-    subagentWorkspaceVisible || (conversationVisible && sessionBusy),
+    subagentWorkspaceVisible ||
+      ((conversationVisible ||
+        (sidebarVisible && !workbench.modal && !dialogOpen)) &&
+        sessionBusy),
     workbench.serverId,
     conversationVisible,
     session,
@@ -217,7 +221,6 @@ export default function App() {
       action: { label: "知道了", run: workbench.dismissAdmissionNotice },
     });
   useStatusNotices(statusNotices);
-  const sidebarVisible = sidebarOpen || sidebarPreview.visible;
   const statusCenter =
     (!workbench.modal || skillsOpen) && !dialogOpen ? (
       <StatusCenter onOpenChange={setStatusOpen} />
@@ -337,6 +340,7 @@ export default function App() {
         >
           <Sidebar
             state={workbench}
+            subagents={subagents}
             historyPending={historyPending}
             preview={sidebarPreview}
             onInteractionChange={setSidebarInteraction}

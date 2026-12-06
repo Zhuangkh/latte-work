@@ -1,7 +1,10 @@
 import { useState } from "react";
 import { Box, Copy, Folder } from "lucide-react";
 import ReactMarkdown from "react-markdown";
-import remarkGfm from "remark-gfm";
+import {
+  REMARK_GFM_PLUGIN,
+  remarkCjkFriendlyAttention,
+} from "./remarkCjkFriendly";
 import { message } from "./api";
 import { copyText } from "./clipboard";
 import { skillScopes as scopes, skillStates as states } from "./SkillGrid";
@@ -142,7 +145,7 @@ export function SkillDetailDialog({
             tabIndex={0}
           >
             <ReactMarkdown
-              remarkPlugins={[remarkGfm]}
+              remarkPlugins={[REMARK_GFM_PLUGIN, remarkCjkFriendlyAttention]}
               components={{
                 a: ({ children, href }) => <span title={href}>{children}</span>,
                 img: ({ alt }) => <span>{alt || "图片"}</span>,

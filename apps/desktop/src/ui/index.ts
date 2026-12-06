@@ -44,6 +44,7 @@ export {
 export { NavRow, ItemRow, SettingRow } from "./ListRow";
 export {
   StatusSignal,
+  TerminalPromptIcon,
   Badge,
   NoticeBanner,
   EmptyState,

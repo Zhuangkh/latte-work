@@ -2127,6 +2127,26 @@ async fn traex_stop_after_natural_completion_reports_pause_write_failure_and_kee
         Response::MessageQueue { .. }
     ));
     until(&mut client, &id, Status::Completed).await;
+    // Allow first-turn background title persistence to finish before acquiring an external
+    // SQLite write lock, avoiding stacked 5s `busy_timeout` waits across title + Cancel RPCs.
+    let title_settle = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < title_settle {
+        let Response::Events { session, .. } = ask(
+            &mut client,
+            Request::Poll {
+                session_id: id.clone(),
+                after: 0.0,
+            },
+        )
+        .await
+        else {
+            panic!("poll")
+        };
+        if session.title != "新任务" {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
 
     // Hold SQLite's write lock so pausing the queue fails; Stop must not falsely
     // confirm Ok and must keep the live Traex process awaiting the steer reply.

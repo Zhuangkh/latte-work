@@ -1,6 +1,7 @@
 import { referencePrompt } from "./referenceMessage";
 import {
   annotationPrompt,
+  forwardedQuotePrompt,
   userMessageContent,
   type Annotation,
 } from "./annotations";
@@ -356,8 +357,18 @@ it("docks approval actions above the composer while history keeps only a record"
   );
   const dock = await screen.findByRole("region", { name: "待审批操作" });
   const composer = view.container.querySelector(".composer-wrap")!;
+  const composerContext = view.container.querySelector(".composer-context")!;
+  const composerForm = view.container.querySelector(".composer")!;
   const history = view.container.querySelector(".conversation-history")!;
   expect(composer.contains(dock)).toBe(true);
+  expect(
+    dock.compareDocumentPosition(composerContext) &
+      Node.DOCUMENT_POSITION_FOLLOWING,
+  ).toBeTruthy();
+  expect(
+    composerContext.compareDocumentPosition(composerForm) &
+      Node.DOCUMENT_POSITION_FOLLOWING,
+  ).toBeTruthy();
   expect(history.querySelector(".approval-card")).toBeNull();
   expect(
     within(history as HTMLElement).queryByRole("button", { name: "允许一次" }),
@@ -2901,7 +2912,10 @@ it("displays, removes, guards slash commands, and submits side-chat quotes added
   fireEvent.click(screen.getByRole("button", { name: "发送任务" }));
   await waitFor(() =>
     expect(p.send).toHaveBeenCalledWith(
-      "> 第一段侧聊结论\n\n请结合以上侧边聊天内容继续。",
+      forwardedQuotePrompt("> 第一段侧聊结论\n\n请结合以上侧边聊天内容继续。", {
+        count: 1,
+        placement: "leading",
+      }),
       null,
       null,
       null,
@@ -3032,4 +3046,293 @@ it("keeps scrollTop anchored when adding or clearing annotations resizes the vie
   } finally {
     vi.unstubAllGlobals();
   }
+});
+
+it("preserves exact user prose order when taking back a queued message with blockquotes alongside existing draft text", async () => {
+  const p = props();
+  const entry = {
+    request_id: "queued-quote-order",
+    text: "> Error: connection reset by peer\n\n为什么这段日志会报错？",
+    model: null,
+    effort: null,
+    permission_mode: null,
+    revision: 0,
+    created_at: 1,
+  };
+  let pending = [entry];
+  mocks.request.mockImplementation(async (_, command) => {
+    if (command.method === "message_queue") {
+      return {
+        kind: "message_queue",
+        entries: pending,
+        paused: false,
+        reason: null,
+      };
+    }
+    if (command.method === "take_queued_message") {
+      pending = [];
+      return { kind: "queued_message_taken", entry };
+    }
+    return { kind: "files", entries: [] };
+  });
+
+  const draftKey = JSON.stringify(["local", "s"]);
+  p.drafts.update(draftKey, { text: "先补充一个背景前提：" });
+
+  render(
+    <Conversation {...p} session={{ ...session("s"), status: "running" }} />,
+  );
+  expect(screen.queryByText(/来自侧边对话/)).toBeNull();
+  fireEvent.click(
+    await screen.findByRole("button", {
+      name: /排队消息更多操作：> Error: connection reset by peer\s+为什么这段日志会报错？/,
+    }),
+  );
+  fireEvent.click(screen.getByRole("menuitem", { name: "编辑消息" }));
+
+  await waitFor(() =>
+    expect(p.drafts.get(draftKey)).toMatchObject({
+      text: "先补充一个背景前提：\n\n> Error: connection reset by peer\n\n为什么这段日志会报错？",
+      quotes: undefined,
+    }),
+  );
+  expect(screen.queryByLabelText("引用的文本片段")).toBeNull();
+});
+
+it("preserves Side Chat quote provenance when taking a genuinely forwarded queued message back and resending", async () => {
+  const p = props();
+  const entry = {
+    request_id: "queued-side-quote",
+    text: forwardedQuotePrompt("> 侧聊排查结论\n\n请按这个方案调整", {
+      count: 1,
+      placement: "leading",
+    }),
+    model: null,
+    effort: null,
+    permission_mode: null,
+    revision: 0,
+    created_at: 1,
+  };
+  let pending = [entry];
+  mocks.request.mockImplementation(async (_, command) => {
+    if (command.method === "message_queue") {
+      return {
+        kind: "message_queue",
+        entries: pending,
+        paused: false,
+        reason: null,
+      };
+    }
+    if (command.method === "take_queued_message") {
+      pending = [];
+      return { kind: "queued_message_taken", entry };
+    }
+    return { kind: "files", entries: [] };
+  });
+
+  const draftKey = JSON.stringify(["local", "s"]);
+  render(
+    <Conversation {...p} session={{ ...session("s"), status: "running" }} />,
+  );
+  expect(await screen.findByText(/来自侧边对话/)).toBeTruthy();
+
+  fireEvent.click(
+    screen.getByRole("button", {
+      name: "排队消息更多操作：请按这个方案调整",
+    }),
+  );
+  fireEvent.click(screen.getByRole("menuitem", { name: "编辑消息" }));
+
+  await waitFor(() =>
+    expect(p.drafts.get(draftKey)).toMatchObject({
+      text: "请按这个方案调整",
+      quotes: ["侧聊排查结论"],
+    }),
+  );
+  expect(screen.getByLabelText("引用的文本片段")).toBeTruthy();
+
+  fireEvent.change(input(), {
+    target: { value: "请按这个方案调整并补测试" },
+  });
+  await act(async () => {
+    fireEvent.click(screen.getByRole("button", { name: "加入队列" }));
+  });
+  expect(p.send).toHaveBeenCalledWith(
+    forwardedQuotePrompt("> 侧聊排查结论\n\n请按这个方案调整并补测试", {
+      count: 1,
+      placement: "leading",
+    }),
+    null,
+    null,
+    null,
+  );
+});
+
+it("marks launch-receipt background tasks as unconfirmed instead of completed when Conversation disconnects", async () => {
+  const p = props();
+  const bgEvents = [
+    {
+      seq: 1,
+      session_id: "s",
+      at: 1000,
+      event: { kind: "user" as const, text: "run suite", request_id: "r1" },
+    },
+    {
+      seq: 1.5,
+      session_id: "s",
+      at: 1500,
+      event: {
+        kind: "tool" as const,
+        id: "read-1",
+        name: "Read",
+        input: { file_path: "README.md" },
+      },
+    },
+    {
+      seq: 1.6,
+      session_id: "s",
+      at: 1600,
+      event: {
+        kind: "tool_result" as const,
+        id: "read-1",
+        content: "ok",
+        is_error: false,
+      },
+    },
+    {
+      seq: 2,
+      session_id: "s",
+      at: 2000,
+      event: {
+        kind: "tool" as const,
+        id: "bg-tool-1",
+        name: "Bash",
+        input: {
+          description: "Run long benchmark",
+          command: "python3 bench.py",
+          run_in_background: true,
+        },
+      },
+    },
+    {
+      seq: 3,
+      session_id: "s",
+      at: 3000,
+      event: {
+        kind: "tool_result" as const,
+        id: "bg-tool-1",
+        content: "Command running in background with ID: bg-bench-1",
+        is_error: false,
+      },
+    },
+    {
+      seq: 4,
+      session_id: "s",
+      at: 4000,
+      event: {
+        kind: "state" as const,
+        status: "running" as const,
+        message: null,
+      },
+    },
+  ];
+
+  const view = render(
+    <Conversation
+      {...p}
+      connected={true}
+      session={{ ...session("s"), status: "running" }}
+      events={bgEvents}
+      subagents={{
+        tasks: [],
+        backgroundTasks: [
+          {
+            id: "bg-bench-1",
+            native_id: "bg-bench-1",
+            tool_use_id: "bg-tool-1",
+            title: "Run long benchmark",
+            command: "python3 bench.py",
+            status: "running",
+            summary: null,
+            started_at: 2000,
+            updated_at: 3000,
+          },
+        ],
+        loading: false,
+        error: "",
+        truncated: false,
+      }}
+    />,
+  );
+  expect(screen.getByText(/正在探索文件并后台运行 1 条命令/)).toBeTruthy();
+
+  // Host disconnects: `useSubagents` downgrades running background task to `unknown`;
+  // `Conversation` must render the unconfirmed status rather than dropping `liveTurnTasks` and showing completed.
+  view.rerender(
+    <Conversation
+      {...p}
+      connected={false}
+      session={{ ...session("s"), status: "running" }}
+      events={bgEvents}
+      subagents={{
+        tasks: [],
+        backgroundTasks: [
+          {
+            id: "bg-bench-1",
+            native_id: "bg-bench-1",
+            tool_use_id: "bg-tool-1",
+            title: "Run long benchmark",
+            command: "python3 bench.py",
+            status: "unknown",
+            summary: null,
+            started_at: 2000,
+            updated_at: 3000,
+          },
+        ],
+        loading: false,
+        error: "",
+        truncated: false,
+      }}
+    />,
+  );
+  expect(screen.getAllByText("结果待确认").length).toBeGreaterThan(0);
+  expect(screen.queryByText(/后台运行了 1 条命令/)).toBeNull();
+
+  // Reconnecting when the background task vanished from the active list WITHOUT a settled
+  // `completed` record must also stay `unconfirmed`, never falsely showing completed.
+  view.rerender(
+    <Conversation
+      {...p}
+      connected={true}
+      session={{ ...session("s"), status: "completed" }}
+      events={[
+        ...bgEvents.slice(0, -1),
+        {
+          seq: 5,
+          session_id: "s",
+          at: 5000,
+          event: { kind: "text" as const, text: "Done." },
+        },
+        {
+          seq: 6,
+          session_id: "s",
+          at: 6000,
+          event: {
+            kind: "state" as const,
+            status: "completed" as const,
+            message: null,
+          },
+        },
+      ]}
+      subagents={{
+        tasks: [],
+        backgroundTasks: [],
+        settledBackgroundTasks: [],
+        loading: false,
+        error: "",
+        truncated: false,
+      }}
+    />,
+  );
+  expect(screen.getByText(/探索 1 处 · 1 项待确认/)).toBeTruthy();
 });

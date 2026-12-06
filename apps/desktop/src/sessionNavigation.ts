@@ -6,18 +6,71 @@ export type HostedSession = Session & { hostId: string };
 export function sessionKey(hostId: string, id: string) {
   return JSON.stringify([hostId, id]);
 }
+export type SessionSidebarActivity =
+  | { kind: "running" }
+  | { kind: "background"; reason: "sideChat" | "tasks" }
+  | { kind: "waiting"; reason: "main" | "sideChat" | "tasks" }
+  | { kind: "idle" };
+
+export function sessionSidebarActivity(
+  session: Session,
+  options?: {
+    agentOpen?: boolean;
+    hostConnected?: boolean;
+    activeTasks?: "running" | "waiting" | "idle";
+  },
+): SessionSidebarActivity {
+  if (session.status === "running") return { kind: "running" };
+  if (session.status === "waiting") return { kind: "waiting", reason: "main" };
+  if (options?.hostConnected !== false) {
+    if (session.side_chat_status === "running") {
+      return { kind: "background", reason: "sideChat" };
+    }
+    if (session.side_chat_status === "waiting") {
+      return { kind: "waiting", reason: "sideChat" };
+    }
+  }
+  if (options?.hostConnected && !session.agent_close_pending) {
+    if (options.activeTasks === "running") {
+      return { kind: "background", reason: "tasks" };
+    }
+    if (options.activeTasks === "waiting") {
+      return { kind: "waiting", reason: "tasks" };
+    }
+    if (
+      options.agentOpen &&
+      options.activeTasks !== "idle" &&
+      session.agent_session_busy === true
+    ) {
+      return { kind: "background", reason: "tasks" };
+    }
+  }
+  return { kind: "idle" };
+}
+
 export function effectiveSessionActivityStatus(
   session: Session,
+  hostConnected = true,
 ): Session["status"] {
-  if (session.status === "running" || session.side_chat_status === "running") {
+  if (
+    session.status === "running" ||
+    (hostConnected && session.side_chat_status === "running")
+  ) {
     return "running";
   }
-  if (session.status === "waiting" || session.side_chat_status === "waiting") {
+  if (
+    session.status === "waiting" ||
+    (hostConnected && session.side_chat_status === "waiting")
+  ) {
     return "waiting";
   }
   return session.status;
 }
-export function hasActiveSideChat(session: Session): boolean {
+export function hasActiveSideChat(
+  session: Session,
+  hostConnected = true,
+): boolean {
+  if (!hostConnected) return false;
   return (
     session.side_chat_status === "running" ||
     session.side_chat_status === "waiting"
@@ -48,6 +101,8 @@ export function recentSessions(
             ...session,
             ...liveSession,
             side_chat_status: liveSession.side_chat_status,
+            agent_session_open: liveSession.agent_session_open,
+            agent_session_busy: liveSession.agent_session_busy,
             hostId,
             updated_at,
           }
@@ -132,6 +187,7 @@ export function readPinnedCache(): Record<string, Session[]> {
           (rows as Session[]).map((session) => ({
             ...session,
             agent_session_open: undefined,
+            agent_session_busy: undefined,
             side_chat_status: undefined,
           })),
         ]),

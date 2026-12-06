@@ -10,8 +10,12 @@ import { memo, useMemo } from "react";
 import { FileText, Folder } from "lucide-react";
 import { AttachmentImage } from "./AttachmentImage";
 import { referenceKind } from "./referenceMessage";
-import { extractQuotedSnippets, userMessageContent } from "./annotations";
-import { AnnotationSummary, QuoteSummary } from "./AnnotationUI";
+import {
+  extractForwardedQuotes,
+  userMessageContent,
+  type ForwardedQuoteSource,
+} from "./annotations";
+import { AnnotationSummary, ForwardedQuoteSummary } from "./AnnotationUI";
 
 export const UserMessage = memo(function UserMessage({
   text,
@@ -22,6 +26,7 @@ export const UserMessage = memo(function UserMessage({
   sessionId,
   connected = false,
   active = true,
+  quoteSource,
 }: {
   text: string;
   at: number;
@@ -31,21 +36,25 @@ export const UserMessage = memo(function UserMessage({
   sessionId?: string;
   connected?: boolean;
   active?: boolean;
+  quoteSource?: ForwardedQuoteSource;
 }) {
   const content = useMemo(() => {
     const parsed = userMessageContent(text);
-    const extracted = extractQuotedSnippets(
+    if (!quoteSource) {
+      return { ...parsed, quotes: [] as string[] };
+    }
+    const forwarded = extractForwardedQuotes(
       parsed.text,
       parsed.references,
-      parsed.annotations.length > 0 || parsed.references.length > 0,
+      parsed.forwardedQuoteManifest,
     );
     return {
       ...parsed,
-      text: extracted.text,
-      quotes: extracted.quotes,
-      references: extracted.references,
+      text: forwarded.text,
+      references: forwarded.references,
+      quotes: forwarded.quotes,
     };
-  }, [text]);
+  }, [text, quoteSource]);
   const { inlineReferences, blockReferences } = useMemo(() => {
     const inline = content.references.filter(
       (ref) => ref.inlineOffset !== undefined && !ref.attachmentKind,
@@ -63,8 +72,14 @@ export const UserMessage = memo(function UserMessage({
     <ImageGalleryBoundary>
       <div className="user-message-group">
         {(content.quotes.length > 0 || content.annotations.length > 0) && (
-          <div className="user-message-context-summaries">
-            <QuoteSummary quotes={content.quotes} active={active} />
+          <div className="user-message-chips">
+            {quoteSource && content.quotes.length > 0 && (
+              <ForwardedQuoteSummary
+                quotes={content.quotes}
+                source={quoteSource}
+                active={active}
+              />
+            )}
             <AnnotationSummary entries={content.annotations} active={active} />
           </div>
         )}

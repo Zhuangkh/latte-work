@@ -448,4 +448,21 @@ describe("Latte UI Kit (src/ui)", () => {
     expect(screen.getByRole("dialog", { name: "SSH 认证" })).toBeTruthy();
     expect(screen.queryByRole("listbox", { name: "界面字体" })).toBeNull();
   });
+
+  it("renders pulsing dots for running and breathing terminal prompt for background StatusSignal", () => {
+    const { container, rerender } = render(<StatusSignal status="running" />);
+    const signal = container.querySelector(".ui-signal-dots");
+    expect(signal).not.toBeNull();
+    expect(signal?.querySelectorAll("i")).toHaveLength(3);
+
+    rerender(<StatusSignal status="background" />);
+    const bgSignal = container.querySelector(".ui-signal-terminal");
+    expect(bgSignal).not.toBeNull();
+    expect(bgSignal?.getAttribute("aria-label")).toBe("后台执行中");
+    expect(
+      bgSignal
+        ?.querySelector("svg.ui-terminal-prompt")
+        ?.getAttribute("data-animated"),
+    ).toBe("true");
+  });
 });

@@ -131,9 +131,8 @@ export function SubagentTranscript({
             memory={processMemory}
           >
             <ProcessSummary
-              label={
-                processCount === 1 && elapsed ? `用时 ${elapsed}` : "执行过程"
-              }
+              items={segment.items}
+              duration={processCount === 1 && elapsed ? elapsed : undefined}
             />
             {() => (
               <div className="turn-process-content">

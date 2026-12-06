@@ -244,18 +244,19 @@ button.annotation-marker:active:not(:disabled) {
 .annotation-summary {
   margin: 0 0 8px;
 }
-.user-message-context-summaries,
-.user-message-group > .annotation-summary {
+.user-message-chips {
   display: flex;
   justify-content: flex-end;
   flex-wrap: wrap;
   gap: 6px;
-}
-.user-message-context-summaries {
   margin: 0 0 8px;
 }
-.user-message-context-summaries > .annotation-summary {
+.user-message-chips > .annotation-summary {
   margin: 0;
+}
+.user-message-group > .annotation-summary {
+  display: flex;
+  justify-content: flex-end;
 }
 .annotation-chip {
   display: inline-flex;
@@ -268,8 +269,8 @@ button.annotation-marker:active:not(:disabled) {
   background: var(--color-hover);
   box-shadow: var(--shadow-well);
 }
-.user-message-context-summaries .annotation-chip,
-.user-message-group > .annotation-summary .annotation-chip {
+.user-message-group > .annotation-summary .annotation-chip,
+.user-message-chips .annotation-chip {
   background: var(--color-surface);
 }
 .annotation-chip:has(button:disabled) {

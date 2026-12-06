@@ -10,7 +10,7 @@ import { afterEach, expect, it, vi } from "vitest";
 import { LinkHandling } from "./LinkHandling";
 import { MessageActionsProvider } from "./MessageContent";
 import { UserMessage } from "./UserMessage";
-import { annotationPrompt } from "./annotations";
+import { forwardedQuotePrompt } from "./annotations";
 import { legacyReferenceMarker, referencePrompt } from "./referenceMessage";
 import { readWorkspace } from "./workspaceState";
 const mocks = vi.hoisted(() => ({ copyText: vi.fn(), load: vi.fn() }));
@@ -253,58 +253,66 @@ it("renders @ file and directory references inline inside the user message bubbl
   ).toHaveLength(1);
 });
 
-it("collapses side-chat quoted snippets into an annotation-style chip above the user bubble and opens the quote dialog on click", async () => {
-  const quoteText = [
-    "三、变更文件与全套验证状态",
-    "修改文件（均位于隔离 worktree）：",
-    "",
-    "src/ra2/opponents.mjs: 动态视野姿态状态机 + 5 项缺陷修复。",
-  ].join("\n");
-  const formattedQuote = quoteText
-    .split("\n")
-    .map((line) => `> ${line}`)
-    .join("\n");
-  const userQuestion =
-    "先不让模型重跑。使用上一轮模型写的策略，来用最新的 server + npc 策略，来跑个分";
-  const prefixLen = formattedQuote.length + 2;
-  const prompt = referencePrompt(`${formattedQuote}\n\n${userQuestion}`, [
-    {
-      name: "opponents.mjs",
-      path: "src/ra2/opponents.mjs",
-      directory: false,
-      inlineOffset: prefixLen + 8,
-    },
-  ]);
-
-  const view = render(<UserMessage text={prompt} at={Date.now()} active />);
-  const bubble = view.container.querySelector(".user-message")!;
-  // Quoted snippet must NOT expand raw inside the user message bubble
-  expect(bubble.textContent).not.toContain("三、变更文件与全套验证状态");
-  expect(bubble.textContent).toContain("先不让模型重跑。");
-  // Inline @ reference offset remains exact after peeling off the quote prefix
-  expect(bubble.querySelector(".user-inline-reference")?.textContent).toContain(
-    "opponents.mjs",
+it("collapses forwarded quotes from side chat and main chat into an annotation-style origin chip", async () => {
+  const longQuote =
+    "上轮的同一行冒号反例已修复；还剩 1 个 Must fix。\n\n准入建议: Request changes。";
+  const mainMessage = forwardedQuotePrompt(
+    `${longQuote
+      .split("\n")
+      .map((line) => `> ${line}`)
+      .join("\n")}\n\n继续修复`,
+    { count: 1, placement: "leading" },
   );
 
-  const chipBtn = screen.getByRole("button", { name: "文本片段" });
-  expect(chipBtn.getAttribute("aria-expanded")).toBe("false");
+  const mainView = render(
+    <UserMessage text={mainMessage} at={1} quoteSource="side" />,
+  );
+  expect(mainView.container.querySelector(".user-message")?.textContent).toBe(
+    "继续修复",
+  );
+  expect(mainView.container.querySelector("blockquote")).toBeNull();
 
-  fireEvent.click(chipBtn);
-  const dialog = await screen.findByRole("dialog", { name: "引用的文本片段" });
-  expect(dialog.querySelector("blockquote")?.textContent).toBe(quoteText);
-});
+  const sideChip = screen.getByRole("button", { name: "来自侧边对话" });
+  fireEvent.click(sideChip);
+  const sideDialog = await screen.findByRole("dialog", {
+    name: "来自侧边对话的引用",
+  });
+  expect(sideDialog.textContent).toContain("上轮的同一行冒号反例已修复");
+  fireEvent.keyDown(sideDialog, { key: "Escape" });
+  expect(
+    screen.queryByRole("dialog", { name: "来自侧边对话的引用" }),
+  ).toBeNull();
+  cleanup();
 
-it("collapses quote-only prompts paired with annotations into side-by-side summary chips", () => {
-  const prompt = annotationPrompt("> 侧边结论一\n\n> 侧边结论二", [
-    {
-      id: "ann-1",
-      quote: "原文片段",
-      comment: "补充说明",
-      source: { message: 1, start: 0, end: 4 },
-    },
-  ]);
-  const view = render(<UserMessage text={prompt} at={Date.now()} active />);
-  expect(view.container.querySelector(".user-message")).toBeNull();
-  expect(screen.getByRole("button", { name: "2 段文本片段" })).toBeTruthy();
-  expect(screen.getByRole("button", { name: "1 条注释" })).toBeTruthy();
+  const sideMessage = forwardedQuotePrompt(
+    "> 第一处主对话上下文\n\n> 第二处主对话上下文\n\n为什么这里会触发超时？",
+    { count: 2, placement: "leading" },
+  );
+  const sideView = render(
+    <UserMessage text={sideMessage} at={2} quoteSource="main" />,
+  );
+  expect(sideView.container.querySelector(".user-message")?.textContent).toBe(
+    "为什么这里会触发超时？",
+  );
+  const mainChip = screen.getByRole("button", { name: "来自主对话 · 2 条" });
+  fireEvent.click(mainChip);
+  const mainDialog = await screen.findByRole("dialog", {
+    name: "来自主对话的引用",
+  });
+  expect(mainDialog.textContent).toContain("第一处主对话上下文");
+  expect(mainDialog.textContent).toContain("第二处主对话上下文");
+  cleanup();
+
+  // Handwritten Markdown blockquotes in Main Chat or Side Chat render as normal Markdown, never labelled as forwarded
+  const handwritten = render(
+    <UserMessage
+      text={"> Error: ECONNRESET\n\n为什么这段手写引用报错？"}
+      at={3}
+      quoteSource="side"
+    />,
+  );
+  expect(screen.queryByRole("button", { name: /来自侧边对话/ })).toBeNull();
+  expect(
+    handwritten.container.querySelector("blockquote")?.textContent,
+  ).toContain("Error: ECONNRESET");
 });

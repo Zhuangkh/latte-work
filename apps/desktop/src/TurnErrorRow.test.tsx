@@ -66,4 +66,41 @@ describe("TurnErrorRow", () => {
       "Info:",
     );
   });
+
+  it("displays compact elapsed duration, status pill for structured causes, and step/token tooltip without duplicating generic 执行失败 titles", () => {
+    const { container, rerender } = render(
+      <TurnErrorRow
+        message={raw429}
+        duration="28m 51s"
+        stepCount={88}
+        usage={{
+          input_tokens: 100,
+          cache_read_tokens: 0,
+          cache_write_tokens: 0,
+          output_tokens: 3450,
+          model_time_ms: 1000,
+          steps: 88,
+        }}
+      />,
+    );
+    const toggle = container.querySelector(".turn-error-toggle")!;
+    expect(toggle.querySelector(".turn-error-meta")?.textContent).toBe(
+      "28m 51s",
+    );
+    expect(toggle.querySelector(".activity-status.warning")?.textContent).toBe(
+      "执行失败",
+    );
+    expect(toggle.getAttribute("title")).toContain("共 88 步");
+    expect(toggle.getAttribute("title")).toContain("3,450 tokens");
+
+    rerender(<TurnErrorRow message="exit status 1" duration="14s" />);
+    const genericToggle = container.querySelector(".turn-error-toggle")!;
+    expect(genericToggle.querySelector(".turn-error-title")?.textContent).toBe(
+      "执行失败",
+    );
+    expect(genericToggle.querySelector(".turn-error-meta")?.textContent).toBe(
+      "14s",
+    );
+    expect(genericToggle.querySelector(".activity-status")).toBeNull();
+  });
 });

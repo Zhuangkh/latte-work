@@ -23,6 +23,7 @@ import {
   MAX_COMMENT,
   MAX_QUOTE,
   type Annotation,
+  type ForwardedQuoteSource,
 } from "./annotations";
 import "./annotations.css";
 
@@ -522,28 +523,30 @@ export function AnnotationSummary({
   );
 }
 
-export function QuoteSummary({
+export function ForwardedQuoteSummary({
   quotes,
+  source,
   active = true,
 }: {
-  quotes: string[];
+  quotes: readonly string[];
+  source: ForwardedQuoteSource;
   active?: boolean;
 }) {
-  const trigger = useRef<HTMLButtonElement>(null);
   const [anchor, setAnchor] = useState<Rect | null>(null);
+  const trigger = useRef<HTMLButtonElement>(null);
   useEffect(() => {
-    if (!active || !quotes.length) {
-      setAnchor(null);
-    }
+    if (!active || !quotes.length) setAnchor(null);
   }, [active, quotes.length]);
   const close = () => {
     setAnchor(null);
-    queueMicrotask(() => {
-      if (trigger.current?.isConnected && !isHiddenOrInert(trigger.current))
-        trigger.current.focus({ preventScroll: true });
-    });
+    trigger.current?.focus({ preventScroll: true });
   };
   if (!quotes.length) return null;
+  const originLabel = source === "side" ? "来自侧边对话" : "来自主对话";
+  const chipLabel =
+    quotes.length > 1 ? `${originLabel} · ${quotes.length} 条` : originLabel;
+  const dialogLabel =
+    source === "side" ? "来自侧边对话的引用" : "来自主对话的引用";
   return (
     <div className="annotation-summary">
       <div className="annotation-chip">
@@ -559,15 +562,13 @@ export function QuoteSummary({
           }}
         >
           <Quote size={13} />
-          <span>
-            {quotes.length === 1 ? "文本片段" : `${quotes.length} 段文本片段`}
-          </span>
+          <span>{chipLabel}</span>
         </button>
       </div>
       {anchor && active && (
         <AnnotationPopover
           anchor={anchor}
-          label="引用的文本片段"
+          label={dialogLabel}
           maxWidth={460}
           gap={8}
           className="annotation-list-popover"
@@ -576,9 +577,11 @@ export function QuoteSummary({
           <ol className="annotation-list">
             {quotes.map((quote, index) => (
               <li key={index}>
-                <span className="annotation-index">{index + 1}</span>
+                {quotes.length > 1 && (
+                  <span className="annotation-index">{index + 1}</span>
+                )}
                 <div className="annotation-copy">
-                  <span>所选文本：</span>
+                  <span>{originLabel}：</span>
                   <blockquote>{quote}</blockquote>
                 </div>
               </li>

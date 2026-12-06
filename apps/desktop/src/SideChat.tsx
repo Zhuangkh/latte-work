@@ -4,7 +4,6 @@ import { ApprovalCard } from "./ApprovalCard";
 import { Composer } from "./Composer";
 import { ComposerAction } from "./ComposerAction";
 import { leadingSlashCommand, referencePrompt } from "./composerActions";
-import { referenceMessage } from "./referenceMessage";
 import { ModelPicker, type ModelPickerHandle } from "./ModelPicker";
 import { modelSelectionScope } from "./modelSelectionScope";
 import { PermissionPicker } from "./PermissionPicker";
@@ -15,6 +14,8 @@ import { MessageActionsProvider } from "./MessageContent";
 import { useSessionMessageActions } from "./useSessionMessageActions";
 import {
   annotationError,
+  annotationPrompt,
+  forwardedQuotePrompt,
   userMessageContent,
   type Annotation,
 } from "./annotations";
@@ -1024,12 +1025,19 @@ function SideChatPane({
     );
     const sendText = formattedQuotes.length
       ? (() => {
-          const parsed = referenceMessage(prompt);
-          if (leadingSlashCommand(prompt)) {
+          const parsed = userMessageContent(prompt);
+          if (leadingSlashCommand(parsed.text)) {
             const leading = parsed.text.length - parsed.text.trimStart().length;
             const trimmed = parsed.text.trim();
+            const quotedBody = [trimmed, ...formattedQuotes]
+              .filter(Boolean)
+              .join("\n\n");
+            const withQuotes = forwardedQuotePrompt(quotedBody, {
+              count: formattedQuotes.length,
+              placement: "trailing",
+            });
             return referencePrompt(
-              [trimmed, ...formattedQuotes].filter(Boolean).join("\n\n"),
+              annotationPrompt(withQuotes, parsed.annotations),
               parsed.references.map((ref) =>
                 ref.inlineOffset !== undefined
                   ? {
@@ -1044,10 +1052,23 @@ function SideChatPane({
             );
           }
           const quoteBlock = formattedQuotes.join("\n\n");
-          const body = parsed.text || "请结合主会话解释引用的文本。";
-          const prefixLen = quoteBlock ? quoteBlock.length + 2 : 0;
+          const body =
+            parsed.text ||
+            (parsed.annotations.length || parsed.references.length
+              ? ""
+              : "请结合主会话解释引用的文本。");
+          const prefixLen = quoteBlock
+            ? body
+              ? quoteBlock.length + 2
+              : quoteBlock.length
+            : 0;
+          const quotedBody = [quoteBlock, body].filter(Boolean).join("\n\n");
+          const withQuotes = forwardedQuotePrompt(quotedBody, {
+            count: formattedQuotes.length,
+            placement: "leading",
+          });
           return referencePrompt(
-            [quoteBlock, body].filter(Boolean).join("\n\n"),
+            annotationPrompt(withQuotes, parsed.annotations),
             parsed.references.map((ref) =>
               ref.inlineOffset !== undefined
                 ? { ...ref, inlineOffset: ref.inlineOffset + prefixLen }
@@ -1117,7 +1138,7 @@ function SideChatPane({
               !readError && <WorkingStatus label="正在读取记录…" animated />}
             <MessageActionsProvider value={openFile ? messageActions : {}}>
               <TurnTranscript key={key} events={effectiveEvents}>
-                {(item) => {
+                {(item, { turn }) => {
                   if (item.type === "user")
                     return (
                       <UserMessage
@@ -1129,6 +1150,7 @@ function SideChatPane({
                         sessionId={effectiveSession?.id}
                         connected={connected}
                         active={active}
+                        quoteSource="main"
                       />
                     );
                   if (item.type === "assistant")
@@ -1178,7 +1200,18 @@ function SideChatPane({
                   if (v.kind === "notice")
                     return <p className="notice">{v.text}</p>;
                   if (v.kind === "state" && v.status === "failed" && v.message)
-                    return <TurnErrorRow message={v.message} />;
+                    return (
+                      <TurnErrorRow
+                        message={v.message}
+                        duration={
+                          turn.durationCompact && turn.durationCompact !== "0s"
+                            ? turn.durationCompact
+                            : undefined
+                        }
+                        stepCount={turn.stepCount}
+                        usage={turn.usage}
+                      />
+                    );
                   if (
                     v.kind === "state" &&
                     (v.message || v.status === "unknown")

@@ -1,4 +1,4 @@
-import type { ComponentProps, ReactNode } from "react";
+import type { ComponentProps, ReactNode, SVGProps } from "react";
 import {
   CheckCircle2,
   CircleAlert,
@@ -9,15 +9,67 @@ import {
 } from "lucide-react";
 
 export type SignalKind =
-  "running" | "waiting" | "unread" | "failed" | "unknown" | "idle";
+  | "running"
+  | "background"
+  | "waiting"
+  | "unread"
+  | "failed"
+  | "unknown"
+  | "idle";
 
 const SIGNAL_LABELS: Record<Exclude<SignalKind, "idle">, string> = {
   running: "执行中",
+  background: "后台执行中",
   waiting: "等待确认",
   unread: "未读",
   failed: "执行失败",
   unknown: "状态待确认",
 };
+
+/**
+ * Simplified `>_` terminal prompt glyph used for command/subagent execution rows
+ * and background-running status signals (`animated` pulses the prompt and cursor).
+ */
+export function TerminalPromptIcon({
+  size = 14,
+  animated = false,
+  className,
+  ...props
+}: Omit<SVGProps<SVGSVGElement>, "children"> & {
+  size?: number;
+  animated?: boolean;
+}) {
+  return (
+    <svg
+      width={size}
+      height={size}
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth={2.25}
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden="true"
+      data-animated={animated ? "true" : undefined}
+      className={["ui-terminal-prompt", className ?? ""]
+        .filter(Boolean)
+        .join(" ")}
+      {...props}
+    >
+      <polyline
+        className="ui-terminal-prompt-chevron"
+        points="4 17 10 11 4 5"
+      />
+      <line
+        className="ui-terminal-prompt-cursor"
+        x1="12"
+        x2="20"
+        y1="19"
+        y2="19"
+      />
+    </svg>
+  );
+}
 
 /**
  * Global 5-state status signal grammar (silence when idle/completed).
@@ -41,6 +93,18 @@ export function StatusSignal({
         <i />
         <i />
         <i />
+      </span>
+    );
+  }
+  if (status === "background") {
+    return (
+      <span
+        className="ui-signal-terminal"
+        role="img"
+        aria-label={text}
+        title={tip}
+      >
+        <TerminalPromptIcon size={13.5} animated />
       </span>
     );
   }

@@ -2,7 +2,9 @@ import { describe, expect, it } from "vitest";
 import type { Event, EventKind } from "./protocol";
 import {
   activityTranscript,
+  countWrittenFileLines,
   diffStringLines,
+  netToolsDiffStat,
   toolDisplayParts,
   toolGroupLabel,
   toolInputDiffStat,
@@ -527,4 +529,33 @@ it("keeps execution failures inside the linked approval after allowing", () => {
       approvalTool: { status: "failed", output: expect.anything() },
     },
   ]);
+});
+
+it("counts POSIX trailing-newline Write creations without adding an extra blank line", () => {
+  expect(countWrittenFileLines("")).toBe(0);
+  expect(countWrittenFileLines("\n")).toBe(1);
+  expect(countWrittenFileLines("alpha\n")).toBe(1);
+  expect(countWrittenFileLines("alpha\nbeta\ngamma\n")).toBe(3);
+  expect(countWrittenFileLines("alpha\r\nbeta\r\n")).toBe(2);
+
+  const trailingNewlineWrite: ToolActivity = {
+    key: 91,
+    type: "tool",
+    name: "Write",
+    input: {
+      file_path: "src/created.ts",
+      content:
+        "export const a = 1;\nexport const b = 2;\nexport const c = 3;\n",
+    },
+    output: "File created successfully at: src/created.ts",
+    status: "completed",
+  };
+  expect(toolInputDiffStat(trailingNewlineWrite)).toEqual({
+    added: 3,
+    removed: 0,
+  });
+  expect(netToolsDiffStat([trailingNewlineWrite])).toEqual({
+    added: 3,
+    removed: 0,
+  });
 });

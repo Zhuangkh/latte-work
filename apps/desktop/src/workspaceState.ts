@@ -44,7 +44,12 @@ export type WorkspaceTab = {
     }
   | { id: string; kind: "subagent"; taskId: string; title: string }
   | { id: string; kind: "browser"; url: string; title: string }
-  | { id: string; kind: "terminal"; terminal: TerminalInfo }
+  | {
+      id: string;
+      kind: "terminal";
+      terminal: TerminalInfo;
+      sessionId?: string;
+    }
 );
 export interface WorkspaceState {
   tabs: WorkspaceTab[];
@@ -201,7 +206,9 @@ export function readWorkspace(key: string): WorkspaceState {
                       : tab.kind === "terminal" &&
                         tab.terminal?.id === tab.id &&
                         typeof tab.terminal.project_id === "string" &&
-                        typeof tab.terminal.title === "string";
+                        typeof tab.terminal.title === "string" &&
+                        (tab.sessionId === undefined ||
+                          typeof tab.sessionId === "string");
         if (valid) ids.add(tab.id);
         return valid;
       });

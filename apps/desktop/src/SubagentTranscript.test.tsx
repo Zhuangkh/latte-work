@@ -42,7 +42,10 @@ it("keeps the native delivered child report outside later tools and a receipt", 
   );
   const report = screen.getByText("完整子评审报告");
   expect(report.closest("details")).toBeNull();
-  const process = screen.getByText("用时 3s").closest("details")!;
+  const process = screen.getByText("编辑 1 个文件").closest("details")!;
+  expect(process.querySelector(".turn-process-duration")?.textContent).toBe(
+    "3s",
+  );
   expect(process.open).toBe(false);
   expect(screen.queryByText("交付完成")).toBeNull();
   expect(
@@ -114,7 +117,7 @@ it("folds child commentary together with tools after completion", () => {
     new Date(task.updated_at).toISOString(),
   );
   expect(screen.getAllByRole("button", { name: "复制回复" })).toHaveLength(1);
-  const details = screen.getByText("用时 3s").closest("details")!;
+  const details = screen.getByText("探索 1 处").closest("details")!;
   expect(details.open).toBe(false);
   details.open = true;
   fireEvent(details, new window.Event("toggle"));
@@ -129,7 +132,7 @@ it("folds child commentary together with tools after completion", () => {
       elapsed="3s"
     />,
   );
-  expect(screen.getByText("用时 3s").closest("details")!.open).toBe(false);
+  expect(screen.getByText("探索 1 处").closest("details")!.open).toBe(false);
 });
 it.each(["failed", "stopped", "unknown", "paused"] as const)(
   "retains actual process evidence for %s children",
@@ -155,7 +158,7 @@ it("does not claim a missing tool result succeeded after completion and marks pa
     />,
   );
   expect(screen.getByText("未收到最终输出")).toBeTruthy();
-  const details = screen.getByText("用时 3s").closest("details")!;
+  const details = screen.getByText("发起 1 项操作").closest("details")!;
   details.open = true;
   fireEvent(details, new window.Event("toggle"));
   expect(screen.getByText("结果待确认")).toBeTruthy();
@@ -190,7 +193,9 @@ it("shows the normalized delivered report instead of the task delivery receipt",
   expect(screen.getByText("历史报告正文").closest("details")).toBeNull();
   expect(screen.queryByText(receipt)).toBeNull();
   expect(screen.getByRole("button", { name: "复制回复" })).toBeTruthy();
-  expect(screen.getByText("用时 3s").closest("details")!.open).toBe(false);
+  expect(screen.getByText("执行 1 项操作").closest("details")!.open).toBe(
+    false,
+  );
 });
 
 it("reads all pages before claiming a final answer or folding the process", () => {
@@ -222,7 +227,7 @@ it("reads all pages before claiming a final answer or folding the process", () =
     />,
   );
   expect(screen.getByText("完整最终正文").closest("details")).toBeNull();
-  expect(screen.getByText("用时 3s").closest("details")!.open).toBe(false);
+  expect(screen.getByText("探索 1 处").closest("details")!.open).toBe(false);
   expect(screen.queryByText(/显示上限/)).toBeNull();
 });
 it("restores manual child expansion after a temporary history refresh", () => {

@@ -70,14 +70,17 @@ function Harness({
   const dock = useComposerTaskDock(scope, state, hidden);
   return (
     <div className="composer-wrap">
-      <ComposerTaskDrawer
-        dock={dock}
-        onOpenSubagents={onOpenSubagents}
-        onOpenSubagent={onOpenSubagent}
-      />
       <div className="composer-context">
         <ComposerTaskTriggers dock={dock} />
+        <ComposerTaskDrawer
+          dock={dock}
+          onOpenSubagents={onOpenSubagents}
+          onOpenSubagent={onOpenSubagent}
+        />
       </div>
+      <button type="button" data-testid="outside-button">
+        外部区域
+      </button>
     </div>
   );
 }
@@ -104,7 +107,7 @@ describe("ComposerTaskDock", () => {
     expect(container.querySelector(".composer-task-drawer")).toBeNull();
   });
 
-  it("starts collapsed by default, toggles upward drawers for 子智能体 and 后台任务, and ticks elapsed durations", () => {
+  it("renders borderless ghost triggers, opens an anchored popover, and ticks elapsed durations", () => {
     vi.useFakeTimers();
     vi.setSystemTime(165_000);
 
@@ -155,38 +158,46 @@ describe("ComposerTaskDock", () => {
     const subTrigger = screen.getByRole("button", { name: /子智能体/ });
     const bgTrigger = screen.getByRole("button", { name: /后台任务/ });
 
+    expect(subTrigger.classList.contains("ui-btn--ghost")).toBe(true);
+    expect(subTrigger.classList.contains("ui-btn--subtle")).toBe(false);
+    expect(bgTrigger.classList.contains("ui-btn--ghost")).toBe(true);
     expect(subTrigger.getAttribute("aria-expanded")).toBe("false");
     expect(bgTrigger.getAttribute("aria-expanded")).toBe("false");
     expect(within(subTrigger).getByText("2")).toBeTruthy();
     expect(within(bgTrigger).getByText("1")).toBeTruthy();
     expect(container.querySelector(".composer-task-drawer")).toBeNull();
 
-    // Expand 子智能体 upward above .composer-context
+    // Expand subagents popover inside .composer-context
     fireEvent.click(subTrigger);
     expect(subTrigger.getAttribute("aria-expanded")).toBe("true");
     const subDrawer = screen.getByRole("region", { name: "运行中的子智能体" });
-    expect(
-      subDrawer.nextElementSibling?.classList.contains("composer-context"),
-    ).toBe(true);
+    expect(subDrawer.closest(".composer-context")).not.toBeNull();
     expect(within(subDrawer).getByText("检查协议定义")).toBeTruthy();
     expect(within(subDrawer).getByText("Explore · Grep")).toBeTruthy();
     expect(within(subDrawer).getByText("1m5s")).toBeTruthy();
     // Paused subagent must not display last_tool per design contract
     expect(within(subDrawer).queryByText(/Bash/)).toBeNull();
 
-    // Clicking a subagent row opens its detail tab
+    // Clicking a subagent row opens its detail tab and closes the floating popover
     fireEvent.click(
       within(subDrawer).getByRole("button", { name: /检查协议定义/ }),
     );
     expect(openSubagent).toHaveBeenCalledWith(sub1);
+    expect(container.querySelector(".composer-task-drawer")).toBeNull();
 
-    // Clicking 查看全部 opens the workspace Subagents tab
+    // Reopen and click "view all" -> opens workspace Subagents tab and closes popover
+    fireEvent.click(subTrigger);
+    const reopenedSubDrawer = screen.getByRole("region", {
+      name: "运行中的子智能体",
+    });
     fireEvent.click(
-      within(subDrawer).getByRole("button", { name: "查看全部" }),
+      within(reopenedSubDrawer).getByRole("button", { name: "查看全部" }),
     );
     expect(openSubagents).toHaveBeenCalledOnce();
+    expect(container.querySelector(".composer-task-drawer")).toBeNull();
 
-    // Switch directly to 后台任务
+    // Open background-tasks popover and switch directly between triggers
+    fireEvent.click(subTrigger);
     fireEvent.click(bgTrigger);
     expect(subTrigger.getAttribute("aria-expanded")).toBe("false");
     expect(bgTrigger.getAttribute("aria-expanded")).toBe("true");
@@ -201,10 +212,68 @@ describe("ComposerTaskDock", () => {
     });
     expect(within(bgDrawer).getByText("48s")).toBeTruthy();
 
-    // Escape collapses the drawer and restores focus to the active trigger
-    fireEvent.keyDown(bgDrawer, { key: "Escape" });
+    // Escape collapses the popover even when focus stays on the trigger, restoring focus
+    subTrigger.focus();
+    fireEvent.keyDown(window, { key: "Escape" });
     expect(container.querySelector(".composer-task-drawer")).toBeNull();
     expect(document.activeElement).toBe(bgTrigger);
+  });
+
+  it("dismisses on outside pointerdown and clamps horizontal anchor within composer-context", () => {
+    const state: SubagentsState = {
+      tasks: [makeSubagent({ id: "sub-1", status: "running" })],
+      backgroundTasks: [makeBackgroundTask({ id: "bg-1", status: "running" })],
+      loading: false,
+      error: "",
+      truncated: false,
+    };
+
+    const { container } = render(<Harness state={state} />);
+    const contextEl =
+      container.querySelector<HTMLElement>(".composer-context")!;
+    const bgTrigger = screen.getByRole("button", { name: /后台任务/ });
+
+    vi.spyOn(contextEl, "getBoundingClientRect").mockReturnValue({
+      x: 40,
+      y: 300,
+      left: 40,
+      top: 300,
+      right: 440,
+      bottom: 328,
+      width: 400,
+      height: 28,
+      toJSON: () => ({}),
+    });
+    vi.spyOn(bgTrigger, "getBoundingClientRect").mockReturnValue({
+      x: 160,
+      y: 300,
+      left: 160,
+      top: 300,
+      right: 260,
+      bottom: 328,
+      width: 100,
+      height: 28,
+      toJSON: () => ({}),
+    });
+
+    fireEvent.click(bgTrigger);
+    const drawer = screen.getByRole("region", { name: "运行中的后台任务" });
+    Object.defineProperty(drawer, "offsetWidth", {
+      configurable: true,
+      value: 360,
+    });
+    act(() => {
+      window.dispatchEvent(new Event("resize"));
+    });
+    // rawLeft = 160 - 40 = 120; maxLeft = 400 - 360 = 40 -> clamped to 40px
+    expect(drawer.style.left).toBe("40px");
+
+    // Clicking outside dismisses without stealing focus back to trigger
+    const outsideButton = screen.getByTestId("outside-button");
+    outsideButton.focus();
+    fireEvent.pointerDown(outsideButton);
+    expect(container.querySelector(".composer-task-drawer")).toBeNull();
+    expect(document.activeElement).toBe(outsideButton);
   });
 
   it("auto-collapses and hides as soon as active tasks finish or the session changes", () => {
@@ -229,7 +298,7 @@ describe("ComposerTaskDock", () => {
       screen.getByRole("region", { name: "运行中的后台任务" }),
     ).toBeTruthy();
 
-    // Task finishes -> drawer and trigger both disappear
+    // Task finishes -> popover and trigger both disappear
     view.rerender(<Harness scope="local:s1" state={finishedState} />);
     expect(
       screen.queryByRole("region", { name: "运行中的后台任务" }),

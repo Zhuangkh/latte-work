@@ -61,7 +61,8 @@ pub fn lane(request: &Request) -> Lane {
         | Request::GitInfo { .. }
         | Request::GitCommits { .. }
         | Request::GitReview { .. }
-        | Request::GitReviewDiff { .. } => Lane::Metadata,
+        | Request::GitReviewDiff { .. }
+        | Request::TerminalWorkdir { .. } => Lane::Metadata,
         _ => Lane::Read,
     }
 }

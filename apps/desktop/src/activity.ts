@@ -4,8 +4,10 @@ import { toolOutput, type ToolImage } from "./toolOutput";
 
 export interface ToolActivity {
   key: number;
+  id?: string;
   type: "tool";
   name: string;
+  background?: boolean;
   input?: JsonValue;
   output?: JsonValue;
   /** Present when `output` is a size-bounded preview of a larger payload. */
@@ -123,10 +125,18 @@ export function activityTranscript(
     }
     const value = item.value;
     if (value.kind === "tool") {
+      const isBackground =
+        value.name.toLowerCase() === "monitor" ||
+        (typeof value.input === "object" &&
+          value.input !== null &&
+          !Array.isArray(value.input) &&
+          value.input.run_in_background === true);
       const tool: ToolActivity = {
         key: item.key,
+        ...(value.id ? { id: value.id } : {}),
         type: "tool",
         name: value.name,
+        ...(isBackground ? { background: true } : {}),
         input: value.input,
         status: "pending",
       };
@@ -769,6 +779,16 @@ export function diffStringLines(
   return { ops, added, removed, approximate };
 }
 
+export function countWrittenFileLines(content: string): number {
+  if (content.length === 0) return 0;
+  const body = content.endsWith("\r\n")
+    ? content.slice(0, -2)
+    : content.endsWith("\n")
+      ? content.slice(0, -1)
+      : content;
+  return body.split("\n").length;
+}
+
 /** Compute lightweight line-level +/- counts for Edit/MultiEdit/Write inputs. */
 export function toolInputDiffStat(
   tool: ToolActivity,
@@ -777,10 +797,8 @@ export function toolInputDiffStat(
   const input = tool.input;
   if (!input || typeof input !== "object" || Array.isArray(input))
     return undefined;
-  const countLines = (text: string) =>
-    text.length === 0 ? 0 : text.split("\n").length;
   if (kind === "write" && typeof input.content === "string") {
-    return { added: countLines(input.content), removed: 0 };
+    return { added: countWrittenFileLines(input.content), removed: 0 };
   }
   if (kind === "edit") {
     const oldStr = typeof input.old_string === "string" ? input.old_string : "";
@@ -816,6 +834,231 @@ export function toolInputDiffStat(
   return undefined;
 }
 
+/**
+ * Compute net line-level +/- counts across sequential confirmed Edit/MultiEdit/Write
+ * calls by folding consecutive patches per file path, so editing a file and reverting
+ * it back to its original contents yields zero net diff instead of summing intermediate hunks.
+ * `Write` only counts as `+N` when the tool result explicitly confirms brand-new file creation;
+ * overwriting an existing file has an unknown prior baseline without `TurnChanges`.
+ */
+export function netToolsDiffStat(
+  tools: readonly ToolActivity[],
+): { added: number; removed: number } | undefined {
+  interface FilePatchState {
+    startedFromWrite: boolean;
+    ambiguous: boolean;
+    regions: Array<{ before: string; after: string }>;
+  }
+
+  const byFile = new Map<string, FilePatchState>();
+  const knownExistingPaths = new Set<string>();
+  let anonymousAdded = 0;
+  let anonymousRemoved = 0;
+  let hasAmbiguousWrite = false;
+
+  const applyEdit = (
+    state: FilePatchState,
+    oldStr: string,
+    newStr: string,
+    replaceAll: boolean,
+  ) => {
+    if ((!oldStr && !newStr) || oldStr === newStr) return;
+    if (replaceAll && oldStr.length > 0) {
+      let matchedAny = false;
+      for (const region of state.regions) {
+        if (region.after.includes(oldStr)) {
+          region.after = region.after.split(oldStr).join(newStr);
+          matchedAny = true;
+        }
+      }
+      if (matchedAny) return;
+    }
+    if (oldStr.length > 0) {
+      for (const region of state.regions) {
+        const idx = region.after.indexOf(oldStr);
+        if (idx >= 0) {
+          region.after =
+            region.after.slice(0, idx) +
+            newStr +
+            region.after.slice(idx + oldStr.length);
+          return;
+        }
+      }
+      // Handle subsequent edits whose `old_string` wraps one or more prior hunks with surrounding context.
+      const wrapped: Array<{
+        regionIdx: number;
+        start: number;
+        end: number;
+      }> = [];
+      let searchFrom = 0;
+      for (let i = 0; i < state.regions.length; i++) {
+        const candidate = state.regions[i].after;
+        if (!candidate) continue;
+        const pos = oldStr.indexOf(candidate, searchFrom);
+        if (pos >= 0) {
+          wrapped.push({
+            regionIdx: i,
+            start: pos,
+            end: pos + candidate.length,
+          });
+          searchFrom = pos + candidate.length;
+        }
+      }
+      if (wrapped.length > 0) {
+        let mergedBefore = "";
+        let cursor = 0;
+        const absorbed = new Set<number>();
+        for (const match of wrapped) {
+          mergedBefore += oldStr.slice(cursor, match.start);
+          mergedBefore += state.regions[match.regionIdx].before;
+          cursor = match.end;
+          absorbed.add(match.regionIdx);
+        }
+        mergedBefore += oldStr.slice(cursor);
+        const firstIdx = wrapped[0].regionIdx;
+        const remaining = state.regions.filter((_, idx) => !absorbed.has(idx));
+        remaining.splice(Math.min(firstIdx, remaining.length), 0, {
+          before: mergedBefore,
+          after: newStr,
+        });
+        state.regions = remaining;
+        return;
+      }
+    }
+    if (state.startedFromWrite) {
+      state.ambiguous = true;
+      return;
+    }
+    state.regions.push({ before: oldStr, after: newStr });
+  };
+
+  for (const tool of tools) {
+    if (tool.status !== "completed") continue;
+    const kind = tool.name.toLowerCase();
+    const input = tool.input;
+    const rawPath =
+      input && typeof input === "object" && !Array.isArray(input)
+        ? field(input, "file_path") ||
+          field(input, "path") ||
+          field(input, "target_file")
+        : "";
+    if (kind === "read") {
+      if (rawPath) knownExistingPaths.add(rawPath);
+      continue;
+    }
+    if (kind !== "write" && kind !== "edit" && kind !== "multiedit") continue;
+    if (
+      !input ||
+      typeof input !== "object" ||
+      Array.isArray(input) ||
+      !rawPath
+    ) {
+      if (kind === "write") {
+        hasAmbiguousWrite = true;
+      } else {
+        const stat = toolInputDiffStat(tool);
+        if (stat && !stat.approximate) {
+          anonymousAdded += stat.added;
+          anonymousRemoved += stat.removed;
+        }
+      }
+      continue;
+    }
+
+    let state = byFile.get(rawPath);
+    if (!state) {
+      state = { startedFromWrite: false, ambiguous: false, regions: [] };
+      byFile.set(rawPath, state);
+    }
+    if (state.ambiguous) continue;
+
+    if (kind === "write" && typeof input.content === "string") {
+      if (state.startedFromWrite && state.regions.length > 0) {
+        state.regions = [{ before: "", after: input.content }];
+      } else if (
+        !knownExistingPaths.has(rawPath) &&
+        state.regions.length === 0 &&
+        isConfirmedNewFileWrite(tool)
+      ) {
+        state.startedFromWrite = true;
+        state.regions = [{ before: "", after: input.content }];
+        knownExistingPaths.add(rawPath);
+      } else {
+        state.ambiguous = true;
+        knownExistingPaths.add(rawPath);
+      }
+      continue;
+    }
+
+    knownExistingPaths.add(rawPath);
+    if (kind === "edit") {
+      const oldStr =
+        typeof input.old_string === "string" ? input.old_string : "";
+      const newStr =
+        typeof input.new_string === "string" ? input.new_string : "";
+      applyEdit(state, oldStr, newStr, input.replace_all === true);
+      continue;
+    }
+
+    if (kind === "multiedit" && Array.isArray(input.edits)) {
+      for (const entry of input.edits) {
+        if (entry && typeof entry === "object" && !Array.isArray(entry)) {
+          const oldStr =
+            typeof entry.old_string === "string" ? entry.old_string : "";
+          const newStr =
+            typeof entry.new_string === "string" ? entry.new_string : "";
+          applyEdit(state, oldStr, newStr, entry.replace_all === true);
+        }
+      }
+    }
+  }
+
+  if (hasAmbiguousWrite) return undefined;
+  let added = anonymousAdded;
+  let removed = anonymousRemoved;
+  for (const state of byFile.values()) {
+    if (state.ambiguous) return undefined;
+    if (state.startedFromWrite && state.regions.length === 1) {
+      added += countWrittenFileLines(state.regions[0].after);
+      continue;
+    }
+    for (const region of state.regions) {
+      if (region.before === region.after) continue;
+      const hunk = diffStringLines(region.before, region.after);
+      if (!hunk.approximate) {
+        added += hunk.added;
+        removed += hunk.removed;
+      }
+    }
+  }
+
+  return added > 0 || removed > 0 ? { added, removed } : undefined;
+}
+
+export function isConfirmedNewFileWrite(tool: ToolActivity): boolean {
+  const output = tool.output;
+  const text =
+    typeof output === "string"
+      ? output
+      : Array.isArray(output)
+        ? output
+            .map((item) =>
+              typeof item === "string"
+                ? item
+                : item &&
+                    typeof item === "object" &&
+                    typeof (item as { text?: unknown }).text === "string"
+                  ? (item as { text: string }).text
+                  : "",
+            )
+            .filter(Boolean)
+            .join("\n")
+        : "";
+  return /^(?:File created successfully\b|Created new file\b)/i.test(
+    text.trimStart(),
+  );
+}
+
 /** Structured two-tone verb + target parts for calm scannable tool rows. */
 export function toolDisplayParts(
   tool: ToolActivity,
@@ -849,27 +1092,35 @@ export function toolDisplayParts(
           }
         : { verb: "编辑文件", target: "", ...diffMeta };
     }
-    case "write":
+    case "write": {
+      const confirmedNewDiff = isConfirmedNewFileWrite(tool)
+        ? toolInputDiffStat(tool)
+        : undefined;
       return path
         ? {
             verb: tool.status === "completed" ? "已写入" : "写入",
             target: path,
             monoTarget: true,
-            diff: toolInputDiffStat(tool),
+            diff: confirmedNewDiff,
           }
-        : { verb: "写入文件", target: "", diff: toolInputDiffStat(tool) };
+        : { verb: "写入文件", target: "", diff: confirmedNewDiff };
+    }
     case "bash":
+    case "monitor": {
+      const isBg = tool.background || kind === "monitor";
+      const verb = isBg ? "后台运行" : "运行";
       if (description) {
-        const cleaned = description.replace(/^运行\s*/, "");
-        return { verb: "运行", target: cleaned || description };
+        const cleaned = description.replace(/^(?:后台)?运行\s*/, "");
+        return { verb, target: cleaned || description };
       }
       if (command)
         return {
-          verb: "运行",
+          verb,
           target: command.replace(/\s+/g, " "),
           monoTarget: true,
         };
-      return { verb: "运行命令", target: "" };
+      return { verb: isBg ? "后台运行命令" : "运行命令", target: "" };
+    }
     case "glob":
       return pattern
         ? { verb: "查找", target: pattern, monoTarget: true }
@@ -912,7 +1163,15 @@ export function toolLabel(tool: ToolActivity, compact = false): string {
     case "write":
       return path ? `写入 ${path}` : "写入文件";
     case "bash":
-      return description || (command ? `运行 ${command}` : "运行命令");
+    case "monitor": {
+      const prefix =
+        tool.background || tool.name.toLowerCase() === "monitor"
+          ? "后台运行"
+          : "运行";
+      return (
+        description || (command ? `${prefix} ${command}` : `${prefix}命令`)
+      );
+    }
     case "glob":
       return pattern ? `查找文件 ${pattern}` : "查找文件";
     case "grep":
@@ -929,6 +1188,7 @@ function summarizeCompletedTools(tools: ToolActivity[]): string {
   let searchCount = 0;
   let editCount = 0;
   let bashCount = 0;
+  let bgBashCount = 0;
   let agentCount = 0;
   let otherCount = 0;
   const editedPaths = new Set<string>();
@@ -941,18 +1201,21 @@ function summarizeCompletedTools(tools: ToolActivity[]): string {
     else if (kind === "edit" || kind === "multiedit" || kind === "write") {
       editCount++;
       if (path) editedPaths.add(path);
-    } else if (kind === "bash") bashCount++;
+    } else if (kind === "monitor" || (kind === "bash" && tool.background))
+      bgBashCount++;
+    else if (kind === "bash") bashCount++;
     else if (kind === "task" || kind === "agent" || kind === "subagent")
       agentCount++;
     else otherCount++;
   }
 
   const exploreCount = readCount + searchCount;
+  const totalBashCount = bashCount + bgBashCount;
   const editedFileCount = editedPaths.size || editCount;
   const clauses: string[] = [];
 
   if (exploreCount > 0) {
-    if (editCount === 0 && bashCount === 0 && agentCount === 0) {
+    if (editCount === 0 && totalBashCount === 0 && agentCount === 0) {
       if (readCount > 0 && searchCount > 0)
         clauses.push(`探索了 ${readCount} 个文件并搜索代码`);
       else if (readCount > 0) clauses.push(`探索了 ${readCount} 个文件`);
@@ -963,7 +1226,7 @@ function summarizeCompletedTools(tools: ToolActivity[]): string {
   }
   if (editCount > 0) {
     clauses.push(
-      clauses.length === 0 && bashCount === 0
+      clauses.length === 0 && totalBashCount === 0
         ? `编辑了 ${editedFileCount} 个文件`
         : editedFileCount > 1
           ? `编辑了 ${editedFileCount} 个文件`
@@ -974,6 +1237,9 @@ function summarizeCompletedTools(tools: ToolActivity[]): string {
     clauses.push(
       clauses.length === 0 ? `运行了 ${bashCount} 条命令` : "运行了命令",
     );
+  }
+  if (bgBashCount > 0) {
+    clauses.push(`后台运行了 ${bgBashCount} 条命令`);
   }
   if (agentCount > 0) {
     clauses.push(
@@ -1008,7 +1274,7 @@ function summarizeUnconfirmedTools(tools: ToolActivity[]): string {
     else if (kind === "glob" || kind === "grep") searchCount++;
     else if (kind === "write") writeCount++;
     else if (kind === "edit" || kind === "multiedit") editCount++;
-    else if (kind === "bash") bashCount++;
+    else if (kind === "bash" || kind === "monitor") bashCount++;
     else if (kind === "task" || kind === "agent" || kind === "subagent")
       agentCount++;
     else otherCount++;

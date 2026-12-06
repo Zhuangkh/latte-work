@@ -7,7 +7,7 @@ import {
 } from "react";
 import { ChevronDown, ChevronUp, LoaderCircle } from "lucide-react";
 import type { TranscriptTurn } from "./TurnTranscript";
-import { extractQuotedSnippets, userMessageContent } from "./annotations";
+import { extractForwardedQuotes, userMessageContent } from "./annotations";
 
 export const TURN_PAGE_SIZE = 12;
 
@@ -16,8 +16,12 @@ export function turnNavigationEntries(turns: TranscriptTurn[]) {
     // A history page can start halfway through a turn. It has no known prompt
     // and must not acquire a fabricated navigation marker.
     if (turn.user?.type !== "user") return [];
-    const parsed = userMessageContent(turn.user.text);
-    const content = extractQuotedSnippets(parsed.text, parsed.references);
+    const content = userMessageContent(turn.user.text);
+    const forwarded = extractForwardedQuotes(
+      content.text,
+      content.references,
+      content.forwardedQuoteManifest,
+    );
     const reply = [...turn.visible]
       .reverse()
       .find((item) => item.type === "assistant");
@@ -25,7 +29,8 @@ export function turnNavigationEntries(turns: TranscriptTurn[]) {
       {
         key: turn.key,
         prompt: excerpt(
-          content.text ||
+          forwarded.text ||
+            forwarded.quotes[0] ||
             content.references.map((reference) => reference.name).join("、"),
           240,
         ),

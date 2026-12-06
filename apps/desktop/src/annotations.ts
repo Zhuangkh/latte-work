@@ -1,6 +1,16 @@
 import type { ComposerReference } from "./pasteAttachments";
 import { referenceMessage } from "./referenceMessage";
 
+export type ForwardedQuoteSource = "main" | "side";
+
+export interface ForwardedQuoteManifest {
+  count: number;
+  placement: "leading" | "trailing";
+}
+
+export const forwardedQuoteMarker = "\n\n<!-- latte-work-quotes:v1 ";
+const forwardedQuoteSuffix = " -->";
+
 export interface Annotation {
   id: string;
   quote: string;
@@ -105,125 +115,229 @@ export function annotationMessage(text: string): {
   }
 }
 
+function validForwardedQuoteManifest(
+  value: unknown,
+): value is ForwardedQuoteManifest {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  const m = value as Record<string, unknown>;
+  return (
+    Object.keys(m).every((key) => ["count", "placement"].includes(key)) &&
+    typeof m.count === "number" &&
+    Number.isSafeInteger(m.count) &&
+    m.count >= 1 &&
+    m.count <= 20 &&
+    (m.placement === "leading" || m.placement === "trailing")
+  );
+}
+
+/** Attach explicit provenance metadata so only genuine cross-chat quotes collapse. */
+export function forwardedQuotePrompt(
+  text: string,
+  manifest: ForwardedQuoteManifest,
+): string {
+  if (!validForwardedQuoteManifest(manifest)) return text;
+  return `${text}${forwardedQuoteMarker}${JSON.stringify({
+    count: manifest.count,
+    placement: manifest.placement,
+  })}${forwardedQuoteSuffix}`;
+}
+
+export function forwardedQuoteMessage(text: string): {
+  text: string;
+  manifest?: ForwardedQuoteManifest;
+} {
+  const index = text.lastIndexOf(forwardedQuoteMarker);
+  if (index < 0 || !text.endsWith(forwardedQuoteSuffix)) return { text };
+  const rawJson = text.slice(
+    index + forwardedQuoteMarker.length,
+    text.length - forwardedQuoteSuffix.length,
+  );
+  if (rawJson.length > 256) return { text };
+  try {
+    const parsed: unknown = JSON.parse(rawJson);
+    if (!validForwardedQuoteManifest(parsed)) return { text };
+    return { text: text.slice(0, index), manifest: parsed };
+  } catch {
+    return { text };
+  }
+}
+
 export function userMessageContent(text: string) {
   const content = referenceMessage(text);
   const annotated = annotationMessage(content.text);
-  const references =
-    annotated.annotations.length > 0
-      ? content.references.map((entry) =>
-          entry.inlineOffset !== undefined
-            ? {
-                ...entry,
-                inlineOffset: Math.min(
-                  entry.inlineOffset,
-                  annotated.text.length,
-                ),
-              }
-            : entry,
-        )
-      : content.references;
-  return { ...content, ...annotated, references };
+  const quoteParsed = forwardedQuoteMessage(annotated.text);
+  const strippedManifests =
+    annotated.annotations.length > 0 || quoteParsed.manifest !== undefined;
+  const references = strippedManifests
+    ? content.references.map((entry) =>
+        entry.inlineOffset !== undefined
+          ? {
+              ...entry,
+              inlineOffset: Math.min(
+                entry.inlineOffset,
+                quoteParsed.text.length,
+              ),
+            }
+          : entry,
+      )
+    : content.references;
+  return {
+    ...content,
+    text: quoteParsed.text,
+    annotations: annotated.annotations,
+    references,
+    ...(quoteParsed.manifest
+      ? { forwardedQuoteManifest: quoteParsed.manifest }
+      : {}),
+  };
 }
 
-function unquoteBlock(block: string): string | null {
-  if (!block) return null;
+function parseQuoteParagraph(block: string): string | null {
   const lines = block.split("\n");
-  if (!lines.every((line) => line.startsWith(">"))) return null;
-  return lines
-    .map((line) => (line.startsWith("> ") ? line.slice(2) : line.slice(1)))
-    .join("\n");
+  if (!lines.length) return null;
+  const unquoted: string[] = [];
+  for (const line of lines) {
+    const match = line.match(/^>(?: ?(.*))?$/);
+    if (!match) return null;
+    unquoted.push(match[1] ?? "");
+  }
+  const joined = unquoted.join("\n");
+  return joined.trim() ? joined : null;
 }
 
 /**
- * Extract side-chat / reply quote blocks (`> ...`) from a persisted user prompt
- * so sent messages collapse quoted snippets into a compact disclosure chip
- * (matching `AnnotationSummary`) while keeping inline `@` offsets exact.
+ * Extracts cross-conversation `> ` quote blocks only when accompanied by an explicit
+ * `forwardedQuoteMarker` manifest, adjusting inline `@` reference offsets while
+ * leaving all user-authored Markdown blockquotes untouched.
  */
-export function extractQuotedSnippets(
+export function extractForwardedQuotes(
   text: string,
   references: ComposerReference[] = [],
-  allowQuoteOnly = false,
+  manifest?: ForwardedQuoteManifest,
 ): {
   text: string;
   quotes: string[];
   references: ComposerReference[];
 } {
-  const quotes: string[] = [];
+  if (!manifest || !validForwardedQuoteManifest(manifest)) {
+    return { text, quotes: [], references };
+  }
+
+  const blocks: {
+    raw: string;
+    start: number;
+    end: number;
+    quote: string | null;
+  }[] = [];
   let cursor = 0;
-  while (cursor < text.length) {
-    const sep = text.indexOf("\n\n", cursor);
-    if (sep < 0) break;
-    const candidate = text.slice(cursor, sep);
-    const unquoted = unquoteBlock(candidate);
-    if (unquoted === null) break;
-    const afterSep = sep + 2;
-    if (!text.slice(afterSep).trim()) break;
-    quotes.push(unquoted);
-    cursor = afterSep;
+  const separator = /\n{2,}/g;
+  for (let match = separator.exec(text); match; match = separator.exec(text)) {
+    const raw = text.slice(cursor, match.index);
+    blocks.push({
+      raw,
+      start: cursor,
+      end: match.index,
+      quote: parseQuoteParagraph(raw),
+    });
+    cursor = match.index + match[0].length;
+  }
+  const tail = text.slice(cursor);
+  if (tail.length > 0 || blocks.length > 0) {
+    blocks.push({
+      raw: tail,
+      start: cursor,
+      end: text.length,
+      quote: parseQuoteParagraph(tail),
+    });
+  }
+  if (blocks.length < manifest.count) {
+    return { text, quotes: [], references };
   }
 
-  if (quotes.length > 0) {
-    const body = text.slice(cursor);
-    if (allowQuoteOnly) {
-      const restQuote = unquoteBlock(body.trimEnd());
-      if (restQuote !== null) {
-        quotes.push(restQuote);
-        const zeroed = references.map((ref) =>
-          !ref.attachmentKind && ref.inlineOffset !== undefined
-            ? { ...ref, inlineOffset: 0 }
-            : ref,
-        );
-        return { text: "", quotes, references: zeroed };
+  if (manifest.placement === "leading") {
+    const targetBlocks = blocks.slice(0, manifest.count);
+    if (targetBlocks.some((b) => b.quote === null)) {
+      return { text, quotes: [], references };
+    }
+    const quotes = targetBlocks.map((b) => b.quote!);
+    if (manifest.count < blocks.length) {
+      const bodyStart = blocks[manifest.count].start;
+      if (
+        references.some(
+          (ref) =>
+            !ref.attachmentKind &&
+            ref.inlineOffset !== undefined &&
+            ref.inlineOffset < bodyStart,
+        )
+      ) {
+        return { text, quotes: [], references };
       }
+      const remaining = text.slice(bodyStart);
+      return {
+        text: remaining,
+        quotes,
+        references: references.map((ref) =>
+          ref.inlineOffset !== undefined
+            ? {
+                ...ref,
+                inlineOffset: Math.max(
+                  0,
+                  Math.min(remaining.length, ref.inlineOffset - bodyStart),
+                ),
+              }
+            : ref,
+        ),
+      };
     }
-    const adjusted = references.map((ref) =>
-      !ref.attachmentKind && ref.inlineOffset !== undefined
-        ? {
-            ...ref,
-            inlineOffset: Math.max(
-              0,
-              Math.min(body.length, ref.inlineOffset - cursor),
-            ),
-          }
-        : ref,
-    );
-    return { text: body, quotes, references: adjusted };
+    if (
+      references.some(
+        (ref) =>
+          !ref.attachmentKind &&
+          ref.inlineOffset !== undefined &&
+          ref.inlineOffset < text.length,
+      )
+    ) {
+      return { text, quotes: [], references };
+    }
+    return {
+      text: "",
+      quotes,
+      references: references.map((ref) =>
+        ref.inlineOffset !== undefined ? { ...ref, inlineOffset: 0 } : ref,
+      ),
+    };
   }
 
-  if (allowQuoteOnly && text.trim()) {
-    const onlyQuote = unquoteBlock(text.trimEnd());
-    if (onlyQuote !== null) {
-      const zeroed = references.map((ref) =>
-        !ref.attachmentKind && ref.inlineOffset !== undefined
-          ? { ...ref, inlineOffset: 0 }
+  if (blocks.length > manifest.count) {
+    const trailingStart = blocks.length - manifest.count;
+    const targetBlocks = blocks.slice(trailingStart);
+    if (targetBlocks.some((b) => b.quote === null)) {
+      return { text, quotes: [], references };
+    }
+    const quotes = targetBlocks.map((b) => b.quote!);
+    const remaining = text.slice(0, blocks[trailingStart - 1].end);
+    if (
+      references.some(
+        (ref) =>
+          !ref.attachmentKind &&
+          ref.inlineOffset !== undefined &&
+          ref.inlineOffset > remaining.length,
+      )
+    ) {
+      return { text, quotes: [], references };
+    }
+    return {
+      text: remaining,
+      quotes,
+      references: references.map((ref) =>
+        ref.inlineOffset !== undefined
+          ? {
+              ...ref,
+              inlineOffset: Math.min(remaining.length, ref.inlineOffset),
+            }
           : ref,
-      );
-      return { text: "", quotes: [onlyQuote], references: zeroed };
-    }
-  }
-
-  // Leading slash skills place formatted quotes at the end (`/skill ...\n\n> quote`).
-  if (text.trimStart().startsWith("/")) {
-    let end = text.length;
-    const trailingQuotes: string[] = [];
-    while (end > 0) {
-      const sep = text.lastIndexOf("\n\n", end - 1);
-      if (sep <= 0) break;
-      const candidate = text.slice(sep + 2, end);
-      const unquoted = unquoteBlock(candidate);
-      if (unquoted === null || !text.slice(0, sep).trim()) break;
-      trailingQuotes.unshift(unquoted);
-      end = sep;
-    }
-    if (trailingQuotes.length > 0) {
-      const body = text.slice(0, end);
-      const adjusted = references.map((ref) =>
-        !ref.attachmentKind && ref.inlineOffset !== undefined
-          ? { ...ref, inlineOffset: Math.min(ref.inlineOffset, body.length) }
-          : ref,
-      );
-      return { text: body, quotes: trailingQuotes, references: adjusted };
-    }
+      ),
+    };
   }
 
   return { text, quotes: [], references };

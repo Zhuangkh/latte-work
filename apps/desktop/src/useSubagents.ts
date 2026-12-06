@@ -6,6 +6,7 @@ import type { BackgroundTask, Event, Session, Subagent } from "./protocol";
 const empty = {
   tasks: [] as Subagent[],
   backgroundTasks: undefined as BackgroundTask[] | undefined,
+  settledBackgroundTasks: undefined as BackgroundTask[] | undefined,
   truncated: false,
 };
 
@@ -195,6 +196,7 @@ export interface SubagentsState {
   serverId?: string;
   tasks: Subagent[];
   backgroundTasks?: BackgroundTask[];
+  settledBackgroundTasks?: BackgroundTask[];
   loading: boolean;
   error: string;
   truncated: boolean;
@@ -228,6 +230,7 @@ export function useSubagents(
   const read = useCallback(async () => {
     const byId = new Map<string, Subagent>();
     let serverBackgroundTasks: BackgroundTask[] | undefined;
+    let serverSettledBackgroundTasks: BackgroundTask[] | undefined;
     let offset: number | undefined;
     let resets = 0;
     let truncated = false;
@@ -255,6 +258,12 @@ export function useSubagents(
       ) {
         serverBackgroundTasks = response.background_tasks;
       }
+      if (
+        (offset === undefined || restarted) &&
+        response.settled_background_tasks !== undefined
+      ) {
+        serverSettledBackgroundTasks = response.settled_background_tasks;
+      }
       for (const item of response.tasks) {
         byId.set(item.id, item);
       }
@@ -280,7 +289,12 @@ export function useSubagents(
           (a, b) => isActive(b) - isActive(a) || b.updated_at - a.updated_at,
         )
       : undefined;
-    return { tasks, backgroundTasks, truncated };
+    const settledBackgroundTasks = serverSettledBackgroundTasks
+      ? [...serverSettledBackgroundTasks].sort(
+          (a, b) => b.updated_at - a.updated_at,
+        )
+      : undefined;
+    return { tasks, backgroundTasks, settledBackgroundTasks, truncated };
   }, [hostId, sessionId]);
   const [liveScope, setLiveScope] = useState<string | null>(null);
   const [legacyScope, setLegacyScope] = useState<string | null>(null);
@@ -360,5 +374,8 @@ export function useSubagents(
             ? { ...task, status: "unknown" as const }
             : task,
         ),
+    settledBackgroundTasks: confirmedLive
+      ? state.settledBackgroundTasks
+      : undefined,
   };
 }

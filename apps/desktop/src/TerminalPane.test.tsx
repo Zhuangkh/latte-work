@@ -332,3 +332,65 @@ it("keeps a live terminal after nested-shell logout, read failure, or disconnect
   expect(screen.getByRole("button", { name: "状态提示" })).toBeTruthy();
   expect(mocks.onExited).not.toHaveBeenCalled();
 });
+
+it("emits onTerminalChange only when cwd or foreground_busy changes and routes imperative sendInput through serialized write_terminal", async () => {
+  let currentSnapshot: TerminalInfo = { ...terminal, cwd: "/work/root" };
+  mocks.request.mockImplementation(
+    async (_host: string, r: Request): Promise<Response> => {
+      if (r.method === "read_terminal") {
+        return {
+          kind: "terminal_output",
+          terminal: currentSnapshot,
+          data: [],
+          next: 0,
+          has_more: false,
+          truncated: false,
+        };
+      }
+      return { kind: "ok" };
+    },
+  );
+  const onChange = vi.fn();
+  let handle: {
+    sendInput: (text: string) => boolean;
+    focus: () => void;
+  } | null = null;
+
+  render(
+    <TerminalPane
+      hostId="local"
+      terminal={currentSnapshot}
+      active
+      connected
+      onExited={mocks.onExited}
+      onTerminalChange={onChange}
+      registerHandle={(h) => {
+        handle = h;
+      }}
+    />,
+  );
+  await act(async () => {
+    await vi.advanceTimersByTimeAsync(100);
+  });
+  expect(onChange).not.toHaveBeenCalled();
+
+  currentSnapshot = {
+    ...terminal,
+    cwd: "/work/logs",
+    foreground_busy: true,
+  };
+  await act(async () => {
+    await vi.advanceTimersByTimeAsync(100);
+  });
+  expect(onChange).toHaveBeenCalledTimes(1);
+  expect(onChange).toHaveBeenLastCalledWith(currentSnapshot);
+
+  await act(async () => {
+    expect(handle?.sendInput("\x05\x15cd -- '/work/root'\r")).toBe(true);
+  });
+  expect(mocks.request).toHaveBeenCalledWith("local", {
+    method: "write_terminal",
+    terminal_id: terminal.id,
+    data: Array.from(new TextEncoder().encode("\x05\x15cd -- '/work/root'\r")),
+  });
+});

@@ -5,10 +5,18 @@ import {
   ChevronUp,
   Terminal,
 } from "lucide-react";
-import { useEffect, useId, useMemo, useRef, useState } from "react";
+import {
+  useCallback,
+  useEffect,
+  useId,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import type { BackgroundTask, Subagent } from "./protocol";
 import { formatSubagentDuration } from "./SubagentsPanel";
-import { Button, Card, IconButton, StatusSignal } from "./ui";
+import { Button, IconButton, StatusSignal } from "./ui";
 import type { SubagentsState } from "./useSubagents";
 
 export type ComposerTaskCategory = "subagents" | "background";
@@ -17,12 +25,21 @@ function isActiveStatus(status: Subagent["status"]): boolean {
   return status === "running" || status === "paused";
 }
 
+function isInertElement(element: HTMLElement | null): boolean {
+  for (let cur = element; cur; cur = cur.parentElement) {
+    if (cur.inert || cur.hasAttribute("inert")) return true;
+  }
+  return false;
+}
+
 export interface ComposerTaskDockModel {
   drawerId: string;
   activeSubagents: Subagent[];
   activeBackgroundTasks: BackgroundTask[];
   expanded: ComposerTaskCategory | null;
   now: number;
+  triggersRef: React.RefObject<HTMLDivElement | null>;
+  drawerRef: React.RefObject<HTMLElement | null>;
   subagentsTriggerRef: React.RefObject<HTMLButtonElement | null>;
   backgroundTriggerRef: React.RefObject<HTMLButtonElement | null>;
   toggle: (category: ComposerTaskCategory) => void;
@@ -35,6 +52,8 @@ export function useComposerTaskDock(
   hidden = false,
 ): ComposerTaskDockModel {
   const drawerId = useId();
+  const triggersRef = useRef<HTMLDivElement | null>(null);
+  const drawerRef = useRef<HTMLElement | null>(null);
   const subagentsTriggerRef = useRef<HTMLButtonElement | null>(null);
   const backgroundTriggerRef = useRef<HTMLButtonElement | null>(null);
 
@@ -79,30 +98,72 @@ export function useComposerTaskDock(
     return () => clearInterval(timer);
   }, [expanded, hidden]);
 
-  const toggle = (category: ComposerTaskCategory) => {
-    setNow(Date.now());
-    setExpandedState((current) => {
-      const currentCategory = current.scope === scope ? current.category : null;
-      return {
-        scope,
-        category: currentCategory === category ? null : category,
-      };
-    });
-  };
+  const toggle = useCallback(
+    (category: ComposerTaskCategory) => {
+      setNow(Date.now());
+      setExpandedState((current) => {
+        const currentCategory =
+          current.scope === scope ? current.category : null;
+        return {
+          scope,
+          category: currentCategory === category ? null : category,
+        };
+      });
+    },
+    [scope],
+  );
 
-  const collapse = (restoreFocus = false) => {
-    const previous = expanded;
-    setExpandedState({ scope, category: null });
-    if (restoreFocus) {
-      const target =
-        previous === "subagents"
-          ? subagentsTriggerRef.current
-          : previous === "background"
-            ? backgroundTriggerRef.current
-            : null;
-      target?.focus();
-    }
-  };
+  const collapse = useCallback(
+    (restoreFocus = false) => {
+      const previous = expanded;
+      setExpandedState({ scope, category: null });
+      if (restoreFocus) {
+        const target =
+          previous === "subagents"
+            ? subagentsTriggerRef.current
+            : previous === "background"
+              ? backgroundTriggerRef.current
+              : null;
+        target?.focus();
+      }
+    },
+    [expanded, scope],
+  );
+
+  useEffect(() => {
+    if (!expanded || hidden) return;
+    const onPointerDown = (event: PointerEvent) => {
+      if (isInertElement(drawerRef.current ?? triggersRef.current)) return;
+      const target = event.target as Node | null;
+      if (
+        target &&
+        !drawerRef.current?.contains(target) &&
+        !triggersRef.current?.contains(target)
+      ) {
+        collapse(false);
+      }
+    };
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (
+        event.isComposing ||
+        event.defaultPrevented ||
+        isInertElement(drawerRef.current ?? triggersRef.current)
+      ) {
+        return;
+      }
+      if (event.key === "Escape") {
+        event.preventDefault();
+        event.stopPropagation();
+        collapse(true);
+      }
+    };
+    document.addEventListener("pointerdown", onPointerDown);
+    window.addEventListener("keydown", onKeyDown, true);
+    return () => {
+      document.removeEventListener("pointerdown", onPointerDown);
+      window.removeEventListener("keydown", onKeyDown, true);
+    };
+  }, [expanded, hidden, collapse]);
 
   return {
     drawerId,
@@ -110,6 +171,8 @@ export function useComposerTaskDock(
     activeBackgroundTasks,
     expanded,
     now,
+    triggersRef,
+    drawerRef,
     subagentsTriggerRef,
     backgroundTriggerRef,
     toggle,
@@ -122,8 +185,14 @@ export function ComposerTaskTriggers({
 }: {
   dock: ComposerTaskDockModel;
 }) {
-  const { activeSubagents, activeBackgroundTasks, expanded, drawerId, toggle } =
-    dock;
+  const {
+    activeSubagents,
+    activeBackgroundTasks,
+    expanded,
+    drawerId,
+    triggersRef,
+    toggle,
+  } = dock;
   if (activeSubagents.length === 0 && activeBackgroundTasks.length === 0) {
     return null;
   }
@@ -136,6 +205,7 @@ export function ComposerTaskTriggers({
 
   return (
     <div
+      ref={triggersRef}
       className="composer-task-triggers"
       role="group"
       aria-label="运行中的任务"
@@ -144,14 +214,15 @@ export function ComposerTaskTriggers({
         <button
           ref={dock.subagentsTriggerRef}
           type="button"
-          className="ui-btn ui-btn--subtle ui-btn--sm composer-task-trigger"
+          className="ui-btn ui-btn--ghost ui-btn--sm composer-task-trigger"
+          aria-haspopup="dialog"
           aria-expanded={expanded === "subagents"}
           aria-controls={expanded === "subagents" ? drawerId : undefined}
           data-active={expanded === "subagents" ? "true" : undefined}
           onClick={() => toggle("subagents")}
         >
           <StatusSignal
-            status={subagentsRunning ? "running" : "waiting"}
+            status={subagentsRunning ? "background" : "waiting"}
             label={subagentsRunning ? "运行中" : "已暂停"}
           />
           <span className="composer-task-trigger-label">子智能体</span>
@@ -169,14 +240,15 @@ export function ComposerTaskTriggers({
         <button
           ref={dock.backgroundTriggerRef}
           type="button"
-          className="ui-btn ui-btn--subtle ui-btn--sm composer-task-trigger"
+          className="ui-btn ui-btn--ghost ui-btn--sm composer-task-trigger"
+          aria-haspopup="dialog"
           aria-expanded={expanded === "background"}
           aria-controls={expanded === "background" ? drawerId : undefined}
           data-active={expanded === "background" ? "true" : undefined}
           onClick={() => toggle("background")}
         >
           <StatusSignal
-            status={backgroundRunning ? "running" : "waiting"}
+            status={backgroundRunning ? "background" : "waiting"}
             label={backgroundRunning ? "运行中" : "已暂停"}
           />
           <span className="composer-task-trigger-label">后台任务</span>
@@ -209,8 +281,72 @@ export function ComposerTaskDrawer({
     activeSubagents,
     activeBackgroundTasks,
     now,
+    drawerRef,
+    subagentsTriggerRef,
+    backgroundTriggerRef,
     collapse,
   } = dock;
+  const [drawerLeft, setDrawerLeft] = useState(0);
+
+  useLayoutEffect(() => {
+    if (!expanded) {
+      setDrawerLeft(0);
+      return;
+    }
+    const updatePosition = () => {
+      const drawerEl = drawerRef.current;
+      const triggerEl =
+        expanded === "subagents"
+          ? subagentsTriggerRef.current
+          : backgroundTriggerRef.current;
+      const containerEl =
+        (drawerEl?.offsetParent as HTMLElement | null) ??
+        drawerEl?.parentElement ??
+        null;
+      if (!drawerEl || !triggerEl || !containerEl) {
+        setDrawerLeft(0);
+        return;
+      }
+      const containerRect = containerEl.getBoundingClientRect();
+      const triggerRect = triggerEl.getBoundingClientRect();
+      const drawerWidth =
+        drawerEl.offsetWidth || drawerEl.getBoundingClientRect().width;
+      if (containerRect.width <= 0) {
+        setDrawerLeft(0);
+        return;
+      }
+      const rawLeft = triggerRect.left - containerRect.left;
+      const maxLeft = Math.max(0, containerRect.width - drawerWidth);
+      const nextLeft = Math.max(
+        0,
+        Math.min(Math.round(rawLeft), Math.round(maxLeft)),
+      );
+      setDrawerLeft((prev) => (prev === nextLeft ? prev : nextLeft));
+    };
+    updatePosition();
+    const containerEl =
+      (drawerRef.current?.offsetParent as HTMLElement | null) ??
+      drawerRef.current?.parentElement ??
+      null;
+    const observer =
+      typeof ResizeObserver !== "undefined" && containerEl
+        ? new ResizeObserver(updatePosition)
+        : null;
+    if (observer && containerEl) observer.observe(containerEl);
+    window.addEventListener("resize", updatePosition);
+    return () => {
+      observer?.disconnect();
+      window.removeEventListener("resize", updatePosition);
+    };
+  }, [
+    expanded,
+    activeSubagents.length,
+    activeBackgroundTasks.length,
+    drawerRef,
+    subagentsTriggerRef,
+    backgroundTriggerRef,
+  ]);
+
   if (!expanded) return null;
 
   const isSubagents = expanded === "subagents";
@@ -219,16 +355,12 @@ export function ComposerTaskDrawer({
     : activeBackgroundTasks.length;
 
   return (
-    <Card
+    <section
       id={drawerId}
+      ref={drawerRef}
       className="composer-task-drawer"
+      style={{ left: drawerLeft }}
       aria-label={isSubagents ? "运行中的子智能体" : "运行中的后台任务"}
-      onKeyDown={(event) => {
-        if (event.key === "Escape") {
-          event.stopPropagation();
-          collapse(true);
-        }
-      }}
     >
       <div className="composer-task-drawer-header">
         <div className="composer-task-drawer-heading">
@@ -246,7 +378,14 @@ export function ComposerTaskDrawer({
         </div>
         <div className="composer-task-drawer-actions">
           {isSubagents && onOpenSubagents && (
-            <Button variant="ghost" size="xs" onClick={onOpenSubagents}>
+            <Button
+              variant="ghost"
+              size="xs"
+              onClick={() => {
+                collapse(false);
+                onOpenSubagents();
+              }}
+            >
               查看全部
             </Button>
           )}
@@ -279,7 +418,9 @@ export function ComposerTaskDrawer({
                 <>
                   <span className="composer-task-row-lead">
                     <StatusSignal
-                      status={task.status === "paused" ? "waiting" : "running"}
+                      status={
+                        task.status === "paused" ? "waiting" : "background"
+                      }
                     />
                   </span>
                   <span className="composer-task-row-main">
@@ -317,7 +458,10 @@ export function ComposerTaskDrawer({
                       type="button"
                       className="composer-task-row composer-task-row--interactive"
                       title={task.title}
-                      onClick={() => onOpenSubagent(task)}
+                      onClick={() => {
+                        collapse(false);
+                        onOpenSubagent(task);
+                      }}
                     >
                       {content}
                     </button>
@@ -349,15 +493,11 @@ export function ComposerTaskDrawer({
                 >
                   <div className="composer-task-row" title={tip}>
                     <span className="composer-task-row-lead">
-                      {task.status === "paused" ? (
-                        <StatusSignal status="waiting" />
-                      ) : (
-                        <Terminal
-                          size={13.5}
-                          className="composer-task-row-icon"
-                          aria-hidden="true"
-                        />
-                      )}
+                      <StatusSignal
+                        status={
+                          task.status === "paused" ? "waiting" : "background"
+                        }
+                      />
                     </span>
                     <span className="composer-task-row-main">
                       <span className="composer-task-row-title">
@@ -387,6 +527,6 @@ export function ComposerTaskDrawer({
               );
             })}
       </div>
-    </Card>
+    </section>
   );
 }

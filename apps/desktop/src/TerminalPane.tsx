@@ -9,18 +9,27 @@ import { request, message } from "./api";
 import type { TerminalInfo } from "./protocol";
 import { useStatusIssues } from "./statusNotices";
 
+export interface TerminalPaneHandle {
+  sendInput: (text: string) => boolean;
+  focus: () => void;
+}
+
 export function TerminalPane({
   hostId,
   terminal,
   active: visible,
   connected,
   onExited,
+  onTerminalChange,
+  registerHandle,
 }: {
   hostId: string;
   terminal: TerminalInfo;
   active: boolean;
   connected: boolean;
   onExited: () => void;
+  onTerminalChange?: (terminal: TerminalInfo) => void;
+  registerHandle?: (handle: TerminalPaneHandle | null) => void;
 }) {
   const container = useRef<HTMLDivElement>(null);
   const instance = useRef<{ term: Terminal; fit: FitAddon } | null>(null);
@@ -31,6 +40,13 @@ export function TerminalPane({
   const writable = useRef(false);
   const pending = useRef(0);
   const chain = useRef(Promise.resolve());
+  const sendBytesRef = useRef<((data: Uint8Array) => boolean) | null>(null);
+  const onTerminalChangeRef = useRef(onTerminalChange);
+  onTerminalChangeRef.current = onTerminalChange;
+  const lastServerSnapshotRef = useRef<{ cwd?: string; busy?: boolean }>({
+    cwd: terminal.cwd,
+    busy: terminal.foreground_busy,
+  });
   const [error, setError] = useState("");
   const [revision, retry] = useState(0);
   const [ready, setReady] = useState(false);
@@ -88,11 +104,25 @@ export function TerminalPane({
 
   useEffect(
     () => () => {
+      sendBytesRef.current = null;
       instance.current?.term.dispose();
       instance.current = null;
     },
     [],
   );
+  useEffect(() => {
+    if (!registerHandle) return;
+    registerHandle({
+      sendInput: (text: string) => {
+        const ok =
+          sendBytesRef.current?.(new TextEncoder().encode(text)) ?? false;
+        if (ok) instance.current?.term.focus();
+        return ok;
+      },
+      focus: () => instance.current?.term.focus(),
+    });
+    return () => registerHandle(null);
+  }, [registerHandle]);
   useEffect(() => {
     if (!active || !container.current) return;
     if (!instance.current) {
@@ -114,12 +144,12 @@ export function TerminalPane({
       term.open(container.current);
       instance.current = { term, fit };
       // Each input is sent exactly once; transport failures never replay commands.
-      const input = (data: Uint8Array) => {
-        if (!writable.current) return;
+      const input = (data: Uint8Array): boolean => {
+        if (!writable.current) return false;
         if (pending.current + data.length > 64 * 1024) {
           setError("输入过多，尚未发送的内容已丢弃。请检查终端后继续。");
           writable.current = false;
-          return;
+          return false;
         }
         pending.current += data.length;
         chain.current = chain.current.then(async () => {
@@ -139,10 +169,12 @@ export function TerminalPane({
             pending.current -= data.length;
           }
         });
+        return true;
       };
-      term.onData((data) => input(new TextEncoder().encode(data)));
-      term.onBinary((data) =>
-        input(Uint8Array.from(data, (c) => c.charCodeAt(0))),
+      sendBytesRef.current = input;
+      term.onData((data) => void input(new TextEncoder().encode(data)));
+      term.onBinary(
+        (data) => void input(Uint8Array.from(data, (c) => c.charCodeAt(0))),
       );
       // Let the WebView handle native copy/paste rather than interpreting Cmd as shell input.
       term.attachCustomKeyEventHandler(
@@ -254,6 +286,17 @@ export function TerminalPane({
           );
         // Finish this batch even if the tab was hidden while xterm parsed it.
         cursor.current = response.next;
+        const nextBusy = response.terminal.foreground_busy;
+        if (
+          response.terminal.cwd !== lastServerSnapshotRef.current.cwd ||
+          nextBusy !== lastServerSnapshotRef.current.busy
+        ) {
+          lastServerSnapshotRef.current = {
+            cwd: response.terminal.cwd,
+            busy: nextBusy,
+          };
+          onTerminalChangeRef.current?.(response.terminal);
+        }
         if (response.terminal.exited && !response.has_more) {
           exited.current = true;
           setFinished(true);

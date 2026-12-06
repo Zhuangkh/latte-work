@@ -1,6 +1,5 @@
 import { useState } from "react";
 import {
-  Bot,
   ChevronRight,
   CircleAlert,
   CirclePause,
@@ -8,13 +7,13 @@ import {
   FileSearch,
   FileText,
   Folder,
-  LoaderCircle,
   Search,
-  Terminal,
   Wrench,
 } from "lucide-react";
 import {
   diffStringLines,
+  isConfirmedNewFileWrite,
+  netToolsDiffStat,
   toolDisplayParts,
   toolGroupLabel,
   toolInputDiffStat,
@@ -25,7 +24,7 @@ import { renderAnsiJson, renderAnsiOutput, renderAnsiText } from "./ansi";
 import { CodeSyntax } from "./CodeSyntax";
 import { parseFullJsonContent, streamEventContent } from "./eventContent";
 import type { ContentEncoding, JsonValue } from "./protocol";
-import { Badge, Button, DiffStat } from "./ui";
+import { Badge, Button, DiffStat, TerminalPromptIcon } from "./ui";
 
 /** Identity a previewed tool output needs to stream its full payload. */
 export interface ToolLoadContext {
@@ -76,16 +75,21 @@ function ToolIcon({ tool }: { tool: ToolActivity }) {
       <CircleAlert size={14} className="activity-icon activity-icon--danger" />
     );
   if (tool.status === "pending")
-    return <LoaderCircle size={14} className="spin activity-icon" />;
+    return <TerminalPromptIcon size={14} animated className="activity-icon" />;
   const kind = tool.name.toLowerCase();
-  if (kind === "bash") return <Terminal size={14} className="activity-icon" />;
+  if (
+    kind === "bash" ||
+    kind === "monitor" ||
+    kind === "task" ||
+    kind === "agent" ||
+    kind === "subagent"
+  )
+    return <TerminalPromptIcon size={14} className="activity-icon" />;
   if (["edit", "multiedit", "write"].includes(kind))
     return <FilePenLine size={14} className="activity-icon" />;
   if (["glob", "grep"].includes(kind))
     return <Search size={14} className="activity-icon" />;
   if (kind === "read") return <FileText size={14} className="activity-icon" />;
-  if (["task", "agent", "subagent"].includes(kind))
-    return <Bot size={14} className="activity-icon" />;
   return <Wrench size={14} className="activity-icon" />;
 }
 
@@ -96,16 +100,23 @@ function GroupIcon({
   tools: ToolActivity[];
   pending: boolean;
 }) {
-  if (pending) return <LoaderCircle size={14} className="spin activity-icon" />;
+  if (pending)
+    return <TerminalPromptIcon size={14} animated className="activity-icon" />;
   const succeeded = tools.filter((t) => t.status === "completed");
   const basis = succeeded.length > 0 ? succeeded : tools;
   const kinds = new Set(basis.map((t) => t.name.toLowerCase()));
   if (kinds.has("edit") || kinds.has("multiedit") || kinds.has("write"))
     return <FilePenLine size={14} className="activity-icon" />;
-  if (kinds.size === 1 && kinds.has("bash"))
-    return <Terminal size={14} className="activity-icon" />;
   if ([...kinds].every((k) => k === "read" || k === "glob" || k === "grep"))
     return <FileSearch size={14} className="activity-icon" />;
+  if (
+    kinds.has("bash") ||
+    kinds.has("monitor") ||
+    kinds.has("task") ||
+    kinds.has("agent") ||
+    kinds.has("subagent")
+  )
+    return <TerminalPromptIcon size={14} className="activity-icon" />;
   return <Wrench size={14} className="activity-icon" />;
 }
 
@@ -373,7 +384,12 @@ function buildEditPreviewLines(
   };
 
   if (kind === "write" && typeof input.content === "string") {
-    const lines = input.content ? input.content.split("\n") : [];
+    const body = input.content.endsWith("\r\n")
+      ? input.content.slice(0, -2)
+      : input.content.endsWith("\n")
+        ? input.content.slice(0, -1)
+        : input.content;
+    const lines = input.content ? body.split("\n") : [];
     lines.forEach((text, index) =>
       raw.push({ kind: "add", newLineNo: index + 1, text }),
     );
@@ -535,7 +551,7 @@ export function ToolDetailBody({
     );
   }
 
-  if (kind === "bash") {
+  if (kind === "bash" || kind === "monitor") {
     const command = strField(tool.input, "command");
     const cwd = strField(tool.input, "cwd") || strField(tool.input, "workdir");
     const directory = formatCommandDirectory(cwd, projectPath);
@@ -581,7 +597,10 @@ export function ToolDetailBody({
     const isEditKind = kind === "edit" || kind === "multiedit";
     const filePath =
       strField(tool.input, "file_path") || strField(tool.input, "path");
-    const stat = toolInputDiffStat(tool);
+    const stat =
+      isEditKind || isConfirmedNewFileWrite(tool)
+        ? toolInputDiffStat(tool)
+        : undefined;
     const preview = buildEditPreviewLines(
       tool,
       !isEditKind && showFullInput
@@ -942,6 +961,7 @@ export function ToolGroup({
         : showMutedFailedCount
           ? `· ${failedCount} 项失败`
           : null;
+  const groupDiff = !pending ? (netToolsDiffStat(tools) ?? null) : null;
 
   return (
     <details className="activity-group" data-status={status}>
@@ -962,6 +982,9 @@ export function ToolGroup({
             <span className="activity-group-count">{countLabel}</span>
           )}
         </span>
+        {groupDiff && (
+          <DiffStat added={groupDiff.added} removed={groupDiff.removed} />
+        )}
         <Status status={status} hidePending />
         <ChevronRight size={13} className="activity-chevron" />
       </summary>

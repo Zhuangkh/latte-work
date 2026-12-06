@@ -20,7 +20,11 @@ import {
 } from "./workspaceState";
 import type { Event, Request, Session } from "./protocol";
 import { ServerRequestError } from "./api";
-import { annotationPrompt, userMessageContent } from "./annotations";
+import {
+  annotationPrompt,
+  forwardedQuotePrompt,
+  userMessageContent,
+} from "./annotations";
 import { readWorkspace } from "./workspaceState";
 
 it.each([0, 1])(
@@ -37,7 +41,11 @@ it.each([0, 1])(
       source: { message: 2, start: 0, end: 2 },
     };
     const prompt = annotationPrompt("", [annotation]);
-    const budget = 128 * 1024 - new TextEncoder().encode(prompt).length - 4;
+    const quoteOverhead = new TextEncoder().encode(
+      forwardedQuotePrompt("> \n\n", { count: 1, placement: "leading" }),
+    ).length;
+    const budget =
+      128 * 1024 - new TextEncoder().encode(prompt).length - quoteOverhead;
     const quote =
       "中".repeat(Math.floor(budget / 3)) + "a".repeat((budget % 3) + excess);
     drafts.update(key, { quotes: [quote], annotations: [annotation] });
@@ -341,7 +349,10 @@ it("opens without sending, reconciles an ambiguous admission and keeps main inpu
     expect.objectContaining({
       method: "send",
       session_id: "child",
-      text: "> selected detail\n\nside question",
+      text: forwardedQuotePrompt("> selected detail\n\nside question", {
+        count: 1,
+        placement: "leading",
+      }),
       model: "chosen-model",
       permission_mode: "bypass_permissions",
     }),

@@ -1253,7 +1253,7 @@ it("places Skills directly below New task as a primary navigation entry", () => 
   ).toBe(false);
 });
 
-it("shows running and waiting indicators on conversations and collapsed folders when side chats execute", () => {
+it("shows background-running and waiting indicators on conversations and collapsed folders when side chats or background tasks execute", () => {
   vi.useFakeTimers();
   const sideRunning: Session = {
     ...session("completed"),
@@ -1264,7 +1264,8 @@ it("shows running and waiting indicators on conversations and collapsed folders 
   const view = render(<Sidebar state={base} />);
 
   const row = screen.getByRole("button", { name: "Task" });
-  const runningBadge = within(row).getByRole("img", { name: "执行中" });
+  const runningBadge = within(row).getByRole("img", { name: "后台执行中" });
+  expect(runningBadge.classList.contains("ui-signal-terminal")).toBe(true);
   expect(runningBadge.getAttribute("title")).toBe("侧边聊天执行中");
 
   fireEvent.mouseEnter(row);
@@ -1293,8 +1294,36 @@ it("shows running and waiting indicators on conversations and collapsed folders 
   const projectButton = screen.getByRole("button", { name: "Project" });
   fireEvent.click(projectButton);
   expect(
-    within(projectButton).getByRole("img", { name: "项目中有对话执行中" }),
+    within(projectButton).getByRole("img", { name: "项目中有后台任务执行中" }),
   ).toBeTruthy();
+
+  // Open session with active subagents/background tasks uses the `>_` background signal, while main `running` keeps `•••`
+  view.rerender(
+    <Sidebar
+      state={state([
+        {
+          ...session("completed"),
+          agent_session_open: true,
+          agent_session_busy: true,
+        },
+      ])}
+    />,
+  );
+  expect(
+    within(projectButton).getByRole("img", { name: "项目中有后台任务执行中" }),
+  ).toBeTruthy();
+  fireEvent.click(projectButton);
+  const bgTaskBadge = within(
+    screen.getByRole("button", { name: "Task" }),
+  ).getByRole("img", { name: "后台执行中" });
+  expect(bgTaskBadge.getAttribute("title")).toBe("后台任务执行中");
+
+  view.rerender(<Sidebar state={state([session("running")])} />);
+  const mainRunningBadge = within(
+    screen.getByRole("button", { name: "Task" }),
+  ).getByRole("img", { name: "执行中" });
+  expect(mainRunningBadge.classList.contains("ui-signal-dots")).toBe(true);
+  fireEvent.click(projectButton);
 
   view.rerender(
     <Sidebar
@@ -1314,11 +1343,56 @@ it("shows running and waiting indicators on conversations and collapsed folders 
   view.rerender(<Sidebar state={state([session("completed")])} />);
   expect(
     within(screen.getByRole("button", { name: "Task" })).queryByRole("img", {
-      name: "执行中",
+      name: "后台执行中",
     }),
   ).toBeNull();
   expect(
     (screen.getByRole("button", { name: "归档 Task" }) as HTMLButtonElement)
       .disabled,
   ).toBe(false);
+
+  // Selected Codex session with `agent_session_busy: true` and empty `subagents` keeps `>_` visible
+  const codexBusy: Session = {
+    ...session("completed"),
+    agent: "codex",
+    agent_session_open: true,
+    agent_session_busy: true,
+  };
+  view.rerender(
+    <Sidebar
+      state={state([codexBusy])}
+      subagents={{
+        tasks: [],
+        backgroundTasks: [],
+        loading: false,
+        error: "",
+        truncated: false,
+      }}
+    />,
+  );
+  expect(
+    within(screen.getByRole("button", { name: "Task" })).getByRole("img", {
+      name: "后台执行中",
+    }),
+  ).toBeTruthy();
+
+  // Disconnecting clears side-chat running indicators on both row and collapsed folder
+  view.rerender(
+    <Sidebar state={{ ...state([sideRunning]), connected: false }} />,
+  );
+  expect(
+    within(screen.getByRole("button", { name: "Task" })).queryByRole("img", {
+      name: "后台执行中",
+    }),
+  ).toBeNull();
+  expect(
+    (screen.getByRole("button", { name: "归档 Task" }) as HTMLButtonElement)
+      .title,
+  ).not.toContain("侧边聊天仍在执行");
+  fireEvent.click(projectButton);
+  expect(
+    within(projectButton).queryByRole("img", {
+      name: "项目中有后台任务执行中",
+    }),
+  ).toBeNull();
 });

@@ -259,7 +259,7 @@ it("does not expand a completed process when navigating", () => {
   mount({ events });
   fireEvent.click(marker("question"));
   expect(screen.queryByText("progress")).toBeNull();
-  expect(screen.getByText(/用时/).closest("details")!.open).toBe(false);
+  expect(screen.getByText("探索 1 处").closest("details")!.open).toBe(false);
 });
 
 it("keeps keyboard previews visible when the marker list itself scrolls", async () => {

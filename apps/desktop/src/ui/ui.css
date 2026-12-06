@@ -1965,7 +1965,7 @@
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  gap: 2.5px;
+  gap: 3px;
   width: 18px;
   height: 16px;
   flex: 0 0 18px;
@@ -1984,6 +1984,29 @@
 }
 .ui-signal-dots > i:nth-child(3) {
   animation-delay: 400ms;
+}
+
+.ui-signal-terminal {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 16px;
+  height: 16px;
+  flex: 0 0 16px;
+  color: var(--color-success);
+}
+
+.ui-terminal-prompt {
+  display: block;
+  flex-shrink: 0;
+}
+
+.ui-terminal-prompt[data-animated="true"] .ui-terminal-prompt-chevron {
+  animation: ui-terminal-chevron 2.2s ease-in-out infinite;
+}
+
+.ui-terminal-prompt[data-animated="true"] .ui-terminal-prompt-cursor {
+  animation: ui-terminal-cursor 1.2s ease-in-out infinite;
 }
 
 .ui-signal-unread {
@@ -2148,10 +2171,36 @@
   }
 }
 
+@keyframes ui-terminal-chevron {
+  0%,
+  100% {
+    opacity: 0.8;
+  }
+  50% {
+    opacity: 1;
+  }
+}
+
+@keyframes ui-terminal-cursor {
+  0%,
+  42% {
+    opacity: 1;
+  }
+  56%,
+  88% {
+    opacity: 0.14;
+  }
+  100% {
+    opacity: 1;
+  }
+}
+
 @media (prefers-reduced-motion: reduce) {
   .ui-popover,
   .ui-dialog,
   .ui-signal-dots > i,
+  .ui-terminal-prompt[data-animated="true"] .ui-terminal-prompt-chevron,
+  .ui-terminal-prompt[data-animated="true"] .ui-terminal-prompt-cursor,
   .ui-btn,
   .ui-icon-btn,
   .ui-switch,

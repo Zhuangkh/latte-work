@@ -2485,7 +2485,8 @@ async fn terminal_write(client: &mut Client, id: &str, data: &[u8]) {
             client,
             Request::WriteTerminal {
                 terminal_id: id.into(),
-                data: data.to_vec()
+                data: data.to_vec(),
+                only_if_idle: None,
             }
         )
         .await,
@@ -2547,6 +2548,7 @@ async fn terminal_pty_cwd_resize_unicode_reconnect_interrupt_and_exit() {
                     rows: 24,
                     session_id: None,
                     repo_path: None,
+                    cwd: None,
                 }
             )
             .await,
@@ -2679,6 +2681,7 @@ async fn terminal_close_kills_shell_that_ignores_hangup() {
                 rows: 24,
                 session_id: None,
                 repo_path: None,
+                cwd: None,
             }
         )
         .await,
@@ -2735,6 +2738,7 @@ async fn terminal_limits_project_isolation_and_close_foreground_process() {
                     rows: 24,
                     session_id: None,
                     repo_path: None,
+                    cwd: None,
                 }
             )
             .await,
@@ -2751,6 +2755,7 @@ async fn terminal_limits_project_isolation_and_close_foreground_process() {
                 rows: 24,
                 session_id: None,
                 repo_path: None,
+                cwd: None,
             }
         )
         .await,
@@ -2766,6 +2771,7 @@ async fn terminal_limits_project_isolation_and_close_foreground_process() {
                 rows: 24,
                 session_id: None,
                 repo_path: None,
+                cwd: None,
             }
         )
         .await,
@@ -2779,7 +2785,8 @@ async fn terminal_limits_project_isolation_and_close_foreground_process() {
             &mut client,
             Request::WriteTerminal {
                 terminal_id: id.clone(),
-                data: vec![0; 16385]
+                data: vec![0; 16385],
+                only_if_idle: None,
             }
         )
         .await,
@@ -2826,6 +2833,7 @@ async fn terminal_limits_project_isolation_and_close_foreground_process() {
             rows: 24,
             session_id: None,
             repo_path: None,
+            cwd: None,
         },
     )
     .await;
@@ -2850,6 +2858,7 @@ async fn terminal_daemon_shutdown_cleans_up_and_restart_never_replays() {
             rows: 24,
             session_id: None,
             repo_path: None,
+            cwd: None,
         },
     )
     .await;
@@ -2914,7 +2923,8 @@ async fn terminal_daemon_shutdown_cleans_up_and_restart_never_replays() {
             &mut client,
             Request::WriteTerminal {
                 terminal_id: id,
-                data: b"touch replayed\n".to_vec()
+                data: b"touch replayed\n".to_vec(),
+                only_if_idle: None,
             }
         )
         .await,
@@ -3010,6 +3020,7 @@ async fn upgrade_refuses_tasks_and_terminals_then_drains_existing_clients() {
                 rows: 24,
                 session_id: None,
                 repo_path: None,
+                cwd: None,
             }
         )
         .await,
@@ -3459,6 +3470,7 @@ async fn busy_server_with_one_pending_close_releases_other_owned_processes() {
                     rows: 24,
                     session_id: None,
                     repo_path: None,
+                    cwd: None,
                 }
             )
             .await,
@@ -5584,6 +5596,7 @@ async fn native_idle_shutdown_preserves_busy_terminal_then_exits_after_close() {
                 rows: 24,
                 session_id: None,
                 repo_path: None,
+                cwd: None,
             }
         )
         .await,
@@ -6974,6 +6987,7 @@ async fn turn_changes_freeze_each_request_and_undo_rejects_conflicts_then_reconc
             rows: 24,
             session_id: None,
             repo_path: None,
+            cwd: None,
         },
     )
     .await;
@@ -11307,6 +11321,7 @@ async fn update_project_directory_guards_terminals_and_preserves_claude_resume_f
                 rows: 24,
                 session_id: None,
                 repo_path: None,
+                cwd: None,
             },
         )
         .await,
@@ -11522,6 +11537,7 @@ async fn update_project_directory_guards_terminals_and_preserves_claude_resume_f
                 rows: 24,
                 session_id: None,
                 repo_path: None,
+                cwd: None,
             },
         )
         .await,
@@ -11929,6 +11945,7 @@ async fn terminal_opens_in_active_agent_worktree_across_all_agents_and_falls_bac
                 rows: 24,
                 session_id: session_id.map(str::to_owned),
                 repo_path: repo_path.map(str::to_owned),
+                cwd: None,
             },
         )
         .await
@@ -12573,4 +12590,1434 @@ async fn orphan_daemon_exits_when_control_socket_is_removed_while_idle() {
     };
     assert!(status.success(), "orphaned daemon exited with {status}");
     assert_gone(opened_pid).await;
+}
+
+#[tokio::test]
+async fn terminal_tracks_live_cwd_changes_resolves_workdir_and_supports_explicit_cwd() {
+    use serde_json::json;
+
+    let host = Host::start().await;
+    let mut client = host.client().await;
+    let project_dir = tempfile::tempdir().unwrap();
+    let canonical_root = std::fs::canonicalize(project_dir.path()).unwrap();
+    let subdir = canonical_root.join("nested-dir");
+    let custom_dir = tempfile::tempdir().unwrap();
+    let canonical_custom = std::fs::canonicalize(custom_dir.path()).unwrap();
+    std::fs::create_dir_all(&subdir).unwrap();
+
+    let worktree_dir = canonical_root.join("agent-sub");
+    std::fs::create_dir_all(&worktree_dir).unwrap();
+    let canonical_wt = std::fs::canonicalize(&worktree_dir).unwrap();
+
+    let project_id = terminal_project(&mut client, &canonical_root).await;
+
+    let Response::Session { session } = ask(
+        &mut client,
+        Request::CreateSession {
+            project_id: project_id.clone(),
+            agent: "claude".into(),
+        },
+    )
+    .await
+    else {
+        panic!("create session");
+    };
+    {
+        let db = rusqlite::Connection::open(host.directory.path().join("state.sqlite")).unwrap();
+        let tool = EventKind::Tool {
+            id: "bash-wt".into(),
+            name: "Bash".into(),
+            input: json!({ "command": "(cd agent-sub && pwd)" }),
+        };
+        let res = EventKind::ToolResult {
+            id: "bash-wt".into(),
+            content: json!("ok"),
+            is_error: false,
+        };
+        db.execute(
+            "INSERT INTO events(session_id, at, data) VALUES (?1, 1.0, ?2)",
+            rusqlite::params![session.id, serde_json::to_string(&tool).unwrap()],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO events(session_id, at, data) VALUES (?1, 2.0, ?2)",
+            rusqlite::params![session.id, serde_json::to_string(&res).unwrap()],
+        )
+        .unwrap();
+    }
+
+    let Response::TerminalWorkdir {
+        project_cwd,
+        agent_cwd,
+    } = ask(
+        &mut client,
+        Request::TerminalWorkdir {
+            project_id: project_id.clone(),
+            session_id: Some(session.id.clone()),
+            repo_path: None,
+        },
+    )
+    .await
+    else {
+        panic!("terminal_workdir");
+    };
+    assert_eq!(project_cwd, canonical_root.to_str().unwrap());
+    assert_eq!(agent_cwd.as_deref(), Some(canonical_wt.to_str().unwrap()));
+
+    // Spawn a terminal explicitly in `canonical_custom`, overriding `session_id`'s worktree.
+    let term_id = uuid::Uuid::new_v4().to_string();
+    let Response::Terminal { terminal } = ask(
+        &mut client,
+        Request::CreateTerminal {
+            project_id: project_id.clone(),
+            terminal_id: term_id.clone(),
+            cols: 80,
+            rows: 24,
+            session_id: Some(session.id.clone()),
+            repo_path: None,
+            cwd: Some(canonical_custom.to_string_lossy().into_owned()),
+        },
+    )
+    .await
+    else {
+        panic!("create terminal with explicit cwd");
+    };
+    assert_eq!(
+        terminal.cwd.as_deref(),
+        Some(canonical_custom.to_str().unwrap())
+    );
+
+    // Verify the spawned interactive shell preserves login-shell semantics (`argv[0]` starts with `-`,
+    // and Bash keeps `shopt login_shell` enabled) while manually `cd`ing updates `TerminalInfo.cwd`.
+    let mut cursor = 0.0;
+    terminal_write(
+        &mut client,
+        &term_id,
+        b"case \"$0\" in -*) printf 'LOGIN_ARGV0:%s\\n' yes ;; *) printf 'LOGIN_ARGV0:%s:%s\\n' no \"$0\" ;; esac; if [ -n \"${BASH_VERSION:-}\" ]; then shopt -q login_shell && printf 'BASH_LOGIN:%s\\n' yes || printf 'BASH_LOGIN:%s\\n' no; fi\n",
+    )
+    .await;
+    let login_out = terminal_until(&mut client, &term_id, &mut cursor, "LOGIN_ARGV0:yes\r\n").await;
+    assert!(!login_out.contains("BASH_LOGIN:no\r\n"));
+    if std::env::var("SHELL")
+        .ok()
+        .is_some_and(|s| s.ends_with("/bash") || s == "bash")
+    {
+        let combined = if login_out.contains("BASH_LOGIN:yes\r\n") {
+            login_out
+        } else {
+            terminal_until(&mut client, &term_id, &mut cursor, "BASH_LOGIN:yes\r\n").await
+        };
+        assert!(combined.contains("BASH_LOGIN:yes\r\n"));
+    }
+
+    let cd_cmd = format!(
+        "cd '{}' && printf 'CD_READY\\n'\n",
+        subdir.to_string_lossy()
+    );
+    terminal_write(&mut client, &term_id, cd_cmd.as_bytes()).await;
+    let _ = terminal_until(&mut client, &term_id, &mut cursor, "CD_READY\r\n").await;
+
+    let expected_sub = subdir.to_str().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let (observed, observed_idle) = loop {
+        let Response::TerminalOutput { terminal, .. } = ask(
+            &mut client,
+            Request::ReadTerminal {
+                terminal_id: term_id.clone(),
+                after: cursor,
+            },
+        )
+        .await
+        else {
+            panic!("read_terminal");
+        };
+        if terminal.cwd.as_deref() == Some(expected_sub) && terminal.foreground_busy == Some(false)
+        {
+            break (terminal.cwd, terminal.foreground_busy);
+        }
+        if Instant::now() >= deadline {
+            break (terminal.cwd, terminal.foreground_busy);
+        }
+        tokio::time::sleep(Duration::from_millis(80)).await;
+    };
+    assert_eq!(observed.as_deref(), Some(expected_sub));
+    assert_eq!(observed_idle, Some(false));
+
+    // Launch a foreground program that records stdin to a file; `only_if_idle: Some(true)`
+    // must reject without writing bytes to the foreground process or killing the shell.
+    let leaked_file = canonical_root.join("leaked_stdin.txt");
+    let fg_cmd = format!(
+        "sh -c 'printf FG_READY\\\\n; IFS= read -r line; printf \"%s\\\\n\" \"$line\" > \"{}\"' \n",
+        leaked_file.to_string_lossy()
+    );
+    terminal_write(&mut client, &term_id, fg_cmd.as_bytes()).await;
+    let _ = terminal_until(&mut client, &term_id, &mut cursor, "FG_READY\r\n").await;
+
+    let busy_deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        let Response::Terminals { terminals } = ask(
+            &mut client,
+            Request::Terminals {
+                project_id: project_id.clone(),
+            },
+        )
+        .await
+        else {
+            panic!("terminals");
+        };
+        let snap = terminals.iter().find(|t| t.id == term_id).unwrap();
+        if snap.foreground_busy == Some(true) || Instant::now() >= busy_deadline {
+            assert_eq!(snap.foreground_busy, Some(true));
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    let guarded = ask(
+        &mut client,
+        Request::WriteTerminal {
+            terminal_id: term_id.clone(),
+            data: b"SHOULD_NOT_ARRIVE\n".to_vec(),
+            only_if_idle: Some(true),
+        },
+    )
+    .await;
+    assert!(
+        matches!(&guarded, Response::Error { message, .. } if message.contains("TERMINAL_FOREGROUND_BUSY:")),
+        "expected foreground busy rejection, got {guarded:?}"
+    );
+
+    // Finish the foreground `head -n 1` cleanly and confirm our guarded write never reached it.
+    terminal_write(&mut client, &term_id, b"SAFE_EOF\n").await;
+    let idle_deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        let Response::Terminals { terminals } = ask(
+            &mut client,
+            Request::Terminals {
+                project_id: project_id.clone(),
+            },
+        )
+        .await
+        else {
+            panic!("terminals");
+        };
+        let snap = terminals.iter().find(|t| t.id == term_id).unwrap();
+        if snap.foreground_busy == Some(false) {
+            assert!(!snap.exited);
+            break;
+        }
+        assert!(
+            Instant::now() < idle_deadline,
+            "terminal never returned to idle"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let recorded = std::fs::read_to_string(&leaked_file).unwrap_or_default();
+    assert!(!recorded.contains("SHOULD_NOT_ARRIVE"));
+    assert!(recorded.contains("SAFE_EOF"));
+
+    assert!(matches!(
+        ask(
+            &mut client,
+            Request::WriteTerminal {
+                terminal_id: term_id.clone(),
+                data: b"printf 'IDLE_OK\\n'\n".to_vec(),
+                only_if_idle: Some(true),
+            },
+        )
+        .await,
+        Response::Ok
+    ));
+    let _ = terminal_until(&mut client, &term_id, &mut cursor, "IDLE_OK\r\n").await;
+
+    // Back-to-back race + non-job-control subshell: immediately sending `only_if_idle: Some(true)`
+    // right behind a subshell foreground command (`set +m` keeps `pgid == shell_pid`) must still
+    // reject without leaking bytes into the foreground reader.
+    let race_file = canonical_root.join("race_stdin.txt");
+    let subshell_cmd = format!(
+        "(set +m; IFS= read -r line; printf \"%s\\\\n\" \"$line\" > \"{}\")\n",
+        race_file.to_string_lossy()
+    );
+    terminal_write(&mut client, &term_id, subshell_cmd.as_bytes()).await;
+    let raced = ask(
+        &mut client,
+        Request::WriteTerminal {
+            terminal_id: term_id.clone(),
+            data: b"LEAKED_INTO_RACE\n".to_vec(),
+            only_if_idle: Some(true),
+        },
+    )
+    .await;
+    assert!(
+        matches!(&raced, Response::Error { message, .. } if message.contains("TERMINAL_FOREGROUND_BUSY:")),
+        "expected raced foreground busy rejection, got {raced:?}"
+    );
+    terminal_write(&mut client, &term_id, b"CLEAN_RACE_EOF\n").await;
+    let race_deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        if let Ok(text) = std::fs::read_to_string(&race_file)
+            && !text.is_empty()
+        {
+            assert!(!text.contains("LEAKED_INTO_RACE"));
+            assert!(text.contains("CLEAN_RACE_EOF"));
+            break;
+        }
+        assert!(
+            Instant::now() < race_deadline,
+            "subshell reader did not finish"
+        );
+        tokio::time::sleep(Duration::from_millis(40)).await;
+    }
+
+    // Shell builtin `read` (no child process at all, `pgid == shell_pid`) and `PS2` heredoc
+    // continuation (`ICANON == false` in line-editing shells) must both report `foreground_busy == true`
+    // and reject `only_if_idle: Some(true)` without feeding `cd` into the shell's own input reader.
+    let builtin_file = canonical_root.join("builtin_read.txt");
+    let builtin_cmd = format!(
+        "printf 'BUILTIN_READY\\n'; IFS= read -r builtin_line; printf '%s\\n' \"$builtin_line\" > \"{}\"\n",
+        builtin_file.to_string_lossy()
+    );
+    terminal_write(&mut client, &term_id, builtin_cmd.as_bytes()).await;
+    let _ = terminal_until(&mut client, &term_id, &mut cursor, "BUILTIN_READY\r\n").await;
+    let Response::Terminals { terminals } = ask(
+        &mut client,
+        Request::Terminals {
+            project_id: project_id.clone(),
+        },
+    )
+    .await
+    else {
+        panic!("terminals");
+    };
+    assert_eq!(
+        terminals
+            .iter()
+            .find(|t| t.id == term_id)
+            .unwrap()
+            .foreground_busy,
+        Some(true)
+    );
+    let guarded_builtin = ask(
+        &mut client,
+        Request::WriteTerminal {
+            terminal_id: term_id.clone(),
+            data: b"LEAKED_INTO_BUILTIN_READ\n".to_vec(),
+            only_if_idle: Some(true),
+        },
+    )
+    .await;
+    assert!(
+        matches!(&guarded_builtin, Response::Error { message, .. } if message.contains("TERMINAL_FOREGROUND_BUSY:")),
+        "expected builtin read busy rejection, got {guarded_builtin:?}"
+    );
+    terminal_write(&mut client, &term_id, b"SAFE_BUILTIN_LINE\n").await;
+    let builtin_deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        if let Ok(text) = std::fs::read_to_string(&builtin_file)
+            && !text.is_empty()
+        {
+            assert!(!text.contains("LEAKED_INTO_BUILTIN_READ"));
+            assert!(text.contains("SAFE_BUILTIN_LINE"));
+            break;
+        }
+        assert!(
+            Instant::now() < builtin_deadline,
+            "builtin read did not finish"
+        );
+        tokio::time::sleep(Duration::from_millis(40)).await;
+    }
+
+    if std::env::var("SHELL")
+        .ok()
+        .is_some_and(|s| s.ends_with("/bash") || s == "bash")
+    {
+        let readline_file = canonical_root.join("readline_read.txt");
+        let readline_cmd = format!(
+            "printf 'READLINE_READY\\n'; IFS= read -e -r rl_line; printf '%s\\n' \"$rl_line\" > \"{}\"\n",
+            readline_file.to_string_lossy()
+        );
+        terminal_write(&mut client, &term_id, readline_cmd.as_bytes()).await;
+        let _ = terminal_until(&mut client, &term_id, &mut cursor, "READLINE_READY\r\n").await;
+        let guarded_rl = ask(
+            &mut client,
+            Request::WriteTerminal {
+                terminal_id: term_id.clone(),
+                data: b"LEAKED_INTO_READ_E\n".to_vec(),
+                only_if_idle: Some(true),
+            },
+        )
+        .await;
+        assert!(
+            matches!(&guarded_rl, Response::Error { message, .. } if message.contains("TERMINAL_FOREGROUND_BUSY:")),
+            "expected bash read -e busy rejection, got {guarded_rl:?}"
+        );
+        terminal_write(&mut client, &term_id, b"SAFE_READ_E_LINE\n").await;
+        let rl_deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            if let Ok(text) = std::fs::read_to_string(&readline_file)
+                && !text.is_empty()
+            {
+                assert!(!text.contains("LEAKED_INTO_READ_E"));
+                assert!(text.contains("SAFE_READ_E_LINE"));
+                break;
+            }
+            assert!(Instant::now() < rl_deadline, "bash read -e did not finish");
+            tokio::time::sleep(Duration::from_millis(40)).await;
+        }
+    }
+
+    // `PS2` heredoc continuation (`cat <<'LATTE_HEREDOC'`): shell is waiting for multiline body.
+    let heredoc_file = canonical_root.join("heredoc_body.txt");
+    let heredoc_open = format!(
+        "cat <<'LATTE_HEREDOC' > \"{}\"\n",
+        heredoc_file.to_string_lossy()
+    );
+    terminal_write(&mut client, &term_id, heredoc_open.as_bytes()).await;
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    let guarded_heredoc = ask(
+        &mut client,
+        Request::WriteTerminal {
+            terminal_id: term_id.clone(),
+            data: b"LEAKED_INTO_HEREDOC\n".to_vec(),
+            only_if_idle: Some(true),
+        },
+    )
+    .await;
+    assert!(
+        matches!(&guarded_heredoc, Response::Error { message, .. } if message.contains("TERMINAL_FOREGROUND_BUSY:")),
+        "expected PS2 heredoc busy rejection, got {guarded_heredoc:?}"
+    );
+    terminal_write(&mut client, &term_id, b"SAFE_HEREDOC_LINE\nLATTE_HEREDOC\n").await;
+    let heredoc_deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        if let Ok(text) = std::fs::read_to_string(&heredoc_file)
+            && !text.is_empty()
+        {
+            assert!(!text.contains("LEAKED_INTO_HEREDOC"));
+            assert_eq!(text, "SAFE_HEREDOC_LINE\n");
+            break;
+        }
+        assert!(Instant::now() < heredoc_deadline, "heredoc did not finish");
+        tokio::time::sleep(Duration::from_millis(40)).await;
+    }
+
+    // Redirected stdout/stderr files must never receive internal OSC prompt/busy markers.
+    let redir_out = canonical_root.join("redir_pure_stdout.txt");
+    let redir_both = canonical_root.join("redir_pure_both.txt");
+    let redir_cmd = format!(
+        "printf 'PURE_REDIR_OUT\\n' > \"{}\" && printf 'PURE_REDIR_BOTH\\n' > \"{}\" 2>&1 && printf 'REDIR_DONE\\n'\n",
+        redir_out.to_string_lossy(),
+        redir_both.to_string_lossy()
+    );
+    terminal_write(&mut client, &term_id, redir_cmd.as_bytes()).await;
+    let _ = terminal_until(&mut client, &term_id, &mut cursor, "REDIR_DONE\r\n").await;
+    assert_eq!(std::fs::read(&redir_out).unwrap(), b"PURE_REDIR_OUT\n");
+    assert_eq!(std::fs::read(&redir_both).unwrap(), b"PURE_REDIR_BOTH\n");
+
+    // Enabling `set -e` (`errexit`) and running recoverable nonzero commands (`false || ...`, `! true`)
+    // must never close the interactive shell due to internal prompt/debug hooks.
+    // (Run in isolated `HOME` for `zsh` below since host `~/.zshrc` plugins like Oh-My-Zsh run unguarded `git` probes in non-git tempdirs.)
+    terminal_write(
+        &mut client,
+        &term_id,
+        b"if [ -z \"${ZSH_VERSION:-}\" ]; then set -e; false || printf 'SETE_RECOVERED_OR\\n'; ! true; set +e; else printf 'SETE_RECOVERED_OR\\n'; fi; printf 'SETE_STILL_ALIVE\\n'\n",
+    )
+    .await;
+    let sete_out = terminal_until(&mut client, &term_id, &mut cursor, "SETE_STILL_ALIVE\r\n").await;
+    assert!(sete_out.contains("SETE_RECOVERED_OR\r\n"));
+
+    ask(
+        &mut client,
+        Request::CloseTerminal {
+            terminal_id: term_id,
+        },
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn terminal_bash_login_profile_and_overridden_prompt_hooks_never_leak_idle_writes() {
+    use std::os::unix::fs::PermissionsExt;
+
+    if !Path::new("/bin/bash").exists() {
+        return;
+    }
+
+    let fake_home = tempfile::tempdir().unwrap();
+    let login_bin = fake_home.path().join("login-bin");
+    std::fs::create_dir_all(&login_bin).unwrap();
+    let login_tool = login_bin.join("latte-login-only-tool");
+    std::fs::write(&login_tool, "#!/bin/sh\nprintf 'LOGIN_TOOL_OK\\n'\n").unwrap();
+    std::fs::set_permissions(&login_tool, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let logout_marker = fake_home.path().join("bash_logout_marker.txt");
+    // User `.bash_profile` adds a login-only PATH entry AND overwrites `PROMPT_COMMAND`, `PS1`, and `PS2`.
+    std::fs::write(
+        fake_home.path().join(".bash_profile"),
+        format!(
+            "export PATH=\"{}:$PATH\"\nPROMPT_COMMAND=':'\nPS1='custom-prompt$ '\nPS2='custom-more> '\n",
+            login_bin.to_string_lossy()
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        fake_home.path().join(".bash_logout"),
+        format!(
+            "printf 'LOGOUT_RAN\\n' > \"{}\"\n",
+            logout_marker.to_string_lossy()
+        ),
+    )
+    .unwrap();
+
+    let host = Host::start_with_environment(&[
+        ("HOME", fake_home.path().as_os_str()),
+        ("SHELL", std::ffi::OsStr::new("/bin/bash")),
+    ])
+    .await;
+    let mut client = host.client().await;
+    let project_dir = tempfile::tempdir().unwrap();
+    let project_id = terminal_project(&mut client, project_dir.path()).await;
+    let term_id = uuid::Uuid::new_v4().to_string();
+    assert!(matches!(
+        ask(
+            &mut client,
+            Request::CreateTerminal {
+                project_id: project_id.clone(),
+                terminal_id: term_id.clone(),
+                cols: 80,
+                rows: 24,
+                session_id: None,
+                repo_path: None,
+                cwd: None,
+            },
+        )
+        .await,
+        Response::Terminal { .. }
+    ));
+
+    let mut cursor = 0.0;
+    terminal_write(&mut client, &term_id, b"latte-login-only-tool\n").await;
+    let _ = terminal_until(&mut client, &term_id, &mut cursor, "LOGIN_TOOL_OK\r\n").await;
+
+    // With `PROMPT_COMMAND` overwritten, even an unsubmitted command being edited on `PS1` must
+    // reject `only_if_idle` (`foreground_busy: None`) rather than clearing/overwriting the line.
+    terminal_write(&mut client, &term_id, b"printf 'PS1_EDIT:%s\\n' keep-").await;
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    let guarded_ps1 = ask(
+        &mut client,
+        Request::WriteTerminal {
+            terminal_id: term_id.clone(),
+            data: b"\x05\x15cd -- '/tmp'\r".to_vec(),
+            only_if_idle: Some(true),
+        },
+    )
+    .await;
+    assert!(
+        matches!(&guarded_ps1, Response::Error { message, .. } if message.contains("TERMINAL_FOREGROUND_BUSY:")),
+        "expected overridden-hook PS1 edit rejection, got {guarded_ps1:?}"
+    );
+    terminal_write(&mut client, &term_id, b"me\n").await;
+    let _ = terminal_until(&mut client, &term_id, &mut cursor, "PS1_EDIT:keep-me\r\n").await;
+
+    // Even with `PROMPT_COMMAND` / `PS1` / `PS2` overwritten, in-progress `read -e` editing must
+    // reject `only_if_idle` without killing (`\x15`) or appending (`cd`) to the user's buffer.
+    let read_e_out = project_dir.path().join("overridden_read_e.txt");
+    let start_read_e = format!(
+        "printf 'CUSTOM_READ_E_READY\\n'; IFS= read -e -r user_buf; printf '%s\\n' \"$user_buf\" > \"{}\"\n",
+        read_e_out.to_string_lossy()
+    );
+    terminal_write(&mut client, &term_id, start_read_e.as_bytes()).await;
+    let _ = terminal_until(
+        &mut client,
+        &term_id,
+        &mut cursor,
+        "CUSTOM_READ_E_READY\r\n",
+    )
+    .await;
+    terminal_write(&mut client, &term_id, b"editing-prefix-").await;
+    tokio::time::sleep(Duration::from_millis(80)).await;
+
+    let guarded_read_e = ask(
+        &mut client,
+        Request::WriteTerminal {
+            terminal_id: term_id.clone(),
+            data: b"\x05\x15cd -- '/tmp'\r".to_vec(),
+            only_if_idle: Some(true),
+        },
+    )
+    .await;
+    assert!(
+        matches!(&guarded_read_e, Response::Error { message, .. } if message.contains("TERMINAL_FOREGROUND_BUSY:")),
+        "expected overridden-hook read -e rejection, got {guarded_read_e:?}"
+    );
+    terminal_write(&mut client, &term_id, b"intact\n").await;
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        if let Ok(text) = std::fs::read_to_string(&read_e_out)
+            && !text.is_empty()
+        {
+            assert_eq!(text, "editing-prefix-intact\n");
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "overridden read -e did not finish"
+        );
+        tokio::time::sleep(Duration::from_millis(40)).await;
+    }
+
+    // Same guarantee for `PS2` heredoc editing when `PS2` was customized.
+    let heredoc_out = project_dir.path().join("overridden_heredoc.txt");
+    let start_heredoc = format!(
+        "cat <<'CUSTOM_EOF' > \"{}\"\n",
+        heredoc_out.to_string_lossy()
+    );
+    terminal_write(&mut client, &term_id, start_heredoc.as_bytes()).await;
+    terminal_write(&mut client, &term_id, b"heredoc-prefix-").await;
+    tokio::time::sleep(Duration::from_millis(80)).await;
+
+    let guarded_heredoc = ask(
+        &mut client,
+        Request::WriteTerminal {
+            terminal_id: term_id.clone(),
+            data: b"\x05\x15cd -- '/tmp'\r".to_vec(),
+            only_if_idle: Some(true),
+        },
+    )
+    .await;
+    assert!(
+        matches!(&guarded_heredoc, Response::Error { message, .. } if message.contains("TERMINAL_FOREGROUND_BUSY:")),
+        "expected overridden-hook PS2 rejection, got {guarded_heredoc:?}"
+    );
+    terminal_write(&mut client, &term_id, b"kept\nCUSTOM_EOF\n").await;
+    let hd_deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        if let Ok(text) = std::fs::read_to_string(&heredoc_out)
+            && !text.is_empty()
+        {
+            assert_eq!(text, "heredoc-prefix-kept\n");
+            break;
+        }
+        assert!(
+            Instant::now() < hd_deadline,
+            "overridden heredoc did not finish"
+        );
+        tokio::time::sleep(Duration::from_millis(40)).await;
+    }
+
+    // `logout` exits the login Bash shell cleanly and executes `~/.bash_logout`.
+    terminal_write(&mut client, &term_id, b"logout\n").await;
+    let exit_deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        let Response::TerminalOutput { terminal, next, .. } = ask(
+            &mut client,
+            Request::ReadTerminal {
+                terminal_id: term_id.clone(),
+                after: cursor,
+            },
+        )
+        .await
+        else {
+            panic!("read_terminal");
+        };
+        cursor = next;
+        if terminal.exited {
+            break;
+        }
+        assert!(
+            Instant::now() < exit_deadline,
+            "login bash did not exit on logout"
+        );
+        tokio::time::sleep(Duration::from_millis(40)).await;
+    }
+    assert_eq!(
+        std::fs::read_to_string(&logout_marker).unwrap_or_default(),
+        "LOGOUT_RAN\n"
+    );
+
+    ask(
+        &mut client,
+        Request::CloseTerminal {
+            terminal_id: term_id,
+        },
+    )
+    .await;
+
+    // When `.bash_profile` customizes `PS1`/`PS2` AND installs an existing `DEBUG` trap
+    // without wiping `PROMPT_COMMAND`, idle `only_if_idle` directory switching still works,
+    // redirected files stay 100% pure, user `DEBUG` trap keeps running, AND `read -e` stays guarded.
+    let target_sub = project_dir.path().join("custom-ps1-sub");
+    std::fs::create_dir_all(&target_sub).unwrap();
+    let canonical_sub = target_sub.canonicalize().unwrap();
+    let user_dbg_log = project_dir.path().join("user_debug_trap.log");
+    let user_dbg2_log = project_dir.path().join("user_debug_trap_replaced.log");
+    std::fs::write(
+        fake_home.path().join(".bash_profile"),
+        format!(
+            "PS1='custom-ps1$ '\nPS2='custom-ps2> '\ntrap 'printf \"USR_DBG:%s:%d\\n\" \"$BASH_COMMAND\" \"$?\" >> \"{}\"' DEBUG\n",
+            user_dbg_log.to_string_lossy()
+        ),
+    )
+    .unwrap();
+    let term2_id = uuid::Uuid::new_v4().to_string();
+    assert!(matches!(
+        ask(
+            &mut client,
+            Request::CreateTerminal {
+                project_id: project_id.clone(),
+                terminal_id: term2_id.clone(),
+                cols: 80,
+                rows: 24,
+                session_id: None,
+                repo_path: None,
+                cwd: None,
+            },
+        )
+        .await,
+        Response::Terminal { .. }
+    ));
+    let mut cursor2 = 0.0;
+    let _ = terminal_until(&mut client, &term2_id, &mut cursor2, "custom-ps1$ ").await;
+
+    // On a brand-new terminal with a pre-existing `DEBUG` trap, the VERY FIRST `read -e`
+    // (before any prior command has run on Prompt #2) must already reject `only_if_idle`.
+    let prompt1_rle_out = project_dir.path().join("prompt1_first_rle.txt");
+    let prompt1_rle_cmd = format!(
+        "printf 'PROMPT1_RLE_READY\\n'; IFS= read -e -r p1_val; printf '%s\\n' \"$p1_val\" > \"{}\"\n",
+        prompt1_rle_out.to_string_lossy()
+    );
+    terminal_write(&mut client, &term2_id, prompt1_rle_cmd.as_bytes()).await;
+    let _ = terminal_until(
+        &mut client,
+        &term2_id,
+        &mut cursor2,
+        "PROMPT1_RLE_READY\r\n",
+    )
+    .await;
+    let guarded_p1_rle = ask(
+        &mut client,
+        Request::WriteTerminal {
+            terminal_id: term2_id.clone(),
+            data: b"\x05\x15cd -- '/tmp'\r".to_vec(),
+            only_if_idle: Some(true),
+        },
+    )
+    .await;
+    assert!(
+        matches!(&guarded_p1_rle, Response::Error { message, .. } if message.contains("TERMINAL_FOREGROUND_BUSY:")),
+        "expected Prompt #1 first read -e busy rejection, got {guarded_p1_rle:?}"
+    );
+    terminal_write(&mut client, &term2_id, b"prompt1-safe\n").await;
+    let p1_deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        if let Ok(text) = std::fs::read_to_string(&prompt1_rle_out)
+            && !text.is_empty()
+        {
+            assert_eq!(text, "prompt1-safe\n");
+            break;
+        }
+        assert!(Instant::now() < p1_deadline, "Prompt #1 read -e timed out");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    let idle_deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        let Response::Terminals { terminals } = ask(
+            &mut client,
+            Request::Terminals {
+                project_id: project_id.clone(),
+            },
+        )
+        .await
+        else {
+            panic!("terminals");
+        };
+        if terminals
+            .iter()
+            .find(|t| t.id == term2_id)
+            .and_then(|t| t.foreground_busy)
+            == Some(false)
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < idle_deadline,
+            "custom PS1 bash did not settle idle"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let switch_cmd = format!("\x05\x15cd -- '{}'\r", canonical_sub.to_string_lossy());
+    assert!(matches!(
+        ask(
+            &mut client,
+            Request::WriteTerminal {
+                terminal_id: term2_id.clone(),
+                data: switch_cmd.into_bytes(),
+                only_if_idle: Some(true),
+            },
+        )
+        .await,
+        Response::Ok
+    ));
+    let cwd_deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        let Response::TerminalOutput { terminal, next, .. } = ask(
+            &mut client,
+            Request::ReadTerminal {
+                terminal_id: term2_id.clone(),
+                after: cursor2,
+            },
+        )
+        .await
+        else {
+            panic!("read_terminal");
+        };
+        cursor2 = next;
+        if terminal.cwd.as_deref() == canonical_sub.to_str()
+            && terminal.foreground_busy == Some(false)
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < cwd_deadline,
+            "custom PS1 in-place cd did not settle"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    let ps2_out = project_dir.path().join("custom_ps2_selfheal.txt");
+    let multi_paste = format!(
+        "true\ncat <<'PS2_EOF' > \"{}\"\npasted-prefix-",
+        ps2_out.to_string_lossy()
+    );
+    terminal_write(&mut client, &term2_id, multi_paste.as_bytes()).await;
+    let _ = terminal_until(&mut client, &term2_id, &mut cursor2, "custom-ps2> ").await;
+    let guarded_ps2 = ask(
+        &mut client,
+        Request::WriteTerminal {
+            terminal_id: term2_id.clone(),
+            data: b"\x05\x15cd -- '/tmp'\r".to_vec(),
+            only_if_idle: Some(true),
+        },
+    )
+    .await;
+    assert!(
+        matches!(&guarded_ps2, Response::Error { message, .. } if message.contains("TERMINAL_FOREGROUND_BUSY:")),
+        "expected self-healed PS2 busy rejection, got {guarded_ps2:?}"
+    );
+    terminal_write(&mut client, &term2_id, b"done\nPS2_EOF\n").await;
+    let ps2_deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        if let Ok(text) = std::fs::read_to_string(&ps2_out)
+            && !text.is_empty()
+        {
+            assert_eq!(text, "pasted-prefix-done\n");
+            break;
+        }
+        assert!(
+            Instant::now() < ps2_deadline,
+            "self-healed PS2 heredoc did not finish"
+        );
+        tokio::time::sleep(Duration::from_millis(40)).await;
+    }
+
+    // Verify redirected files (`>`, `2>`, `&>`, and `set -T` command substitution) contain zero OSC bytes,
+    // and `$?` is preserved both at the prompt and inside the user's chained `DEBUG` trap.
+    let redir_stdout = project_dir.path().join("bash_redir_stdout.txt");
+    let redir_stderr = project_dir.path().join("bash_redir_stderr.txt");
+    let redir_amp = project_dir.path().join("bash_redir_amp.txt");
+    let redir_sub = project_dir.path().join("bash_redir_sub.txt");
+    let redir_suite = format!(
+        "printf 'EXACT_STDOUT\\n' > \"{}\" 2> \"{}\" && echo EXACT_AMP &> \"{}\" && set -T && __v=$(printf 'EXACT_SUB') && set +T && printf '%s\\n' \"$__v\" > \"{}\" && printf 'BASH_REDIR_OK\\n'\n",
+        redir_stdout.to_string_lossy(),
+        redir_stderr.to_string_lossy(),
+        redir_amp.to_string_lossy(),
+        redir_sub.to_string_lossy()
+    );
+    terminal_write(&mut client, &term2_id, redir_suite.as_bytes()).await;
+    let _ = terminal_until(&mut client, &term2_id, &mut cursor2, "BASH_REDIR_OK\r\n").await;
+    assert_eq!(std::fs::read(&redir_stdout).unwrap(), b"EXACT_STDOUT\n");
+    assert_eq!(std::fs::read(&redir_stderr).unwrap(), b"");
+    assert_eq!(std::fs::read(&redir_amp).unwrap(), b"EXACT_AMP\n");
+    assert_eq!(std::fs::read(&redir_sub).unwrap(), b"EXACT_SUB\n");
+
+    terminal_write(&mut client, &term2_id, b"(exit 42)\n").await;
+    let _ = terminal_until(&mut client, &term2_id, &mut cursor2, "custom-ps1$ ").await;
+    terminal_write(&mut client, &term2_id, b"printf 'EXIT_CODE:%d\\n' $?\n").await;
+    let _ = terminal_until(&mut client, &term2_id, &mut cursor2, "EXIT_CODE:42\r\n").await;
+    let dbg_text = std::fs::read_to_string(&user_dbg_log).unwrap_or_default();
+    assert!(
+        dbg_text.contains("USR_DBG:printf 'EXIT_CODE:%d\\n' $?:42\n"),
+        "expected chained user DEBUG trap to observe command and $?=42, got:\n{dbg_text}"
+    );
+
+    // Stress back-to-back ordinary `read` immediately followed by `read -e` on macOS Bash 3.2
+    // with BOTH a `.bash_profile` `DEBUG` trap (rounds 0..4) and a mid-session replaced `DEBUG` trap (rounds 4..8).
+    for round in 0..8 {
+        if round == 4 {
+            let replace_trap = format!(
+                "trap 'printf \"USR_DBG2:%s\\n\" \"$BASH_COMMAND\" >> \"{}\"' DEBUG && printf 'TRAP_REPLACED\\n'\n",
+                user_dbg2_log.to_string_lossy()
+            );
+            terminal_write(&mut client, &term2_id, replace_trap.as_bytes()).await;
+            let trap_out =
+                terminal_until(&mut client, &term2_id, &mut cursor2, "TRAP_REPLACED\r\n").await;
+            if !trap_out.contains("custom-ps1$ ") {
+                let _ = terminal_until(&mut client, &term2_id, &mut cursor2, "custom-ps1$ ").await;
+            }
+        }
+        let plain_out = project_dir.path().join(format!("plain_read_{round}.txt"));
+        let rle_out = project_dir
+            .path()
+            .join(format!("readline_read_{round}.txt"));
+        let plain_cmd = format!(
+            "IFS= read -r plain_val; printf '%s\\n' \"$plain_val\" > \"{}\"\n",
+            plain_out.to_string_lossy()
+        );
+        terminal_write(&mut client, &term2_id, plain_cmd.as_bytes()).await;
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        terminal_write(
+            &mut client,
+            &term2_id,
+            format!("plain-{round}\n").as_bytes(),
+        )
+        .await;
+        let plain_deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            if std::fs::read_to_string(&plain_out).is_ok_and(|s| !s.is_empty()) {
+                break;
+            }
+            assert!(
+                Instant::now() < plain_deadline,
+                "plain read {round} timed out"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+
+        // Submit `read -e` immediately as soon as `plain_out` hits disk (before draining PTY prompt!).
+        let rle_cmd = format!(
+            "printf 'RLE_{round}_READY\\n'; IFS= read -e -r rle_val; printf '%s\\n' \"$rle_val\" > \"{}\"\n",
+            rle_out.to_string_lossy()
+        );
+        terminal_write(&mut client, &term2_id, rle_cmd.as_bytes()).await;
+        let _ = terminal_until(
+            &mut client,
+            &term2_id,
+            &mut cursor2,
+            &format!("RLE_{round}_READY\r\n"),
+        )
+        .await;
+        let guarded_rle = ask(
+            &mut client,
+            Request::WriteTerminal {
+                terminal_id: term2_id.clone(),
+                data: b"\x05\x15cd -- '/tmp'\r".to_vec(),
+                only_if_idle: Some(true),
+            },
+        )
+        .await;
+        assert!(
+            matches!(&guarded_rle, Response::Error { message, .. } if message.contains("TERMINAL_FOREGROUND_BUSY:")),
+            "round {round}: expected back-to-back Bash read -e busy rejection, got {guarded_rle:?}"
+        );
+        terminal_write(
+            &mut client,
+            &term2_id,
+            format!("safe-rle-{round}\n").as_bytes(),
+        )
+        .await;
+        let rle_deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            if let Ok(text) = std::fs::read_to_string(&rle_out)
+                && !text.is_empty()
+            {
+                assert_eq!(text, format!("safe-rle-{round}\n"));
+                break;
+            }
+            assert!(Instant::now() < rle_deadline, "read -e {round} timed out");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+    let dbg2_text = std::fs::read_to_string(&user_dbg2_log).unwrap_or_default();
+    assert!(
+        dbg2_text.contains("IFS= read -e -r rle_val"),
+        "expected mid-session replaced DEBUG trap to remain active, got:\n{dbg2_text}"
+    );
+
+    ask(
+        &mut client,
+        Request::CloseTerminal {
+            terminal_id: term2_id,
+        },
+    )
+    .await;
+
+    // Also verify 0ms immediate startup typeahead `read -e` (sent before Prompt #1 even renders)
+    // AND `set -e` recoverable errors (`false || ...`, `false && ...`, `! true`) on a new terminal
+    // with `.bash_profile` `DEBUG` trap enabled.
+    let term3_id = uuid::Uuid::new_v4().to_string();
+    assert!(matches!(
+        ask(
+            &mut client,
+            Request::CreateTerminal {
+                project_id: project_id.clone(),
+                terminal_id: term3_id.clone(),
+                cols: 80,
+                rows: 24,
+                session_id: None,
+                repo_path: None,
+                cwd: None,
+            },
+        )
+        .await,
+        Response::Terminal { .. }
+    ));
+    let mut cursor3 = 0.0;
+    let startup_rle_out = project_dir.path().join("startup_typeahead_rle.txt");
+    let startup_rle_cmd = format!(
+        "printf 'STARTUP_RLE_READY\\n'; IFS= read -e -r st_val; printf '%s\\n' \"$st_val\" > \"{}\"\n",
+        startup_rle_out.to_string_lossy()
+    );
+    terminal_write(&mut client, &term3_id, startup_rle_cmd.as_bytes()).await;
+    let _ = terminal_until(
+        &mut client,
+        &term3_id,
+        &mut cursor3,
+        "STARTUP_RLE_READY\r\n",
+    )
+    .await;
+    let guarded_startup = ask(
+        &mut client,
+        Request::WriteTerminal {
+            terminal_id: term3_id.clone(),
+            data: b"\x05\x15cd -- '/tmp'\r".to_vec(),
+            only_if_idle: Some(true),
+        },
+    )
+    .await;
+    assert!(
+        matches!(&guarded_startup, Response::Error { message, .. } if message.contains("TERMINAL_FOREGROUND_BUSY:")),
+        "expected 0ms startup typeahead read -e busy rejection, got {guarded_startup:?}"
+    );
+    terminal_write(&mut client, &term3_id, b"startup-intact\n").await;
+    let st_deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        if let Ok(text) = std::fs::read_to_string(&startup_rle_out)
+            && !text.is_empty()
+        {
+            assert_eq!(text, "startup-intact\n");
+            break;
+        }
+        assert!(Instant::now() < st_deadline, "startup read -e timed out");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    // Ensure `term3_id` has settled back to `custom-ps1$ ` after startup `read -e`,
+    // attach an appended user `PROMPT_COMMAND` hook alongside `.bash_profile`'s `DEBUG` trap,
+    // and verify exact `$?` delivery under `set -e` (`(exit 23) || ...`, `(exit 19) && ...`,
+    // `! true`) plus exit code `1` on unhandled `false`.
+    let _ = terminal_until(&mut client, &term3_id, &mut cursor3, "custom-ps1$ ").await;
+    let user_pc_log = project_dir.path().join("user_prompt_command.log");
+    let setup_pc_cmd = format!(
+        "user_pc() {{ printf 'USR_PC:%d\\n' \"$?\" >> \"{}\"; }}; PROMPT_COMMAND=\"$PROMPT_COMMAND; user_pc\"; set -e\n",
+        user_pc_log.to_string_lossy()
+    );
+    terminal_write(&mut client, &term3_id, setup_pc_cmd.as_bytes()).await;
+    let _ = terminal_until(&mut client, &term3_id, &mut cursor3, "custom-ps1$ ").await;
+
+    terminal_write(
+        &mut client,
+        &term3_id,
+        b"(exit 23) || printf 'BASH_SETE_OR:%d\\n' $?\n",
+    )
+    .await;
+    let or_out = terminal_until(&mut client, &term3_id, &mut cursor3, "BASH_SETE_OR:23\r\n").await;
+    if !or_out
+        .split_once("BASH_SETE_OR:23\r\n")
+        .is_some_and(|(_, tail)| tail.contains("custom-ps1$ "))
+    {
+        let _ = terminal_until(&mut client, &term3_id, &mut cursor3, "custom-ps1$ ").await;
+    }
+
+    terminal_write(&mut client, &term3_id, b"(exit 19) && echo UNREACHABLE\n").await;
+    let and_out = terminal_until(&mut client, &term3_id, &mut cursor3, "custom-ps1$ ").await;
+    assert!(!and_out.contains("\r\nUNREACHABLE\r\n"));
+
+    terminal_write(
+        &mut client,
+        &term3_id,
+        b"printf 'BASH_SETE_AFTER_PROMPT:%d\\n' $?\n",
+    )
+    .await;
+    let after_prompt_out = terminal_until(
+        &mut client,
+        &term3_id,
+        &mut cursor3,
+        "BASH_SETE_AFTER_PROMPT:19\r\n",
+    )
+    .await;
+    if !after_prompt_out
+        .split_once("BASH_SETE_AFTER_PROMPT:19\r\n")
+        .is_some_and(|(_, tail)| tail.contains("custom-ps1$ "))
+    {
+        let _ = terminal_until(&mut client, &term3_id, &mut cursor3, "custom-ps1$ ").await;
+    }
+
+    terminal_write(&mut client, &term3_id, b"! true\n").await;
+    let _ = terminal_until(&mut client, &term3_id, &mut cursor3, "custom-ps1$ ").await;
+
+    terminal_write(
+        &mut client,
+        &term3_id,
+        b"printf 'BASH_SETE_AFTER_BANG:%d\\n' $?\n",
+    )
+    .await;
+    let after_bang_out = terminal_until(
+        &mut client,
+        &term3_id,
+        &mut cursor3,
+        "BASH_SETE_AFTER_BANG:1\r\n",
+    )
+    .await;
+    if !after_bang_out
+        .split_once("BASH_SETE_AFTER_BANG:1\r\n")
+        .is_some_and(|(_, tail)| tail.contains("custom-ps1$ "))
+    {
+        let _ = terminal_until(&mut client, &term3_id, &mut cursor3, "custom-ps1$ ").await;
+    }
+
+    let Response::Terminals { terminals: t3_list } = ask(
+        &mut client,
+        Request::Terminals {
+            project_id: project_id.clone(),
+        },
+    )
+    .await
+    else {
+        panic!("terminals");
+    };
+    assert!(
+        !t3_list.iter().find(|t| t.id == term3_id).unwrap().exited,
+        "terminal must stay open after recoverable errors under set -e"
+    );
+
+    let sete_dbg_text = std::fs::read_to_string(&user_dbg_log).unwrap_or_default();
+    assert!(
+        sete_dbg_text.contains("USR_DBG:printf 'BASH_SETE_OR:%d\\n' $?:23\n"),
+        "expected chained DEBUG hook to observe $?=23 under set -e, got:\n{sete_dbg_text}"
+    );
+    assert!(
+        sete_dbg_text.contains("USR_DBG:user_pc:19\n"),
+        "expected DEBUG hook on user PROMPT_COMMAND to observe $?=19 under set -e, got:\n{sete_dbg_text}"
+    );
+    assert!(
+        sete_dbg_text.contains("USR_DBG:printf 'BASH_SETE_AFTER_PROMPT:%d\\n' $?:19\n"),
+        "expected next-prompt DEBUG hook to observe $?=19 under set -e, got:\n{sete_dbg_text}"
+    );
+    assert!(
+        sete_dbg_text.contains("USR_DBG:user_pc:1\n")
+            && sete_dbg_text.contains("USR_DBG:printf 'BASH_SETE_AFTER_BANG:%d\\n' $?:1\n"),
+        "expected DEBUG hook to observe $?=1 after `! true` under set -e, got:\n{sete_dbg_text}"
+    );
+    let sete_pc_text = std::fs::read_to_string(&user_pc_log).unwrap_or_default();
+    assert!(
+        sete_pc_text.contains("USR_PC:19\n") && sete_pc_text.contains("USR_PC:1\n"),
+        "expected user PROMPT_COMMAND hook to observe $?=19 and $?=1 under set -e, got:\n{sete_pc_text}"
+    );
+
+    // Genuine unhandled `false` under `set -e` must still exit with status 1.
+    terminal_write(&mut client, &term3_id, b"false\n").await;
+    let bash_exit_deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        let Response::TerminalOutput { terminal, next, .. } = ask(
+            &mut client,
+            Request::ReadTerminal {
+                terminal_id: term3_id.clone(),
+                after: cursor3,
+            },
+        )
+        .await
+        else {
+            panic!("read_terminal");
+        };
+        cursor3 = next;
+        if terminal.exited {
+            assert_eq!(terminal.exit_code, Some(1));
+            break;
+        }
+        assert!(
+            Instant::now() < bash_exit_deadline,
+            "bash did not exit 1 on unhandled false under set -e"
+        );
+        tokio::time::sleep(Duration::from_millis(40)).await;
+    }
+
+    ask(
+        &mut client,
+        Request::CloseTerminal {
+            terminal_id: term3_id,
+        },
+    )
+    .await;
+
+    if Path::new("/bin/sh").exists() {
+        let sh_dbg_log = project_dir.path().join("sh_user_debug.log");
+        let sh_pc_log = project_dir.path().join("sh_user_pc.log");
+        let sh_user_env = fake_home.path().join("user_sh_env.sh");
+        std::fs::write(
+            &sh_user_env,
+            format!(
+                "PS1='sh-test$ '\nif [ -n \"${{BASH_VERSION:-}}\" ]; then\n  sh_user_pc() {{ printf 'SH_PC:%d\\n' \"$?\" >> \"{}\"; }}\n  PROMPT_COMMAND='sh_user_pc'\n  trap 'printf \"SH_DBG:%s:%d\\n\" \"$BASH_COMMAND\" \"$?\" >> \"{}\"' DEBUG\nfi\n",
+                sh_pc_log.to_string_lossy(),
+                sh_dbg_log.to_string_lossy()
+            ),
+        )
+        .unwrap();
+        let sh_host = Host::start_with_environment(&[
+            ("HOME", fake_home.path().as_os_str()),
+            ("SHELL", std::ffi::OsStr::new("/bin/sh")),
+            ("ENV", sh_user_env.as_os_str()),
+        ])
+        .await;
+        let mut sh_client = sh_host.client().await;
+        let sh_proj = terminal_project(&mut sh_client, project_dir.path()).await;
+        let sh_term = uuid::Uuid::new_v4().to_string();
+        assert!(matches!(
+            ask(
+                &mut sh_client,
+                Request::CreateTerminal {
+                    project_id: sh_proj,
+                    terminal_id: sh_term.clone(),
+                    cols: 80,
+                    rows: 24,
+                    session_id: None,
+                    repo_path: None,
+                    cwd: None,
+                },
+            )
+            .await,
+            Response::Terminal { .. }
+        ));
+        let mut sh_cursor = 0.0;
+        let _ = terminal_until(&mut sh_client, &sh_term, &mut sh_cursor, "sh-test$ ").await;
+        terminal_write(&mut sh_client, &sh_term, b"set -e\n").await;
+        let _ = terminal_until(&mut sh_client, &sh_term, &mut sh_cursor, "sh-test$ ").await;
+        terminal_write(
+            &mut sh_client,
+            &sh_term,
+            b"(exit 23) || printf 'SH_SETE_OR:%d\\n' $?\n",
+        )
+        .await;
+        let sh_or = terminal_until(
+            &mut sh_client,
+            &sh_term,
+            &mut sh_cursor,
+            "SH_SETE_OR:23\r\n",
+        )
+        .await;
+        if !sh_or
+            .split_once("SH_SETE_OR:23\r\n")
+            .is_some_and(|(_, tail)| tail.contains("sh-test$ "))
+        {
+            let _ = terminal_until(&mut sh_client, &sh_term, &mut sh_cursor, "sh-test$ ").await;
+        }
+        terminal_write(&mut sh_client, &sh_term, b"(exit 19) && echo UNREACHABLE\n").await;
+        let sh_and = terminal_until(&mut sh_client, &sh_term, &mut sh_cursor, "sh-test$ ").await;
+        assert!(!sh_and.contains("\r\nUNREACHABLE\r\n"));
+        terminal_write(
+            &mut sh_client,
+            &sh_term,
+            b"printf 'SH_SETE_AFTER_PROMPT:%d\\n' $?\n",
+        )
+        .await;
+        let sh_after = terminal_until(
+            &mut sh_client,
+            &sh_term,
+            &mut sh_cursor,
+            "SH_SETE_AFTER_PROMPT:19\r\n",
+        )
+        .await;
+        if !sh_after
+            .split_once("SH_SETE_AFTER_PROMPT:19\r\n")
+            .is_some_and(|(_, tail)| tail.contains("sh-test$ "))
+        {
+            let _ = terminal_until(&mut sh_client, &sh_term, &mut sh_cursor, "sh-test$ ").await;
+        }
+        if let Ok(sh_dbg) = std::fs::read_to_string(&sh_dbg_log)
+            && !sh_dbg.is_empty()
+        {
+            assert!(
+                sh_dbg.contains("SH_DBG:printf 'SH_SETE_OR:%d\\n' $?:23\n")
+                    && sh_dbg.contains("SH_DBG:sh_user_pc:19\n")
+                    && sh_dbg.contains("SH_DBG:printf 'SH_SETE_AFTER_PROMPT:%d\\n' $?:19\n"),
+                "expected Bash-backed /bin/sh DEBUG hook to receive exact $? under set -e, got:\n{sh_dbg}"
+            );
+            let sh_pc = std::fs::read_to_string(&sh_pc_log).unwrap_or_default();
+            assert!(
+                sh_pc.contains("SH_PC:19\n"),
+                "expected Bash-backed /bin/sh PROMPT_COMMAND to receive $?=19 under set -e, got:\n{sh_pc}"
+            );
+        }
+        terminal_write(&mut sh_client, &sh_term, b"false\n").await;
+        let sh_exit_deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            let Response::TerminalOutput { terminal, next, .. } = ask(
+                &mut sh_client,
+                Request::ReadTerminal {
+                    terminal_id: sh_term.clone(),
+                    after: sh_cursor,
+                },
+            )
+            .await
+            else {
+                panic!("read_terminal");
+            };
+            sh_cursor = next;
+            if terminal.exited {
+                assert_eq!(terminal.exit_code, Some(1));
+                break;
+            }
+            assert!(
+                Instant::now() < sh_exit_deadline,
+                "/bin/sh did not exit 1 on unhandled false under set -e"
+            );
+            tokio::time::sleep(Duration::from_millis(40)).await;
+        }
+        ask(
+            &mut sh_client,
+            Request::CloseTerminal {
+                terminal_id: sh_term,
+            },
+        )
+        .await;
+    }
+
+    if Path::new("/bin/zsh").exists() {
+        let zsh_precmd_log = project_dir.path().join("zsh_user_precmd.log");
+        std::fs::write(
+            fake_home.path().join(".zshrc"),
+            format!(
+                "PROMPT='zsh-test%% '\nzsh_user_precmd() {{ printf 'ZSH_PRECMD:%d\\n' \"$?\" >> \"{}\"; }}\nprecmd_functions+=(zsh_user_precmd)\n",
+                zsh_precmd_log.to_string_lossy()
+            ),
+        )
+        .unwrap();
+        let zsh_host = Host::start_with_environment(&[
+            ("HOME", fake_home.path().as_os_str()),
+            ("SHELL", std::ffi::OsStr::new("/bin/zsh")),
+        ])
+        .await;
+        let mut zsh_client = zsh_host.client().await;
+        let zsh_proj = terminal_project(&mut zsh_client, project_dir.path()).await;
+        let zsh_term = uuid::Uuid::new_v4().to_string();
+        assert!(matches!(
+            ask(
+                &mut zsh_client,
+                Request::CreateTerminal {
+                    project_id: zsh_proj,
+                    terminal_id: zsh_term.clone(),
+                    cols: 80,
+                    rows: 24,
+                    session_id: None,
+                    repo_path: None,
+                    cwd: None,
+                },
+            )
+            .await,
+            Response::Terminal { .. }
+        ));
+        let mut zsh_cursor = 0.0;
+        let _ = terminal_until(&mut zsh_client, &zsh_term, &mut zsh_cursor, "zsh-test% ").await;
+        let zsh_after_cmd = format!(
+            "zsh_user_precmd_after() {{ printf 'ZSH_PRECMD_AFTER:%d\\n' \"$?\" >> \"{}\"; }}; precmd_functions+=(zsh_user_precmd_after); set -e\n",
+            zsh_precmd_log.to_string_lossy()
+        );
+        terminal_write(&mut zsh_client, &zsh_term, zsh_after_cmd.as_bytes()).await;
+        let _ = terminal_until(&mut zsh_client, &zsh_term, &mut zsh_cursor, "zsh-test% ").await;
+        terminal_write(
+            &mut zsh_client,
+            &zsh_term,
+            b"(exit 23) || printf 'ZSH_SETE_OR:%d\\n' $?\n",
+        )
+        .await;
+        let zsh_or = terminal_until(
+            &mut zsh_client,
+            &zsh_term,
+            &mut zsh_cursor,
+            "ZSH_SETE_OR:23\r\n",
+        )
+        .await;
+        if !zsh_or
+            .split_once("ZSH_SETE_OR:23\r\n")
+            .is_some_and(|(_, tail)| tail.contains("zsh-test% "))
+        {
+            let _ = terminal_until(&mut zsh_client, &zsh_term, &mut zsh_cursor, "zsh-test% ").await;
+        }
+        terminal_write(
+            &mut zsh_client,
+            &zsh_term,
+            b"(exit 19) && echo UNREACHABLE\n",
+        )
+        .await;
+        let zsh_and =
+            terminal_until(&mut zsh_client, &zsh_term, &mut zsh_cursor, "zsh-test% ").await;
+        assert!(!zsh_and.contains("\r\nUNREACHABLE\r\n"));
+        terminal_write(
+            &mut zsh_client,
+            &zsh_term,
+            b"printf 'ZSH_SETE_AFTER_PROMPT:%d\\n' $?\n",
+        )
+        .await;
+        let zsh_after = terminal_until(
+            &mut zsh_client,
+            &zsh_term,
+            &mut zsh_cursor,
+            "ZSH_SETE_AFTER_PROMPT:19\r\n",
+        )
+        .await;
+        if !zsh_after
+            .split_once("ZSH_SETE_AFTER_PROMPT:19\r\n")
+            .is_some_and(|(_, tail)| tail.contains("zsh-test% "))
+        {
+            let _ = terminal_until(&mut zsh_client, &zsh_term, &mut zsh_cursor, "zsh-test% ").await;
+        }
+        let zsh_precmd_text = std::fs::read_to_string(&zsh_precmd_log).unwrap_or_default();
+        assert!(
+            zsh_precmd_text.contains("ZSH_PRECMD:19\n")
+                && zsh_precmd_text.contains("ZSH_PRECMD_AFTER:19\n"),
+            "expected user zsh precmd hooks before and after __latte_precmd to observe $?=19 under set -e, got:\n{zsh_precmd_text}"
+        );
+        terminal_write(&mut zsh_client, &zsh_term, b"false\n").await;
+        let zsh_exit_deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            let Response::TerminalOutput { terminal, next, .. } = ask(
+                &mut zsh_client,
+                Request::ReadTerminal {
+                    terminal_id: zsh_term.clone(),
+                    after: zsh_cursor,
+                },
+            )
+            .await
+            else {
+                panic!("read_terminal");
+            };
+            zsh_cursor = next;
+            if terminal.exited {
+                assert_eq!(terminal.exit_code, Some(1));
+                break;
+            }
+            assert!(
+                Instant::now() < zsh_exit_deadline,
+                "zsh did not exit 1 on unhandled false under set -e"
+            );
+            tokio::time::sleep(Duration::from_millis(40)).await;
+        }
+        ask(
+            &mut zsh_client,
+            Request::CloseTerminal {
+                terminal_id: zsh_term,
+            },
+        )
+        .await;
+    }
 }

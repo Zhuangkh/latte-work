@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { ChevronRight, CircleAlert } from "lucide-react";
 import { renderAnsiText, stripAnsi } from "./ansi";
+import type { TurnUsage } from "./protocol";
 import { Button } from "./ui";
 import { parseTurnError } from "./turnError";
 
@@ -13,9 +14,15 @@ export interface TurnErrorRecoveryAction {
 export function TurnErrorRow({
   message,
   action,
+  duration,
+  stepCount,
+  usage,
 }: {
   message: string;
   action?: TurnErrorRecoveryAction;
+  duration?: string;
+  stepCount?: number;
+  usage?: TurnUsage | null;
 }) {
   const [open, setOpen] = useState(false);
   const [copied, setCopied] = useState(false);
@@ -43,12 +50,22 @@ export function TurnErrorRow({
     }
   }
 
+  const tooltip = useMemo(() => {
+    const parts = ["展开查看完整报错"];
+    if (stepCount && stepCount > 0) parts.push(`共 ${stepCount} 步`);
+    if (usage?.output_tokens != null && usage.output_tokens > 0) {
+      parts.push(`输出 ${usage.output_tokens.toLocaleString("zh-CN")} tokens`);
+    }
+    return parts.join(" · ");
+  }, [stepCount, usage]);
+
   return (
     <div className="turn-error-entry" data-open={open || undefined}>
       <div className="turn-error-bar">
         <button
           type="button"
           className="turn-error-toggle"
+          title={tooltip}
           aria-expanded={open}
           onClick={() => setOpen((prev) => !prev)}
         >
@@ -60,6 +77,21 @@ export function TurnErrorRow({
           <span className="turn-error-title">{parsed.title}</span>
           {parsed.detail && (
             <span className="turn-error-detail">· {parsed.detail}</span>
+          )}
+          {duration && (
+            <>
+              <span className="turn-process-sep" aria-hidden="true">
+                ·
+              </span>
+              <span className="turn-error-meta">{duration}</span>
+            </>
+          )}
+          {parsed.title !== "执行失败" && (
+            <span
+              className={`activity-status ${parsed.tone === "warning" ? "warning" : "failure"}`}
+            >
+              执行失败
+            </span>
           )}
           <ChevronRight
             size={13}

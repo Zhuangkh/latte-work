@@ -2,6 +2,7 @@ import { ImageGallery } from "./ImageGallery";
 import { Select } from "./Select";
 import {
   annotationError,
+  extractForwardedQuotes,
   userMessageContent,
   type Annotation,
 } from "./annotations";
@@ -356,7 +357,35 @@ export function Conversation({
     connected &&
     (liveSessionState === "opening" || liveSessionState === "restoring");
   const [away, setAway] = useState(false);
-  const turns = useMemo(() => turnTranscript(events), [events]);
+  const liveTurnTasks = useMemo(
+    () =>
+      session
+        ? {
+            tasks: subagents?.tasks,
+            backgroundTasks: subagents?.backgroundTasks,
+            settledBackgroundTasks: subagents?.settledBackgroundTasks,
+            confirmed:
+              connected &&
+              !subagents?.loading &&
+              !subagents?.error &&
+              session.status !== "unknown",
+            sessionStatus: session.status,
+          }
+        : undefined,
+    [
+      connected,
+      session,
+      subagents?.loading,
+      subagents?.error,
+      subagents?.tasks,
+      subagents?.backgroundTasks,
+      subagents?.settledBackgroundTasks,
+    ],
+  );
+  const turns = useMemo(
+    () => turnTranscript(events, liveTurnTasks),
+    [events, liveTurnTasks],
+  );
   const latestTurnRequestId = useMemo(() => latestRequestId(events), [events]);
   const { dispatchedReceipts, latestEventSeq } = useMemo(() => {
     const receipts = new Map<
@@ -1101,6 +1130,7 @@ export function Conversation({
                           sessionId={session?.id}
                           connected={connected}
                           active={!settingsOpen && !preparingHistory}
+                          quoteSource="side"
                         />
                       ) : item.type === "assistant" ? (
                         <AnnotatedMessage
@@ -1296,6 +1326,14 @@ export function Conversation({
                                   key={item.key}
                                   message={v.message}
                                   action={recoveryAction}
+                                  duration={
+                                    turn.durationCompact &&
+                                    turn.durationCompact !== "0s"
+                                      ? turn.durationCompact
+                                      : undefined
+                                  }
+                                  stepCount={turn.stepCount}
+                                  usage={turn.usage}
                                 />
                               );
                             }
@@ -1359,15 +1397,63 @@ export function Conversation({
         )}
       </div>
       <div className="composer-wrap">
-        {session && (
-          <ComposerTaskDrawer
-            dock={taskDock}
-            onOpenSubagents={openSubagents}
-            onOpenSubagent={openSubagent}
-          />
+        {pendingQuestions.length > 0 && (
+          <section
+            className="approval-dock question-dock"
+            aria-label="待回答问题"
+          >
+            {pendingQuestions.map((question) => (
+              <QuestionCard
+                key={JSON.stringify([draftKey, question.request_id])}
+                request={question}
+                disabled={
+                  !connected ||
+                  stopping ||
+                  !!submittingApproval ||
+                  !answerQuestion
+                }
+                busy={submittingApproval === question.request_id}
+                onAnswer={(answers) =>
+                  void answer(question.request_id, answers)
+                }
+              />
+            ))}
+          </section>
+        )}
+        {pendingApprovals.length > 0 && (
+          <section className="approval-dock" aria-label="待审批操作">
+            {pendingApprovals.length > 1 && (
+              <p className="approval-dock-count">
+                {pendingApprovals.length} 项操作等待确认
+              </p>
+            )}
+            {pendingApprovals.map(({ request, tool }) => (
+              <ApprovalCard
+                key={JSON.stringify([draftKey, request.request_id])}
+                request={request}
+                tool={tool}
+                projectPath={project?.path}
+                disabled={!connected || stopping || !!submittingApproval}
+                busy={submittingApproval === request.request_id}
+                loadContext={
+                  session ? { hostId, sessionId: session.id } : undefined
+                }
+                onDecision={(allow) => void decide(request.request_id, allow)}
+              />
+            ))}
+          </section>
         )}
         <div className="composer-context">
-          {session && <ComposerTaskTriggers dock={taskDock} />}
+          {session && (
+            <>
+              <ComposerTaskTriggers dock={taskDock} />
+              <ComposerTaskDrawer
+                dock={taskDock}
+                onOpenSubagents={openSubagents}
+                onOpenSubagent={openSubagent}
+              />
+            </>
+          )}
           {!connected && (connecting || !connectionError) && text.trim() && (
             <WorkingStatus label="正在准备…" animated />
           )}
@@ -1453,52 +1539,6 @@ export function Conversation({
             </span>
           )}
         </div>
-        {pendingQuestions.length > 0 && (
-          <section
-            className="approval-dock question-dock"
-            aria-label="待回答问题"
-          >
-            {pendingQuestions.map((question) => (
-              <QuestionCard
-                key={JSON.stringify([draftKey, question.request_id])}
-                request={question}
-                disabled={
-                  !connected ||
-                  stopping ||
-                  !!submittingApproval ||
-                  !answerQuestion
-                }
-                busy={submittingApproval === question.request_id}
-                onAnswer={(answers) =>
-                  void answer(question.request_id, answers)
-                }
-              />
-            ))}
-          </section>
-        )}
-        {pendingApprovals.length > 0 && (
-          <section className="approval-dock" aria-label="待审批操作">
-            {pendingApprovals.length > 1 && (
-              <p className="approval-dock-count">
-                {pendingApprovals.length} 项操作等待确认
-              </p>
-            )}
-            {pendingApprovals.map(({ request, tool }) => (
-              <ApprovalCard
-                key={JSON.stringify([draftKey, request.request_id])}
-                request={request}
-                tool={tool}
-                projectPath={project?.path}
-                disabled={!connected || stopping || !!submittingApproval}
-                busy={submittingApproval === request.request_id}
-                loadContext={
-                  session ? { hostId, sessionId: session.id } : undefined
-                }
-                onDecision={(allow) => void decide(request.request_id, allow)}
-              />
-            ))}
-          </section>
-        )}
         <MessageQueue
           key={`${hostId}:${session?.id}`}
           hostId={hostId}
@@ -1523,6 +1563,18 @@ export function Conversation({
           onEdit={(entry) => {
             const current = drafts.get(draftKey);
             const restored = userMessageContent(entry.text);
+            const extracted = extractForwardedQuotes(
+              restored.text,
+              restored.references,
+              restored.forwardedQuoteManifest,
+            );
+            const restoredText =
+              extracted.quotes.length > 0 &&
+              !restored.annotations.length &&
+              !extracted.references.length &&
+              extracted.text === "请结合以上侧边聊天内容继续。"
+                ? ""
+                : extracted.text;
             const scope = composerReferenceScope(
               hostId,
               projectId,
@@ -1537,13 +1589,13 @@ export function Conversation({
               projectPath,
             );
             const restoredOffsetDelta = current.text
-              ? restored.text
+              ? restoredText
                 ? current.text.length + 2
                 : current.text.length
               : 0;
             const combined = [
               ...existing,
-              ...restored.references
+              ...extracted.references
                 .filter(
                   (item) => !existing.some((old) => old.path === item.path),
                 )
@@ -1563,10 +1615,16 @@ export function Conversation({
                 id: crypto.randomUUID(),
               })),
             ];
+            const combinedQuotes = [
+              ...(current.quotes ?? []),
+              ...extracted.quotes,
+            ];
             const canRestore =
-              combined.length <= 20 && !annotationError(combinedAnnotations);
+              combined.length <= 20 &&
+              combinedQuotes.length <= 20 &&
+              !annotationError(combinedAnnotations);
             drafts.update(draftKey, {
-              text: [current.text, canRestore ? restored.text : entry.text]
+              text: [current.text, canRestore ? restoredText : entry.text]
                 .filter(Boolean)
                 .join("\n\n"),
               references: {
@@ -1576,6 +1634,11 @@ export function Conversation({
               annotations: canRestore
                 ? combinedAnnotations
                 : current.annotations,
+              quotes: canRestore
+                ? combinedQuotes.length > 0
+                  ? combinedQuotes
+                  : undefined
+                : current.quotes,
             });
             if (editingScope.current === draftKey)
               setComposerFocus((v) => v + 1);

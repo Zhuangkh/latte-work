@@ -1488,11 +1488,23 @@ impl Store {
         Ok((tasks, next_offset, reset))
     }
     pub fn active_background_tasks(&self, id: &str) -> Result<Vec<BackgroundTask>> {
+        self.read_background_tasks_by_activity(id, true)
+    }
+    pub fn settled_background_tasks(&self, id: &str) -> Result<Vec<BackgroundTask>> {
+        self.read_background_tasks_by_activity(id, false)
+    }
+    fn read_background_tasks_by_activity(
+        &self,
+        id: &str,
+        active: bool,
+    ) -> Result<Vec<BackgroundTask>> {
         const BG_LIMIT: i64 = 128;
-        const BG_WIRE_BUDGET: usize = latte_work_protocol::MAX_FRAME / 8;
-        let mut stmt = self.db.prepare_cached(
-            "SELECT data FROM background_tasks WHERE session_id=?1 AND active=1 ORDER BY at DESC, rowid DESC LIMIT ?2",
-        )?;
+        const BG_WIRE_BUDGET: usize = latte_work_protocol::MAX_FRAME / 16;
+        let mut stmt = self.db.prepare_cached(if active {
+            "SELECT data FROM background_tasks WHERE session_id=?1 AND active=1 ORDER BY at DESC, rowid DESC LIMIT ?2"
+        } else {
+            "SELECT data FROM background_tasks WHERE session_id=?1 AND active=0 ORDER BY at DESC, rowid DESC LIMIT ?2"
+        })?;
         let rows = stmt.query_map(params![id, BG_LIMIT], |row| row.get::<_, String>(0))?;
         let mut tasks = Vec::new();
         let mut wire_bytes = 0usize;
@@ -5380,6 +5392,7 @@ mod tests {
             next_offset,
             reset: None,
             background_tasks: Some(Vec::new()),
+            settled_background_tasks: Some(Vec::new()),
         };
         assert!(serde_json::to_vec(&page_response).unwrap().len() < latte_work_protocol::MAX_FRAME);
         // Updating a Page-2 item (`child-0`, among the oldest completed items) between pages so its
@@ -7061,6 +7074,11 @@ mod legacy_snapshot_compatibility {
         let active_after_done = store.active_background_tasks(&session.id).unwrap();
         assert_eq!(active_after_done.len(), 1);
         assert_eq!(active_after_done[0].id, "bg-2");
+        let settled_after_done = store.settled_background_tasks(&session.id).unwrap();
+        assert_eq!(settled_after_done.len(), 1);
+        assert_eq!(settled_after_done[0].id, "bg-1");
+        assert_eq!(settled_after_done[0].status, SubagentStatus::Completed);
+        assert_eq!(settled_after_done[0].summary.as_deref(), Some("0 failures"));
 
         // Reopening Store transitions surviving active background tasks to Unknown (inactive).
         drop(store);
