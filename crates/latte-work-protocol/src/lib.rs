@@ -1,5 +1,6 @@
 //! Versioned, agent-independent desktop/host wire contract.
 pub mod lifecycle;
+pub mod peer;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use ts_rs::TS;
@@ -128,6 +129,201 @@ pub struct RecentCursor {
 pub struct RecentSession {
     pub session: Session,
     pub updated_at: f64,
+}
+/// Connected or configured host visible to cross-host session discovery.
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+pub struct PeerHostInfo {
+    pub host_id: String,
+    pub host_name: String,
+    pub connected: bool,
+    pub is_self: bool,
+}
+/// Host-qualified conversation summary for `@` completion and CLI listing.
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+pub struct SessionSummaryItem {
+    pub host_id: String,
+    pub host_name: String,
+    pub project_id: String,
+    pub project_name: String,
+    pub project_path: String,
+    pub session_id: String,
+    pub title: String,
+    pub agent: String,
+    pub status: Status,
+    pub updated_at: f64,
+    pub created_at: f64,
+    #[serde(default)]
+    pub archived: bool,
+}
+/// Compact per-turn digest with user prompt, assistant reply, and activity counts.
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+pub struct SessionTurnDigest {
+    pub turn_index: u32,
+    pub request_id: String,
+    pub at: f64,
+    pub user_text: String,
+    pub assistant_text: String,
+    pub tool_count: u32,
+    pub changed_files: u32,
+    pub subagent_count: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub status: Option<Status>,
+}
+/// Bounded, redacted summary of one tool call inside a conversation turn.
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+pub struct SessionToolDigest {
+    pub id: String,
+    pub name: String,
+    pub input_summary: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub output_summary: Option<String>,
+    pub is_error: bool,
+}
+/// Paginated overview of a conversation across local or SSH hosts.
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+pub struct SessionOverview {
+    pub meta: SessionSummaryItem,
+    pub total_turns: u32,
+    pub turns: Vec<SessionTurnDigest>,
+    pub subagents: Vec<Subagent>,
+    #[serde(default)]
+    pub cached_fallback: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub snapshot_at: Option<f64>,
+}
+/// Detailed inspection of a single turn including tools, file changes, and subagents.
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+pub struct SessionTurnDetail {
+    pub meta: SessionSummaryItem,
+    pub turn_index: u32,
+    pub total_turns: u32,
+    pub request_id: String,
+    pub at: f64,
+    pub user_text: String,
+    pub assistant_text: String,
+    pub tools: Vec<SessionToolDigest>,
+    pub changed_files: Vec<TaskChange>,
+    pub subagents: Vec<Subagent>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub status: Option<Status>,
+    #[serde(default)]
+    pub cached_fallback: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub snapshot_at: Option<f64>,
+}
+/// Keyword match across conversation titles, turns, tool summaries, or changed paths.
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+pub struct SessionSearchHit {
+    pub meta: SessionSummaryItem,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub turn_index: Option<u32>,
+    pub match_kind: String,
+    pub snippet: String,
+    #[serde(default)]
+    pub cached_fallback: bool,
+}
+/// Redacted, bounded conversation snapshot staged onto an execution host for offline fallback.
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+pub struct CachedSessionSnapshot {
+    pub meta: SessionSummaryItem,
+    pub turns: Vec<SessionTurnDetail>,
+    pub subagents: Vec<Subagent>,
+    pub captured_at: f64,
+}
+/// Live execution, queue, and blocking-prompt status of a conversation.
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+pub struct SessionLiveStatus {
+    pub meta: SessionSummaryItem,
+    pub agent_session_open: bool,
+    pub agent_session_busy: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub phase: Option<ExecutionPhase>,
+    pub queued_messages: u32,
+    pub queue_paused: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub queue_pause_reason: Option<String>,
+    pub pending_approval: bool,
+    pub pending_question: bool,
+    pub active_subagents: u32,
+    pub active_background_tasks: u32,
+    pub total_turns: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub last_assistant_text: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub status_message: Option<String>,
+}
+/// Provenance identity of a calling session for authorized cross-session interactions.
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+pub struct PeerSessionCaller {
+    pub host_id: String,
+    pub host_name: String,
+    pub session_id: String,
+    pub title: String,
+    pub hop: u32,
+}
+/// How an inter-session message or event was delivered on the target host.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum PeerDeliveryKind {
+    Started,
+    Queued,
+    Notice,
+    DowngradedToNotice,
+}
+/// Outcome of delivering a message or notice to another conversation.
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+pub struct SessionSendOutcome {
+    pub target_host_id: String,
+    pub target_session_id: String,
+    pub target_title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub request_id: Option<String>,
+    pub delivery: PeerDeliveryKind,
+    pub hop: u32,
+    pub message: String,
+}
+/// Completion callback delivery mode for `latte-continue watch`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum PeerWatchMode {
+    Notice,
+    Wake,
+}
+/// Outcome of registering a one-shot turn-completion watcher on another conversation.
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+pub struct SessionWatchOutcome {
+    pub watcher_id: String,
+    pub target_host_id: String,
+    pub target_session_id: String,
+    pub target_title: String,
+    pub mode: PeerWatchMode,
+    pub already_settled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub settled_status: Option<Status>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub queued_messages: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub queue_paused: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub queue_pause_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub summary: Option<String>,
 }
 impl Effort {
     pub const fn as_str(self) -> &'static str {
@@ -684,6 +880,100 @@ pub enum Request {
     PinnedSessions,
     RecentSessions {
         before: Option<RecentCursor>,
+    },
+    /// Host-local unarchived (or optionally archived) conversation catalog.
+    LocalSessionCatalog {
+        #[serde(default)]
+        query: Option<String>,
+        #[serde(default)]
+        limit: Option<u32>,
+        #[serde(default)]
+        include_archived: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        session_ids: Option<Vec<String>>,
+    },
+    /// Host-local conversation overview with paginated turn digests.
+    LocalSessionOverview {
+        session_id: String,
+        #[serde(default)]
+        turn_offset: Option<u32>,
+        #[serde(default)]
+        turn_limit: Option<u32>,
+    },
+    /// Host-local single-turn inspection including tool, change, and subagent digests.
+    LocalSessionTurnDetail {
+        session_id: String,
+        turn_index: u32,
+    },
+    /// Host-local keyword search across visible conversations or within one session.
+    LocalSessionSearch {
+        query: String,
+        #[serde(default)]
+        session_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        session_ids: Option<Vec<String>>,
+        #[serde(default)]
+        limit: Option<u32>,
+    },
+    /// Capture a bounded redacted snapshot of a session on this host for cross-host staging.
+    LocalSessionSnapshot {
+        session_id: String,
+    },
+    /// Stage redacted cross-host session snapshots on the execution host for offline fallback.
+    StagePeerSessionSnapshots {
+        snapshots: Vec<CachedSessionSnapshot>,
+    },
+    /// Host-local live execution, queue, and approval/question status for one session.
+    LocalSessionLiveStatus {
+        session_id: String,
+    },
+    /// Native/peer-only: append a provenance-tagged Notice event and mark unread on target session.
+    DeliverPeerSessionNotice {
+        session_id: String,
+        caller: PeerSessionCaller,
+        text: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        notice_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        start_budget_ms: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        sent_offset_ms: Option<u64>,
+    },
+    /// Native/peer-only: admit a provenance-tagged turn or FIFO queued message on target session.
+    DeliverPeerSessionMessage {
+        session_id: String,
+        request_id: String,
+        caller: PeerSessionCaller,
+        text: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        provider: Option<TurnProvider>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        start_budget_ms: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        sent_offset_ms: Option<u64>,
+    },
+    /// Native/peer-only: subscribe to target session's active turn completion.
+    WatchPeerSession {
+        session_id: String,
+        caller: PeerSessionCaller,
+        mode: PeerWatchMode,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        note: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        start_budget_ms: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        sent_offset_ms: Option<u64>,
     },
     RenameSession {
         session_id: String,
@@ -1258,6 +1548,34 @@ pub enum Response {
         sessions: Vec<RecentSession>,
         next: Option<RecentCursor>,
     },
+    SessionCatalog {
+        sessions: Vec<SessionSummaryItem>,
+        #[serde(default)]
+        warnings: Vec<String>,
+    },
+    SessionOverview {
+        overview: Box<SessionOverview>,
+    },
+    SessionTurnDetail {
+        turn: Box<SessionTurnDetail>,
+    },
+    SessionSearch {
+        hits: Vec<SessionSearchHit>,
+        #[serde(default)]
+        warnings: Vec<String>,
+    },
+    SessionSnapshot {
+        snapshot: Box<CachedSessionSnapshot>,
+    },
+    SessionLiveStatus {
+        status: Box<SessionLiveStatus>,
+    },
+    PeerSessionDelivered {
+        outcome: Box<SessionSendOutcome>,
+    },
+    PeerSessionWatched {
+        outcome: Box<SessionWatchOutcome>,
+    },
     SideChatHistory {
         sessions: Vec<Session>,
         next: Option<String>,
@@ -1428,6 +1746,8 @@ pub enum Response {
         claude_side_chat: bool,
         #[serde(default)]
         side_chat_inherit_permission: bool,
+        #[serde(default)]
+        peer_sessions: bool,
     },
     Projects {
         projects: Vec<Project>,
@@ -1615,6 +1935,7 @@ mod tests {
                 skill_file_import: false,
                 change_preview: false,
                 side_chat_inherit_permission: false,
+                peer_sessions: false,
                 ..
             }
         ));
@@ -1623,6 +1944,7 @@ mod tests {
         current["skill_file_import"] = serde_json::json!(true);
         current["change_preview"] = serde_json::json!(true);
         current["side_chat_inherit_permission"] = serde_json::json!(true);
+        current["peer_sessions"] = serde_json::json!(true);
         assert!(matches!(
             serde_json::from_value::<Response>(current).unwrap(),
             Response::Hello {
@@ -1630,6 +1952,7 @@ mod tests {
                 skill_file_import: true,
                 change_preview: true,
                 side_chat_inherit_permission: true,
+                peer_sessions: true,
                 ..
             }
         ));

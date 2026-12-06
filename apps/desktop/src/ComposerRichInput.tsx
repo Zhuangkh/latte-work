@@ -54,6 +54,7 @@ import type {
 } from "./InlineReferenceInput";
 import type { ComposerReference } from "./pasteAttachments";
 import { referenceKind } from "./referenceMessage";
+import { sessionHostBadgeLabel } from "./SessionMentions";
 
 // jsdom does not implement Range client-rect geometry expected by ProseMirror.
 if (typeof Range !== "undefined") {
@@ -195,8 +196,27 @@ function createCommandSvg(kind: CommandPillIconKind): SVGSVGElement {
   return svg;
 }
 
+function createSessionReferenceSvg(): SVGSVGElement {
+  const ns = "http://www.w3.org/2000/svg";
+  const svg = document.createElementNS(ns, "svg");
+  svg.setAttribute("viewBox", "0 0 24 24");
+  svg.setAttribute("width", "13.5");
+  svg.setAttribute("height", "13.5");
+  svg.setAttribute("aria-hidden", "true");
+  const path = document.createElementNS(ns, "path");
+  path.setAttribute("fill", "none");
+  path.setAttribute("stroke", "currentColor");
+  path.setAttribute("stroke-width", "1.8");
+  path.setAttribute("stroke-linecap", "round");
+  path.setAttribute("stroke-linejoin", "round");
+  path.setAttribute("d", "M7.9 20A9 9 0 1 0 4 16.1L2 22Z");
+  svg.append(path);
+  return svg;
+}
+
 interface RichComposerContext {
   disabled: boolean;
+  currentHostId: string;
   references: ComposerReference[];
   syncImagePreviews: () => void;
 }
@@ -427,33 +447,58 @@ const ReferenceChip = TiptapNode.create({
           typeof targetNode.attrs.mimeType === "string"
             ? targetNode.attrs.mimeType
             : undefined;
-        chip.dataset.referencePath = path;
-        chip.title = path;
-
-        const kind = document.createElement("small");
-        kind.textContent = "引用";
-        chip.append(kind);
-
-        const entry: ComposerReference = richContextMap
-          .get(editor)
-          ?.references.find((r) => r.path === path) ?? {
+        const currentCtx = richContextMap.get(editor);
+        const entry: ComposerReference = currentCtx?.references.find(
+          (r) => r.path === path,
+        ) ?? {
           path,
           name,
           directory,
           mimeType,
         };
+        chip.dataset.referencePath = path;
 
-        if (!directory && referenceKind(entry) === "image") {
-          const imgTarget = document.createElement("span");
-          imgTarget.className = "composer-inline-image";
-          imgTarget.dataset.imagePreviewPath = path;
-          chip.append(imgTarget);
-        } else {
-          chip.append(createReferenceSvg(directory));
+        if (entry.sessionRef) {
+          chip.className =
+            "composer-inline-reference composer-inline-reference--session";
+          chip.dataset.sessionReferencePath = path;
+          chip.removeAttribute("title");
+          chip.append(createSessionReferenceSvg());
           const nameEl = document.createElement("span");
           nameEl.className = "composer-inline-reference-name";
-          nameEl.textContent = name;
+          nameEl.textContent = entry.name || name;
           chip.append(nameEl);
+          const badge = sessionHostBadgeLabel(
+            entry.sessionRef.hostId,
+            entry.sessionRef.hostName,
+            currentCtx?.currentHostId ?? "local",
+          );
+          if (badge) {
+            const hostEl = document.createElement("small");
+            hostEl.className = "composer-inline-reference-host";
+            hostEl.textContent = badge;
+            chip.append(hostEl);
+          }
+        } else {
+          chip.className = "composer-inline-reference";
+          delete chip.dataset.sessionReferencePath;
+          chip.title = path;
+          const kind = document.createElement("small");
+          kind.textContent = "引用";
+          chip.append(kind);
+
+          if (!directory && referenceKind(entry) === "image") {
+            const imgTarget = document.createElement("span");
+            imgTarget.className = "composer-inline-image";
+            imgTarget.dataset.imagePreviewPath = path;
+            chip.append(imgTarget);
+          } else {
+            chip.append(createReferenceSvg(directory));
+            const nameEl = document.createElement("span");
+            nameEl.className = "composer-inline-reference-name";
+            nameEl.textContent = name;
+            chip.append(nameEl);
+          }
         }
 
         const remove = document.createElement("button");
@@ -527,6 +572,7 @@ const ConfiguredTable = Table.configure({ resizable: false });
 interface Props {
   value: string;
   references: ComposerReference[];
+  currentHostId?: string;
   recognizedCommands?: ReadonlyMap<string, ComposerCommandTokenMeta>;
   activeCommandTriggerStart?: number | null;
   label: string;
@@ -696,6 +742,7 @@ function signature(
       entry.name,
       entry.directory,
       entry.mimeType,
+      entry.sessionRef?.hostName ?? "",
       Math.max(0, Math.min(text.length, entry.inlineOffset ?? text.length)),
     ]),
     matchedCommands,
@@ -1304,6 +1351,7 @@ export const ComposerRichInput = forwardRef<InlineReferenceInputHandle, Props>(
     if (editor) {
       richContextMap.set(editor, {
         disabled: props.disabled,
+        currentHostId: props.currentHostId ?? "local",
         references: props.references,
         syncImagePreviews: collectImageTargets,
       });

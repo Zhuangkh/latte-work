@@ -118,3 +118,97 @@ it("preserves inline reference offsets across outer trimming and leading chip ne
     ],
   });
 });
+
+it("round-trips cross-host session references with CLI pointer and mixed file offsets", () => {
+  const references: ComposerReference[] = [
+    {
+      name: "深度评审 dot-bench MR 1",
+      path: "session://devbox/sess-42",
+      directory: false,
+      inlineOffset: 3,
+      sessionRef: {
+        hostId: "devbox",
+        hostName: "devbox",
+        projectId: "proj-bench",
+        projectName: "dot-bench",
+        projectPath: "/workspace/dot-bench",
+        sessionId: "sess-42",
+        status: "completed",
+      },
+    },
+    {
+      name: "README.md",
+      path: "README.md",
+      directory: false,
+      inlineOffset: 8,
+    },
+  ];
+  const prompt = referencePrompt("结合  对比一下 ", references);
+  expect(prompt).toContain('"type":"file"');
+  expect(prompt).toContain("session://devbox/sess-42?");
+  expect(prompt).toContain("cli=latte-continue+show+devbox%2Fsess-42");
+  expect(referenceMessage(prompt)).toEqual({
+    text: "结合  对比一下",
+    references: [
+      {
+        name: "深度评审 dot-bench MR 1",
+        path: "session://devbox/sess-42",
+        directory: false,
+        inlineOffset: 3,
+        sessionRef: {
+          hostId: "devbox",
+          hostName: "devbox",
+          projectId: "proj-bench",
+          projectName: "dot-bench",
+          projectPath: "/workspace/dot-bench",
+          sessionId: "sess-42",
+          status: "completed",
+        },
+      },
+      {
+        name: "README.md",
+        path: "README.md",
+        directory: false,
+        inlineOffset: 8,
+      },
+    ],
+  });
+
+  // Also preserves backward compatibility with explicit `type: "session"` manifests
+  const explicitSessionManifest = `这会对话在做什么${referenceMarker}[{"path":"session://91015fb1-6189-4377-beb1-c0fc6f3d0cb4/67e42273-fa04-4f31-92a2-68f382289186","type":"session","name":"RA2 RTS 游戏Task","host_id":"91015fb1-6189-4377-beb1-c0fc6f3d0cb4","host_name":"Devbox","project_id":"8e3e613f-784b-4c07-a455-4ff809666c44","project_name":"Evaluation","project_path":"/data00/projects/evaluation","session_id":"67e42273-fa04-4f31-92a2-68f382289186","status":"running","cli":"latte-continue show 91015fb1-6189-4377-beb1-c0fc6f3d0cb4/67e42273-fa04-4f31-92a2-68f382289186","offset":0}]`;
+  expect(referenceMessage(explicitSessionManifest)).toEqual({
+    text: "这会对话在做什么",
+    references: [
+      {
+        name: "RA2 RTS 游戏Task",
+        path: "session://91015fb1-6189-4377-beb1-c0fc6f3d0cb4/67e42273-fa04-4f31-92a2-68f382289186",
+        directory: false,
+        inlineOffset: 0,
+        sessionRef: {
+          hostId: "91015fb1-6189-4377-beb1-c0fc6f3d0cb4",
+          hostName: "Devbox",
+          projectId: "8e3e613f-784b-4c07-a455-4ff809666c44",
+          projectName: "Evaluation",
+          projectPath: "/data00/projects/evaluation",
+          sessionId: "67e42273-fa04-4f31-92a2-68f382289186",
+          status: "running",
+        },
+      },
+    ],
+  });
+
+  const sessionOnlyEmpty = referencePrompt("   ", [references[0]]);
+  expect(referenceMessage(sessionOnlyEmpty).text).toBe(
+    "请结合所引用的对话上下文处理。",
+  );
+});
+
+it.each([
+  '[{"path":"/not-session","type":"session","name":"a","host_id":"local","host_name":"本机","project_id":"p","session_id":"s"}]',
+  '[{"path":"session://local/s","type":"session","name":"","host_id":"local","host_name":"本机","project_id":"p","session_id":"s"}]',
+  '[{"path":"session://local/s","type":"session","name":"a","host_id":"local","host_name":"本机","project_id":"p","session_id":"s","status":"bogus"}]',
+  '[{"path":"session://local/s","type":"session","name":"a","host_id":"local","host_name":"本机","project_id":"p","session_id":"s","extra":1}]',
+])("rejects malformed session manifests as plain prose: %s", (raw) => {
+  const text = `普通文本${referenceMarker}${raw}`;
+  expect(referenceMessage(text)).toEqual({ text, references: [] });
+});

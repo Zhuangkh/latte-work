@@ -9,6 +9,8 @@ mod environment_e2e;
 mod fixture_bridge;
 #[path = "support/opencode.rs"]
 mod opencode_e2e;
+#[path = "support/peer_sessions.rs"]
+mod peer_sessions_e2e;
 #[path = "support/prediction_admission.rs"]
 mod prediction_admission_e2e;
 #[path = "support/prediction_reads.rs"]
@@ -3028,6 +3030,41 @@ async fn upgrade_refuses_tasks_and_terminals_then_drains_existing_clients() {
     let deadline = Instant::now() + Duration::from_secs(5);
     while host.process.try_wait().unwrap().is_none() {
         assert!(Instant::now() < deadline);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+#[tokio::test]
+async fn upgrade_prepare_dropped_client_socket_still_exits_daemon_instead_of_wedging_in_draining() {
+    let mut host = Host::start().await;
+    let dir = host.directory.path();
+    let status = lifecycle(dir, serde_json::json!({"method": "server_status"})).await;
+    assert_eq!(status["draining"], false);
+    {
+        use tokio::io::AsyncWriteExt;
+        let mut stream = tokio::net::UnixStream::connect(dir.join("control.sock"))
+            .await
+            .unwrap();
+        let mut bytes = serde_json::to_vec(&serde_json::json!({
+            "method": "prepare_upgrade",
+            "server_id": status["server_id"],
+        }))
+        .unwrap();
+        bytes.push(b'\n');
+        stream.write_all(&bytes).await.unwrap();
+        stream.shutdown().await.unwrap();
+        drop(stream);
+    }
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if let Some(exit) = host.process.try_wait().unwrap() {
+            assert!(exit.success(), "expected clean upgrade exit, got {exit:?}");
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "daemon wedged in draining after prepare_upgrade socket dropped"
+        );
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
 }
@@ -10485,7 +10522,14 @@ async fn skill_management_is_host_local_reversible_and_prompt_free() {
     };
     assert!(warnings.is_empty());
     assert!(!truncated);
-    assert_eq!(skills.len(), 2);
+    assert_eq!(skills.len(), 3);
+    assert_eq!(
+        skills
+            .iter()
+            .filter(|s| s.scope == SkillScope::Platform)
+            .count(),
+        2
+    );
     let system_id = skills
         .iter()
         .find(|s| s.scope == SkillScope::System)

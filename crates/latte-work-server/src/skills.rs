@@ -14,6 +14,16 @@ const LIMIT: usize = 512;
 const FILE_LIMIT: u64 = 64 * 1024;
 const BUILTIN: &str = include_str!("../../../skills/latte-work-context/SKILL.md");
 const BUILTIN_ID: &str = "platform:latte-work-context";
+const BUILTIN_SESSIONS: &str = include_str!("../../../skills/latte-continue-sessions/SKILL.md");
+pub const BUILTIN_SESSIONS_ID: &str = "platform:latte-continue-sessions";
+const BUILTINS: &[(&str, &str, &str)] = &[
+    (BUILTIN_ID, "latte-work-context", BUILTIN),
+    (
+        BUILTIN_SESSIONS_ID,
+        "latte-continue-sessions",
+        BUILTIN_SESSIONS,
+    ),
+];
 #[derive(Default, Serialize, Deserialize)]
 struct Preferences {
     platform: BTreeMap<String, SkillState>,
@@ -115,27 +125,30 @@ impl Skills {
                 (None, warnings)
             }
         };
-        let mut entries = vec![Entry {
-            skill: ManagedSkill {
-                id: BUILTIN_ID.into(),
-                name: field(BUILTIN, "name"),
-                description: field(BUILTIN, "description"),
-                scope: SkillScope::Platform,
-                state: prefs
-                    .as_ref()
-                    .map(|prefs| &prefs.platform)
-                    .and_then(|platform| platform.get(BUILTIN_ID))
-                    .copied()
-                    .unwrap_or(SkillState::Enabled),
-                directory: None,
-                origin: "Continue".into(),
-            },
-            root: None,
-            slug: "latte-work-context".into(),
-        }];
-        if prefs.is_none() {
-            entries.clear();
-        }
+        let mut entries = if let Some(prefs) = &prefs {
+            BUILTINS
+                .iter()
+                .map(|&(id, slug, markdown)| Entry {
+                    skill: ManagedSkill {
+                        id: id.into(),
+                        name: field(markdown, "name"),
+                        description: field(markdown, "description"),
+                        scope: SkillScope::Platform,
+                        state: prefs
+                            .platform
+                            .get(id)
+                            .copied()
+                            .unwrap_or(SkillState::Enabled),
+                        directory: None,
+                        origin: "Continue".into(),
+                    },
+                    root: None,
+                    slug: slug.into(),
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
         let started = std::time::Instant::now();
         let mut seen = HashSet::new();
         let mut truncated = false;
@@ -337,7 +350,11 @@ impl Skills {
                 .context("Skill 说明已移除")?
                 .2
         } else {
-            BUILTIN.into()
+            BUILTINS
+                .iter()
+                .find_map(|&(builtin_id, _, body)| (builtin_id == entry.skill.id).then_some(body))
+                .unwrap_or(BUILTIN)
+                .into()
         };
         Ok((entry.skill, markdown))
     }
@@ -726,6 +743,22 @@ fn copy_tree(
     std::fs::set_permissions(target, source.metadata()?.permissions())?;
     Ok(())
 }
+/// Returns true when the given built-in platform skill (`platform:...`) is enabled in `directory`.
+pub fn is_platform_skill_enabled(directory: &Path, id: &str) -> bool {
+    if directory.as_os_str().is_empty() {
+        return false;
+    }
+    let Ok(prefs) = Skills::new(directory).and_then(|manager| manager.preferences()) else {
+        return false;
+    };
+    prefs
+        .platform
+        .get(id)
+        .copied()
+        .unwrap_or(SkillState::Enabled)
+        == SkillState::Enabled
+}
+
 /// Process-local built-in instructions. No installation in native discovery roots.
 pub fn platform_instructions(directory: &Path) -> String {
     let prefs = match Skills::new(directory).and_then(|manager| manager.preferences()) {
@@ -738,26 +771,32 @@ pub fn platform_instructions(directory: &Path) -> String {
             return String::new();
         }
     };
-    if prefs
-        .platform
-        .get(BUILTIN_ID)
-        .copied()
-        .unwrap_or(SkillState::Enabled)
-        == SkillState::Enabled
-    {
-        format!(
+    let mut blocks = Vec::new();
+    for &(id, _, markdown) in BUILTINS {
+        if prefs
+            .platform
+            .get(id)
+            .copied()
+            .unwrap_or(SkillState::Enabled)
+            != SkillState::Enabled
+        {
+            continue;
+        }
+        if id == BUILTIN_SESSIONS_ID && !crate::cli_tools::is_provisioned(directory) {
+            continue;
+        }
+        blocks.push(format!(
             "Continue platform skill (applies to this Continue-launched session only):\n{}",
-            builtin_body()
-        )
-    } else {
-        String::new()
+            strip_frontmatter(markdown)
+        ));
     }
+    blocks.join("\n\n")
 }
-fn builtin_body() -> &'static str {
-    BUILTIN
+fn strip_frontmatter(markdown: &'static str) -> &'static str {
+    markdown
         .strip_prefix("---\n")
         .and_then(|text| text.split_once("\n---\n"))
-        .map_or(BUILTIN, |(_, body)| body.trim_start())
+        .map_or(markdown, |(_, body)| body.trim_start())
 }
 
 #[cfg(test)]
@@ -928,7 +967,15 @@ mod tests {
         let project_skill = project.join(".claude/skills/project-only");
         skill(&project_skill);
         let entries = manager.list(None).unwrap();
-        assert_eq!(entries.skills.len(), 3);
+        assert_eq!(entries.skills.len(), 4);
+        assert_eq!(
+            entries
+                .skills
+                .iter()
+                .filter(|s| s.scope == SkillScope::Platform)
+                .count(),
+            2
+        );
         assert_eq!(
             entries
                 .skills
@@ -960,10 +1007,15 @@ mod tests {
             SkillState::Uninstalled,
             SkillState::Enabled,
         ] {
-            manager.set_state(None, BUILTIN_ID, state).unwrap();
-            assert_eq!(manager.detail(None, BUILTIN_ID).unwrap().0.state, state);
-            assert!(!manager.claude.join("skills/latte-work-context").exists());
-            assert!(!home.join(".agents/skills/latte-work-context").exists());
+            for (id, slug) in [
+                (BUILTIN_ID, "latte-work-context"),
+                (BUILTIN_SESSIONS_ID, "latte-continue-sessions"),
+            ] {
+                manager.set_state(None, id, state).unwrap();
+                assert_eq!(manager.detail(None, id).unwrap().0.state, state);
+                assert!(!manager.claude.join("skills").join(slug).exists());
+                assert!(!home.join(".agents/skills").join(slug).exists());
+            }
         }
         assert!(project_skill.join("SKILL.md").exists());
         assert!(!project.join("MUST_NOT_EXIST").exists());
@@ -1039,7 +1091,7 @@ mod tests {
         std::fs::create_dir(&escape).unwrap();
         std::os::unix::fs::symlink(original.join("SKILL.md"), escape.join("SKILL.md")).unwrap();
         let catalog = manager.list(None).unwrap();
-        assert_eq!(catalog.skills.len(), 2);
+        assert_eq!(catalog.skills.len(), BUILTINS.len() + 1);
         assert_eq!(catalog.warnings.len(), 1);
     }
     #[test]
@@ -1340,7 +1392,7 @@ mod tests {
         skill(&root.join("example"));
         std::fs::create_dir_all(&manager.claude).unwrap();
         std::os::unix::fs::symlink(&root, manager.claude.join("skills")).unwrap();
-        assert_eq!(manager.list(None).unwrap().skills.len(), 2);
+        assert_eq!(manager.list(None).unwrap().skills.len(), BUILTINS.len() + 1);
         let id = manager
             .list(None)
             .unwrap()
@@ -1351,7 +1403,7 @@ mod tests {
             .id;
         manager.set_state(None, &id, SkillState::Disabled).unwrap();
         manager.set_state(None, &id, SkillState::Enabled).unwrap();
-        assert_eq!(manager.list(None).unwrap().skills.len(), 2);
+        assert_eq!(manager.list(None).unwrap().skills.len(), BUILTINS.len() + 1);
     }
     #[test]
     fn inventory_bounds_large_directories_and_special_files_do_not_block() {

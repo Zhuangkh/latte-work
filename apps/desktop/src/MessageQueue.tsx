@@ -24,7 +24,7 @@ import type { Request, QueuedMessage } from "./protocol";
 import { usePollingSnapshot, LIVE_POLL_MS } from "./usePollingSnapshot";
 import { wakeSessionPoll } from "./sessionEquality";
 import { useStatusIssues } from "./statusNotices";
-import { userMessageContent } from "./annotations";
+import { extractQuotedSnippets, userMessageContent } from "./annotations";
 import { Button, IconButton, MenuRow, StatusSignal } from "./ui";
 const initial = {
   entries: [] as QueuedMessage[],
@@ -492,7 +492,7 @@ export function MessageQueue({
       ? feedback.id
       : undefined;
   const nextPreview = entries[0]
-    ? userMessageContent(entries[0].text).text
+    ? extractQuotedSnippets(userMessageContent(entries[0].text).text).text
     : "";
   function reorder(
     expected: string[],
@@ -596,7 +596,17 @@ export function MessageQueue({
       {!collapsed && (
         <ol>
           {entries.map((entry, index) => {
-            const content = userMessageContent(entry.text);
+            const parsed = userMessageContent(entry.text);
+            const extracted = extractQuotedSnippets(
+              parsed.text,
+              parsed.references,
+            );
+            const content = {
+              ...parsed,
+              text: extracted.text,
+              quotes: extracted.quotes,
+              references: extracted.references,
+            };
             const rowPending =
               feedback?.id === entry.request_id && feedback.kind === "pending";
             return (

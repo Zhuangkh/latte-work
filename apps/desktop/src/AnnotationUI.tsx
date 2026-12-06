@@ -7,7 +7,14 @@ import {
   type ReactNode,
 } from "react";
 import { createPortal } from "react-dom";
-import { ArrowUp, MessageSquareText, Pencil, Trash2, X } from "lucide-react";
+import {
+  ArrowUp,
+  MessageSquareText,
+  Pencil,
+  Quote,
+  Trash2,
+  X,
+} from "lucide-react";
 import { isHiddenOrInert, Modal } from "./Modal";
 import { MessageContent } from "./MessageContent";
 import {
@@ -508,6 +515,74 @@ export function AnnotationSummary({
                 </li>
               );
             })}
+          </ol>
+        </AnnotationPopover>
+      )}
+    </div>
+  );
+}
+
+export function QuoteSummary({
+  quotes,
+  active = true,
+}: {
+  quotes: string[];
+  active?: boolean;
+}) {
+  const trigger = useRef<HTMLButtonElement>(null);
+  const [anchor, setAnchor] = useState<Rect | null>(null);
+  useEffect(() => {
+    if (!active || !quotes.length) {
+      setAnchor(null);
+    }
+  }, [active, quotes.length]);
+  const close = () => {
+    setAnchor(null);
+    queueMicrotask(() => {
+      if (trigger.current?.isConnected && !isHiddenOrInert(trigger.current))
+        trigger.current.focus({ preventScroll: true });
+    });
+  };
+  if (!quotes.length) return null;
+  return (
+    <div className="annotation-summary">
+      <div className="annotation-chip">
+        <button
+          type="button"
+          ref={trigger}
+          className="annotation-chip-trigger"
+          aria-expanded={!!anchor}
+          aria-haspopup="dialog"
+          onClick={() => {
+            trigger.current?.focus({ preventScroll: true });
+            setAnchor(trigger.current!.getBoundingClientRect());
+          }}
+        >
+          <Quote size={13} />
+          <span>
+            {quotes.length === 1 ? "文本片段" : `${quotes.length} 段文本片段`}
+          </span>
+        </button>
+      </div>
+      {anchor && active && (
+        <AnnotationPopover
+          anchor={anchor}
+          label="引用的文本片段"
+          maxWidth={460}
+          gap={8}
+          className="annotation-list-popover"
+          close={close}
+        >
+          <ol className="annotation-list">
+            {quotes.map((quote, index) => (
+              <li key={index}>
+                <span className="annotation-index">{index + 1}</span>
+                <div className="annotation-copy">
+                  <span>所选文本：</span>
+                  <blockquote>{quote}</blockquote>
+                </div>
+              </li>
+            ))}
           </ol>
         </AnnotationPopover>
       )}

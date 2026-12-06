@@ -1926,12 +1926,12 @@ button.recent-notice {
   left: 0;
   right: 0;
   z-index: 30;
-  padding: 4px;
+  padding: 6px;
   border: 0;
   border-radius: var(--radius-card);
   background: var(--color-elevated);
   box-shadow: var(--shadow-popover);
-  max-height: min(304px, 42vh);
+  max-height: min(344px, 46vh);
   display: flex;
   flex-direction: column;
   gap: 1px;
@@ -1945,6 +1945,11 @@ button.recent-notice {
   gap: 2px;
   padding: 0;
   border: 0;
+}
+.composer-menu-list:not([hidden]) + .composer-reference-actions {
+  margin-top: 3px;
+  padding-top: 3px;
+  border-top: 1px solid var(--color-border-subtle);
 }
 .composer-reference-actions button,
 .composer-external-path > button {
@@ -2032,6 +2037,19 @@ button.recent-notice {
   overflow-y: auto;
   min-height: 0;
 }
+.composer-menu-section-label {
+  padding: 4px 8px 3px;
+  color: var(--color-text-muted);
+  font-family: var(--font-ui);
+  font-size: var(--text-xs);
+  font-weight: 500;
+  line-height: 1.35;
+  user-select: none;
+}
+.composer-menu-option + .composer-menu-section-label {
+  margin-top: 6px;
+  padding-top: 6px;
+}
 .composer-menu-list p,
 .composer-menu-error {
   margin: 0;
@@ -2076,6 +2094,18 @@ button.recent-notice {
   white-space: nowrap;
   color: var(--color-text);
   font-weight: 450;
+}
+.composer-menu-option--session .composer-menu-option-primary {
+  max-width: 82%;
+  font-family: var(--font-ui);
+}
+.composer-menu-option--session .composer-menu-option-primary:last-child {
+  max-width: 100%;
+}
+.composer-menu-option--session small {
+  flex: 0 0 auto;
+  max-width: 120px;
+  font-family: var(--font-ui);
 }
 .composer-menu-option small {
   flex: 1 1 0%;
@@ -2715,6 +2745,30 @@ button.recent-notice {
   overflow: hidden;
   text-overflow: ellipsis;
 }
+.composer-inline-reference--session {
+  max-width: min(100%, 340px);
+  font-family: var(--font-ui);
+  cursor: pointer;
+}
+.composer-inline-reference--session:hover {
+  background: var(--color-hover);
+}
+.composer-inline-reference--session .composer-inline-reference-name {
+  font-family: var(--font-ui);
+  letter-spacing: normal;
+  font-weight: var(--weight-ui);
+}
+.composer-inline-reference-host {
+  flex: none;
+  max-width: 96px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  color: var(--color-text-muted);
+  font-family: var(--font-ui);
+}
+.session-chip-hover-card {
+  pointer-events: none;
+}
 .composer-inline-image {
   min-width: 0;
   overflow: hidden;
@@ -2764,6 +2818,27 @@ button.user-inline-reference {
   font-size: var(--text-xs);
   line-height: 1.5;
   cursor: pointer;
+}
+.composer-inline-reference--session.user-inline-reference {
+  gap: 5px;
+  margin: 0 5px 0 2px;
+  padding: 2px 8px;
+  border-radius: 6px;
+  background: color-mix(in srgb, var(--color-text) 7%, transparent);
+  font-size: var(--text-sm);
+  line-height: 1.45;
+  vertical-align: baseline;
+}
+.user-message-markdown
+  p
+  > .composer-inline-reference--session.user-inline-reference:first-child {
+  margin-left: 0;
+}
+.composer-inline-reference--session.user-inline-reference > svg {
+  color: var(--color-text-muted);
+}
+button.composer-inline-reference--session.user-inline-reference:hover > svg {
+  color: currentColor;
 }
 button.user-inline-reference:hover {
   background: var(--color-hover);

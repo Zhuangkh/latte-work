@@ -74,12 +74,18 @@ impl Drop for Transport {
 }
 impl Transport {
     pub fn spawn(
+        session_id: &str,
         mut prepared: agents::AgentCommand,
         frame_limit: Option<usize>,
         config: &LaunchConfig,
         lifetime: agents::TransportLifetime,
     ) -> Result<Self> {
         let bidirectional = lifetime == agents::TransportLifetime::Persistent;
+        crate::cli_tools::configure_agent_command(
+            &mut prepared.command,
+            &config.settings_dir,
+            session_id,
+        );
         let redactor = stderr_redactor(&prepared.command, std::env::vars_os(), config);
         let child = prepared
             .command
@@ -261,6 +267,7 @@ mod tests {
                 command.arg("x".repeat(8 * 1024 * 1024));
             }
             let error = match Transport::spawn(
+                "test-session",
                 agents::AgentCommand {
                     command,
                     _settings: None,
@@ -292,6 +299,7 @@ mod tests {
             .args(["-c", "trap 'printf graceful > \"$CLEANUP_MARKER\"; exit 0' TERM; printf 'ready\\n'; while :; do :; done"])
             .env("CLEANUP_MARKER", &marker);
         let mut transport = Transport::spawn(
+            "test-session",
             agents::AgentCommand {
                 command,
                 _settings: None,
@@ -328,6 +336,7 @@ mod tests {
             .arg("-c")
             .arg("printf 'ready\n'; IFS= read -r line; printf '%s\n' \"$line\"");
         let mut transport = Transport::spawn(
+            "test-session",
             agents::AgentCommand {
                 command,
                 _settings: None,
@@ -398,6 +407,7 @@ mod tests {
             .arg("printf 'native diagnostic %s' \"$CURSOR_API_KEY\" >&2; exit 7");
         command.env("CURSOR_API_KEY", "synthetic-native-command-token");
         let mut transport = Transport::spawn(
+            "test-session",
             agents::AgentCommand {
                 command,
                 _settings: None,

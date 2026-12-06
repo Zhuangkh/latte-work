@@ -116,8 +116,11 @@ function collector(projectPath?: string, state = newState()) {
   const scan = (body: string, user: boolean) => {
     if (user) {
       const parsed = userMessageContent(body);
-      for (const entry of parsed.references)
-        file(entry.path, entry.name, false, entry.directory, entry.name);
+      for (const entry of parsed.references) {
+        if (!entry.sessionRef && !entry.path.startsWith("session://")) {
+          file(entry.path, entry.name, false, entry.directory, entry.name);
+        }
+      }
       body = parsed.text;
     }
     // Ignore fenced examples; inline code can contain actual linked file paths.

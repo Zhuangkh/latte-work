@@ -284,7 +284,7 @@ for line in sys.stdin:
         reply(value, {})
         def finish_title(prompt=effective_prompt):
             if prompt == 'native-auto-title-held':
-                deadline = time.monotonic() + 10
+                deadline = time.monotonic() + 60
                 while not pathlib.Path('title-release').exists() and time.monotonic() < deadline:
                     time.sleep(.02)
             notify('thread/name/generated', {'turnId': 'unrelated-request', 'name': 'wrong'})
@@ -335,7 +335,7 @@ for line in sys.stdin:
             notify('turn/started', {'turn': {'id': turn, 'status': 'inProgress'}})
             reply(value, {'turn': {'id': turn, 'status': 'inProgress'}})
             if 'native-auto-title-held' in description:
-                deadline = time.monotonic() + 10
+                deadline = time.monotonic() + 60
                 while not pathlib.Path('title-release').exists() and time.monotonic() < deadline:
                     time.sleep(.02)
             if 'native-auto-title-failed' in description:
@@ -450,7 +450,7 @@ for line in sys.stdin:
             steer_turn = turn
             complete()
             def finish_steer(req_id=value['id'], steer_turn=steer_turn, kind=extra):
-                deadline = time.monotonic() + 10
+                deadline = time.monotonic() + 60
                 while not pathlib.Path('traex-release-steer').exists() and time.monotonic() < deadline:
                     time.sleep(.02)
                 if kind == 'complete-then-reject-steer':

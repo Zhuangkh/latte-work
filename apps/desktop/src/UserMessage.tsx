@@ -10,8 +10,8 @@ import { memo, useMemo } from "react";
 import { FileText, Folder } from "lucide-react";
 import { AttachmentImage } from "./AttachmentImage";
 import { referenceKind } from "./referenceMessage";
-import { userMessageContent } from "./annotations";
-import { AnnotationSummary } from "./AnnotationUI";
+import { extractQuotedSnippets, userMessageContent } from "./annotations";
+import { AnnotationSummary, QuoteSummary } from "./AnnotationUI";
 
 export const UserMessage = memo(function UserMessage({
   text,
@@ -32,7 +32,20 @@ export const UserMessage = memo(function UserMessage({
   connected?: boolean;
   active?: boolean;
 }) {
-  const content = useMemo(() => userMessageContent(text), [text]);
+  const content = useMemo(() => {
+    const parsed = userMessageContent(text);
+    const extracted = extractQuotedSnippets(
+      parsed.text,
+      parsed.references,
+      parsed.annotations.length > 0 || parsed.references.length > 0,
+    );
+    return {
+      ...parsed,
+      text: extracted.text,
+      quotes: extracted.quotes,
+      references: extracted.references,
+    };
+  }, [text]);
   const { inlineReferences, blockReferences } = useMemo(() => {
     const inline = content.references.filter(
       (ref) => ref.inlineOffset !== undefined && !ref.attachmentKind,
@@ -49,7 +62,12 @@ export const UserMessage = memo(function UserMessage({
   return (
     <ImageGalleryBoundary>
       <div className="user-message-group">
-        <AnnotationSummary entries={content.annotations} active={active} />
+        {(content.quotes.length > 0 || content.annotations.length > 0) && (
+          <div className="user-message-context-summaries">
+            <QuoteSummary quotes={content.quotes} active={active} />
+            <AnnotationSummary entries={content.annotations} active={active} />
+          </div>
+        )}
         {blockReferences.length > 0 && (
           <div className="user-message-attachments" aria-label="消息附件">
             {blockReferences.map((reference, index) =>
@@ -64,6 +82,12 @@ export const UserMessage = memo(function UserMessage({
                   sessionId={sessionId}
                   connected={connected}
                   active={active}
+                />
+              ) : reference.sessionRef ? (
+                <UserInlineReferenceChip
+                  key={`${reference.path}:${index}`}
+                  reference={reference}
+                  currentHostId={hostId}
                 />
               ) : (
                 <span
@@ -110,7 +134,10 @@ export const UserMessage = memo(function UserMessage({
                       </span>
                     </span>
                   ) : (
-                    <UserInlineReferenceChip reference={reference} />
+                    <UserInlineReferenceChip
+                      reference={reference}
+                      currentHostId={hostId}
+                    />
                   )
                 }
               />

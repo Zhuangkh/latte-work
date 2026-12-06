@@ -1,24 +1,246 @@
 //! GUI-independent host connection. An SSH bridge is only a transport, never an agent.
+pub mod peer_router;
+
 use anyhow::{Context, Result, bail};
-use futures_util::StreamExt;
+use futures_util::{StreamExt, future::BoxFuture};
 use latte_work_protocol::lifecycle::{RESOURCE_BATCH_LIMIT, Resource};
 use latte_work_protocol::{MAX_FRAME, Request, Response, VERSION};
-use std::{path::Path, process::Stdio, time::Duration};
+use std::{
+    path::Path,
+    process::Stdio,
+    sync::{Arc, Mutex as StdMutex},
+    time::Duration,
+};
 use tokio::{
     io::AsyncWriteExt,
     process::{Child, ChildStdin, ChildStdout, Command},
+    sync::{Semaphore, mpsc, oneshot},
+    task::JoinHandle,
 };
 use tokio_util::codec::{FramedRead, LinesCodec};
 
+#[derive(Debug, Clone)]
+pub struct PeerRequestEnvelope {
+    pub query: latte_work_protocol::peer::Query,
+    pub start_deadline: tokio::time::Instant,
+}
+
+pub type PeerHandler = Arc<
+    dyn Fn(PeerRequestEnvelope) -> BoxFuture<'static, latte_work_protocol::peer::QueryResult>
+        + Send
+        + Sync,
+>;
+
+struct DuplexTransport {
+    writer: mpsc::Sender<Vec<u8>>,
+    pending: Arc<StdMutex<Option<oneshot::Sender<Result<String>>>>>,
+    reader_task: JoinHandle<()>,
+    writer_task: JoinHandle<()>,
+}
+
+impl Drop for DuplexTransport {
+    fn drop(&mut self) {
+        self.reader_task.abort();
+        self.writer_task.abort();
+    }
+}
+
+enum Transport {
+    Direct {
+        input: ChildStdin,
+        output: FramedRead<ChildStdout, LinesCodec>,
+    },
+    Duplex(DuplexTransport),
+    Broken,
+}
+
+async fn send_peer_reply(
+    writer: &mpsc::Sender<Vec<u8>>,
+    peer_reply_id: String,
+    result: latte_work_protocol::peer::QueryResult,
+) {
+    let reply = latte_work_protocol::peer::WireReply {
+        peer_reply_id: peer_reply_id.clone(),
+        result,
+    };
+    let mut bytes = match serde_json::to_vec(&reply) {
+        Ok(bytes) if bytes.len() <= MAX_FRAME => bytes,
+        _ => {
+            let fallback = latte_work_protocol::peer::WireReply {
+                peer_reply_id,
+                result: latte_work_protocol::peer::QueryResult::Error {
+                    code: "response_too_large".into(),
+                    message: "跨设备会话响应超出限制".into(),
+                },
+            };
+            let Ok(bytes) = serde_json::to_vec(&fallback) else {
+                return;
+            };
+            bytes
+        }
+    };
+    bytes.push(b'\n');
+    let _ = writer.send(bytes).await;
+}
+
+fn elapsed_since_anchor(
+    anchor_instant: tokio::time::Instant,
+    anchor_wall: std::time::SystemTime,
+) -> Duration {
+    let mono = anchor_instant.elapsed();
+    let wall = std::time::SystemTime::now()
+        .duration_since(anchor_wall)
+        .unwrap_or_default();
+    mono.max(wall)
+}
+
+impl DuplexTransport {
+    fn spawn(
+        mut input: ChildStdin,
+        mut output: FramedRead<ChildStdout, LinesCodec>,
+        handler: PeerHandler,
+        (established_instant, established_wall): (tokio::time::Instant, std::time::SystemTime),
+    ) -> Self {
+        let (writer_tx, mut writer_rx) = mpsc::channel::<Vec<u8>>(64);
+        let pending: Arc<StdMutex<Option<oneshot::Sender<Result<String>>>>> =
+            Arc::new(StdMutex::new(None));
+        let writer_pending = pending.clone();
+        let writer_task = tokio::spawn(async move {
+            while let Some(frame) = writer_rx.recv().await {
+                if input.write_all(&frame).await.is_err() || input.flush().await.is_err() {
+                    if let Some(tx) = writer_pending.lock().ok().and_then(|mut slot| slot.take()) {
+                        let _ = tx.send(Err(anyhow::anyhow!("Host 连接已关闭")));
+                    }
+                    break;
+                }
+            }
+        });
+        let reader_pending = pending.clone();
+        let reply_writer = writer_tx.clone();
+        let reader_task = tokio::spawn(async move {
+            let permits = Arc::new(Semaphore::new(
+                latte_work_protocol::peer::MAX_IN_FLIGHT_QUERIES,
+            ));
+            loop {
+                match output.next().await {
+                    Some(Ok(line)) => {
+                        if let Ok(wire) =
+                            serde_json::from_str::<latte_work_protocol::peer::WireRequest>(&line)
+                        {
+                            let is_mutation = matches!(
+                                wire.query,
+                                latte_work_protocol::peer::Query::DeliverMessage { .. }
+                                    | latte_work_protocol::peer::Query::DeliverNotice { .. }
+                                    | latte_work_protocol::peer::Query::Watch { .. }
+                            );
+                            let budget = wire.budget_ms.map_or(
+                                crate::peer_router::PEER_MUTATION_START_BUDGET,
+                                |ms| {
+                                    Duration::from_millis(ms)
+                                        .min(crate::peer_router::PEER_MUTATION_START_BUDGET)
+                                },
+                            );
+                            let effective_budget = if is_mutation || wire.budget_ms.is_some() {
+                                let in_transit =
+                                    wire.sent_offset_ms.map_or(Duration::ZERO, |off| {
+                                        elapsed_since_anchor(established_instant, established_wall)
+                                            .saturating_sub(Duration::from_millis(off))
+                                    });
+                                match budget.checked_sub(in_transit).filter(|d| !d.is_zero()) {
+                                    Some(rem) => rem,
+                                    None => {
+                                        send_peer_reply(
+                                            &reply_writer,
+                                            wire.peer_request_id,
+                                            latte_work_protocol::peer::QueryResult::Error {
+                                                code: "peer_timeout".into(),
+                                                message:
+                                                    "跨会话请求在桥接通道等待超时，请求未执行；请稍后重试"
+                                                        .into(),
+                                            },
+                                        )
+                                        .await;
+                                        continue;
+                                    }
+                                }
+                            } else {
+                                budget
+                            };
+                            let envelope = PeerRequestEnvelope {
+                                query: wire.query,
+                                start_deadline: tokio::time::Instant::now() + effective_budget,
+                            };
+                            let writer = reply_writer.clone();
+                            let handler = handler.clone();
+                            match permits.clone().try_acquire_owned() {
+                                Ok(permit) => {
+                                    tokio::spawn(async move {
+                                        let _permit = permit;
+                                        let result = handler(envelope).await;
+                                        send_peer_reply(&writer, wire.peer_request_id, result)
+                                            .await;
+                                    });
+                                }
+                                Err(_) => {
+                                    send_peer_reply(
+                                        &writer,
+                                        wire.peer_request_id,
+                                        latte_work_protocol::peer::QueryResult::Error {
+                                            code: "peer_busy".into(),
+                                            message: "跨设备会话读取繁忙，请稍后重试".into(),
+                                        },
+                                    )
+                                    .await;
+                                }
+                            }
+                            continue;
+                        }
+                        let waiter = reader_pending.lock().ok().and_then(|mut slot| slot.take());
+                        if let Some(tx) = waiter {
+                            let _ = tx.send(Ok(line));
+                        } else {
+                            break;
+                        }
+                    }
+                    Some(Err(error)) => {
+                        if let Some(tx) =
+                            reader_pending.lock().ok().and_then(|mut slot| slot.take())
+                        {
+                            let _ = tx.send(Err(error.into()));
+                        }
+                        break;
+                    }
+                    None => {
+                        if let Some(tx) =
+                            reader_pending.lock().ok().and_then(|mut slot| slot.take())
+                        {
+                            let _ = tx.send(Err(anyhow::anyhow!("Host 连接已关闭")));
+                        }
+                        break;
+                    }
+                }
+            }
+        });
+        Self {
+            writer: writer_tx,
+            pending,
+            reader_task,
+            writer_task,
+        }
+    }
+}
+
 pub struct Client {
     child: Child,
-    input: ChildStdin,
-    output: FramedRead<ChildStdout, LinesCodec>,
+    transport: Transport,
     broken: bool,
     permission_settings: bool,
     custom_agent_environment: bool,
     side_chat_inherit_permission: bool,
+    peer_sessions: bool,
     server_id: String,
+    connected_instant: tokio::time::Instant,
+    connected_wall: std::time::SystemTime,
 }
 
 pub enum SshAuthentication<'a> {
@@ -74,13 +296,15 @@ impl Client {
         );
         let mut client = Self {
             child,
-            input,
-            output,
+            transport: Transport::Direct { input, output },
             broken: false,
             permission_settings: false,
             custom_agent_environment: false,
             side_chat_inherit_permission: false,
+            peer_sessions: false,
             server_id: String::new(),
+            connected_instant: tokio::time::Instant::now(),
+            connected_wall: std::time::SystemTime::now(),
         };
         match client.request(Request::Hello { version: VERSION }).await? {
             Response::Hello {
@@ -88,6 +312,7 @@ impl Client {
                 permission_settings,
                 custom_agent_environment,
                 side_chat_inherit_permission,
+                peer_sessions,
                 server_id,
                 ..
             } => {
@@ -95,6 +320,9 @@ impl Client {
                 client.permission_settings = permission_settings;
                 client.custom_agent_environment = custom_agent_environment;
                 client.side_chat_inherit_permission = side_chat_inherit_permission;
+                client.peer_sessions = peer_sessions;
+                client.connected_instant = tokio::time::Instant::now();
+                client.connected_wall = std::time::SystemTime::now();
                 Ok(client)
             }
             Response::Error { code, message } if code == "version_mismatch" => bail!(
@@ -116,6 +344,7 @@ impl Client {
             Request::ModelsForProvider { environment, .. } => !environment.is_empty(),
             Request::Send { provider, .. }
             | Request::SendQueued { provider, .. }
+            | Request::DeliverPeerSessionMessage { provider, .. }
             | Request::DispatchQueuedMessage { provider, .. }
             | Request::ResumeMessageQueue { provider, .. }
             | Request::OpenAgentSession { provider, .. }
@@ -159,7 +388,68 @@ impl Client {
                 "此 Server 不支持侧边聊天跟随 Agent 权限，请切换为只读或更新 Server 后重新连接；任务未发送"
             );
         }
+        if matches!(
+            &request,
+            Request::LocalSessionCatalog { .. }
+                | Request::LocalSessionOverview { .. }
+                | Request::LocalSessionTurnDetail { .. }
+                | Request::LocalSessionSearch { .. }
+                | Request::LocalSessionSnapshot { .. }
+                | Request::StagePeerSessionSnapshots { .. }
+                | Request::DeliverPeerSessionNotice { .. }
+                | Request::DeliverPeerSessionMessage { .. }
+                | Request::WatchPeerSession { .. }
+        ) && !self.peer_sessions
+        {
+            bail!("此 Server 不支持跨设备会话引用，请更新 Server 后重新连接");
+        }
         self.exchange(&request).await
+    }
+    pub fn supports_peer_sessions(&self) -> bool {
+        self.peer_sessions
+    }
+    pub fn elapsed_since_hello_ms(&self) -> u64 {
+        u64::try_from(elapsed_since_anchor(self.connected_instant, self.connected_wall).as_millis())
+            .unwrap_or(u64::MAX)
+    }
+
+    /// Upgrade this host connection into a full-duplex peer bridge for reverse session queries.
+    pub async fn enable_peer_bridge(
+        &mut self,
+        host_id: String,
+        host_name: String,
+        handler: PeerHandler,
+    ) -> Result<bool> {
+        if !self.peer_sessions {
+            return Ok(false);
+        }
+        let response: latte_work_protocol::peer::Response = self
+            .exchange(&latte_work_protocol::peer::Request::RegisterPeerBridge {
+                host_id,
+                host_name,
+            })
+            .await?;
+        let established_anchor = (tokio::time::Instant::now(), std::time::SystemTime::now());
+        match response {
+            latte_work_protocol::peer::Response::PeerBridgeRegistered => {}
+            latte_work_protocol::peer::Response::Error { message, .. } => bail!("{message}"),
+        }
+        let previous = std::mem::replace(&mut self.transport, Transport::Broken);
+        match previous {
+            Transport::Direct { input, output } => {
+                self.transport = Transport::Duplex(DuplexTransport::spawn(
+                    input,
+                    output,
+                    handler,
+                    established_anchor,
+                ));
+                Ok(true)
+            }
+            other => {
+                self.transport = other;
+                bail!("连接已启用或处于不可切换状态");
+            }
+        }
     }
     pub fn server_id(&self) -> &str {
         &self.server_id
@@ -293,18 +583,41 @@ impl Client {
         if self.broken {
             bail!("连接已失效，请重新连接；任务不会自动重发");
         }
-        // If this future is dropped (for example by a quit deadline), its response
-        // may still arrive. Never reuse a transport with an ambiguous frame boundary.
+        let mut data = serde_json::to_vec(request)?;
+        if data.len() > MAX_FRAME {
+            bail!("请求过大");
+        }
+        data.push(b'\n');
+        // If this future is dropped after writing (for example by a quit deadline),
+        // its response may still arrive. Never reuse a transport with an ambiguous frame boundary.
         self.broken = true;
         let result = tokio::time::timeout(Duration::from_secs(25), async {
-            let mut data = serde_json::to_vec(request)?;
-            if data.len() > MAX_FRAME {
-                bail!("请求过大");
-            }
-            data.push(b'\n');
-            self.input.write_all(&data).await?;
-            self.input.flush().await?;
-            let line = self.output.next().await.context("Host 连接已关闭")??;
+            let line = match &mut self.transport {
+                Transport::Direct { input, output } => {
+                    input.write_all(&data).await?;
+                    input.flush().await?;
+                    output.next().await.context("Host 连接已关闭")??
+                }
+                Transport::Duplex(duplex) => {
+                    let (tx, rx) = oneshot::channel();
+                    {
+                        let mut guard = duplex
+                            .pending
+                            .lock()
+                            .map_err(|_| anyhow::anyhow!("Host 连接锁异常"))?;
+                        if guard.is_some() {
+                            bail!("Host 连接请求并发状态异常");
+                        }
+                        *guard = Some(tx);
+                    }
+                    if duplex.writer.send(data).await.is_err() {
+                        let _ = duplex.pending.lock().map(|mut slot| slot.take());
+                        bail!("Host 连接已关闭");
+                    }
+                    rx.await.map_err(|_| anyhow::anyhow!("Host 连接已关闭"))??
+                }
+                Transport::Broken => bail!("连接已失效，请重新连接；任务不会自动重发"),
+            };
             Ok::<_, anyhow::Error>(serde_json::from_str::<R>(&line)?)
         })
         .await;
@@ -315,6 +628,7 @@ impl Client {
             }
             other => {
                 self.broken = true;
+                self.transport = Transport::Broken;
                 let _ = self.child.start_kill();
                 match other {
                     Ok(Err(error)) => Err(error),
@@ -1008,6 +1322,332 @@ for line in sys.stdin:
                 SshAuthentication::OpenSsh
             )
             .is_err()
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn duplex_peer_bridge_handles_reverse_queries_while_idle_and_in_flight() {
+        let mut command = Command::new("python3");
+        command.args([
+            "-u",
+            "-c",
+            r#"
+import sys, json
+registered = False
+pending_projects = False
+seen_replies = set()
+while line := sys.stdin.readline():
+    msg = json.loads(line)
+    if msg.get('method') == 'hello':
+        print(json.dumps({'kind':'hello','version':1,'server_id':'peer-srv','peer_sessions':True,'agents':[]}), flush=True)
+    elif msg.get('peer_control') == 'register_peer_bridge':
+        registered = True
+        print(json.dumps({'peer_control':'peer_bridge_registered'}), flush=True)
+        print(json.dumps({'peer_request_id':'rev-idle','query':{'op':'hosts'}}), flush=True)
+    elif msg.get('method') == 'projects':
+        assert registered
+        pending_projects = True
+        print(json.dumps({'peer_request_id':'rev-inflight','query':{'op':'hosts'}}), flush=True)
+    elif 'peer_reply_id' in msg:
+        assert msg['result']['hosts'][0]['host_id'] == 'local'
+        seen_replies.add(msg['peer_reply_id'])
+        if pending_projects and {'rev-idle', 'rev-inflight'}.issubset(seen_replies):
+            pending_projects = False
+            print(json.dumps({'kind':'projects','projects':[{'id':'p1','name':'Demo','path':'/tmp/demo'}]}), flush=True)
+"#,
+        ]);
+        let mut client = Client::spawn(command).await.unwrap();
+        assert!(client.supports_peer_sessions());
+        let seen = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let seen_handler = seen.clone();
+        let enabled = client
+            .enable_peer_bridge(
+                "devbox".into(),
+                "Devbox".into(),
+                Arc::new(move |_envelope| {
+                    let seen_handler = seen_handler.clone();
+                    Box::pin(async move {
+                        seen_handler.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        latte_work_protocol::peer::QueryResult::Hosts {
+                            hosts: vec![latte_work_protocol::PeerHostInfo {
+                                host_id: "local".into(),
+                                host_name: "本机".into(),
+                                connected: true,
+                                is_self: false,
+                            }],
+                        }
+                    })
+                }),
+            )
+            .await
+            .unwrap();
+        assert!(enabled);
+        let resp = client.request(Request::Projects).await.unwrap();
+        assert!(matches!(resp, Response::Projects { projects } if projects.len() == 1));
+        assert_eq!(seen.load(std::sync::atomic::Ordering::SeqCst), 2);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn deliver_message_never_starts_after_pre_send_budget_expires() {
+        let mut command = Command::new("python3");
+        command.args([
+            "-u",
+            "-c",
+            r#"
+import sys, json
+delivered = False
+while line := sys.stdin.readline():
+    msg = json.loads(line)
+    method = msg.get('method')
+    if method == 'hello':
+        print(json.dumps({'kind':'hello','version':1,'server_id':'peer-srv','peer_sessions':True,'agents':[]}), flush=True)
+    elif method == 'session':
+        print(json.dumps({'kind':'session','session':{
+            'id': msg['session_id'],
+            'project_id': 'p1',
+            'agent': 'claude',
+            'title': 'Target',
+            'status': 'ready',
+            'created_at': 1.0,
+            'updated_at': 1.0
+        }}), flush=True)
+    elif method == 'deliver_peer_session_message':
+        delivered = True
+        budget = msg.get('start_budget_ms')
+        assert isinstance(budget, int) and 1 <= budget <= 500, f'unexpected start_budget_ms: {budget}'
+        print(json.dumps({'kind':'peer_session_delivered','outcome':{
+            'target_host_id':'devbox',
+            'target_session_id':msg['session_id'],
+            'target_title':'Target',
+            'request_id':msg['request_id'],
+            'delivery':'started',
+            'hop':1,
+            'message':f'budget={budget}'
+        }}), flush=True)
+    elif method == 'projects':
+        assert not delivered, 'DeliverPeerSessionMessage was unexpectedly sent after timeout'
+        print(json.dumps({'kind':'projects','projects':[]}), flush=True)
+"#,
+        ]);
+        let client = Arc::new(tokio::sync::Mutex::new(
+            Client::spawn(command).await.unwrap(),
+        ));
+        let slow_resolver: crate::peer_router::LaunchConfigResolver = Arc::new(|_agent| {
+            Box::pin(async {
+                tokio::time::sleep(Duration::from_millis(120)).await;
+                Ok(latte_work_protocol::TurnProvider::Cli)
+            })
+        });
+        let result = crate::peer_router::execute_query_with_budget(
+            "local",
+            vec![crate::peer_router::PeerHostDescriptor {
+                host_id: "devbox".into(),
+                host_name: "Devbox".into(),
+                client: Some(client.clone()),
+                launch_config: Some(slow_resolver),
+            }],
+            latte_work_protocol::peer::Query::DeliverMessage {
+                host_id: "devbox".into(),
+                session_id: "s-target".into(),
+                request_id: "req-1".into(),
+                caller: latte_work_protocol::PeerSessionCaller {
+                    host_id: "local".into(),
+                    host_name: "本机".into(),
+                    session_id: "s-caller".into(),
+                    title: "Caller".into(),
+                    hop: 0,
+                },
+                text: "must not send after caller timeout".into(),
+            },
+            Duration::from_millis(40),
+        )
+        .await;
+        assert!(
+            matches!(
+                result,
+                latte_work_protocol::peer::QueryResult::Error { ref code, .. }
+                    if code == "peer_timeout"
+            ),
+            "expected peer_timeout before DeliverPeerSessionMessage starts, got {result:?}"
+        );
+        // Also verify an already-expired outer deadline (e.g. consumed during lane setup) never sends.
+        let expired_deadline = tokio::time::Instant::now();
+        let expired_res = crate::peer_router::execute_query_with_deadline(
+            "local",
+            vec![crate::peer_router::PeerHostDescriptor {
+                host_id: "devbox".into(),
+                host_name: "Devbox".into(),
+                client: Some(client.clone()),
+                launch_config: None,
+            }],
+            latte_work_protocol::peer::Query::DeliverMessage {
+                host_id: "devbox".into(),
+                session_id: "s-target".into(),
+                request_id: "req-expired".into(),
+                caller: latte_work_protocol::PeerSessionCaller {
+                    host_id: "local".into(),
+                    host_name: "本机".into(),
+                    session_id: "s-caller".into(),
+                    title: "Caller".into(),
+                    hop: 0,
+                },
+                text: "must not send when outer deadline expired".into(),
+            },
+            expired_deadline,
+        )
+        .await;
+        assert!(matches!(
+            expired_res,
+            latte_work_protocol::peer::QueryResult::Error { ref code, .. } if code == "peer_timeout"
+        ));
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        let check = client
+            .lock()
+            .await
+            .request(Request::Projects)
+            .await
+            .unwrap();
+        assert!(matches!(check, Response::Projects { projects } if projects.is_empty()));
+
+        // Within budget, remaining start_budget_ms is forwarded to Target Server.
+        let ok_res = crate::peer_router::execute_query_with_budget(
+            "local",
+            vec![crate::peer_router::PeerHostDescriptor {
+                host_id: "devbox".into(),
+                host_name: "Devbox".into(),
+                client: Some(client),
+                launch_config: None,
+            }],
+            latte_work_protocol::peer::Query::DeliverMessage {
+                host_id: "devbox".into(),
+                session_id: "s-target".into(),
+                request_id: "req-ok".into(),
+                caller: latte_work_protocol::PeerSessionCaller {
+                    host_id: "local".into(),
+                    host_name: "本机".into(),
+                    session_id: "s-caller".into(),
+                    title: "Caller".into(),
+                    hop: 0,
+                },
+                text: "within budget".into(),
+            },
+            Duration::from_millis(400),
+        )
+        .await;
+        assert!(matches!(
+            ok_res,
+            latte_work_protocol::peer::QueryResult::Delivered { .. }
+        ));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn duplex_peer_bridge_rejects_stale_mutation_frames_after_bridge_stall() {
+        let mut command = Command::new("python3");
+        command.args([
+            "-u",
+            "-c",
+            r#"
+import sys, json, time
+
+pending_projects = False
+got_stale_reply = False
+got_fresh_reply = False
+
+while line := sys.stdin.readline():
+    msg = json.loads(line)
+    if msg.get('method') == 'hello':
+        print(json.dumps({'kind':'hello','version':1,'server_id':'peer-srv','peer_sessions':True,'agents':[]}), flush=True)
+    elif msg.get('peer_control') == 'register_peer_bridge':
+        print(json.dumps({'peer_control':'peer_bridge_registered'}), flush=True)
+        # Simulate a stalled SSH/bridge pipe: the WireRequest was emitted at offset 5ms with an
+        # 80ms budget, then sat unread until 220ms after bridge registration!
+        time.sleep(0.22)
+        print(json.dumps({
+            'peer_request_id':'stale-notice',
+            'query':{
+                'op':'deliver_notice',
+                'host_id':'local',
+                'session_id':'s-target',
+                'caller':{'host_id':'devbox','host_name':'Devbox','session_id':'s-origin','title':'Origin','hop':0},
+                'text':'must-be-dropped-after-stall',
+                'notice_id':'n-stale'
+            },
+            'budget_ms':80,
+            'sent_offset_ms':5
+        }), flush=True)
+        # Immediately follow with a fresh WireRequest emitted right now (offset ~220ms, budget 800ms).
+        print(json.dumps({
+            'peer_request_id':'fresh-notice',
+            'query':{
+                'op':'deliver_notice',
+                'host_id':'local',
+                'session_id':'s-target',
+                'caller':{'host_id':'devbox','host_name':'Devbox','session_id':'s-origin','title':'Origin','hop':0},
+                'text':'fresh-after-recovery',
+                'notice_id':'n-fresh'
+            },
+            'budget_ms':800,
+            'sent_offset_ms':220
+        }), flush=True)
+    elif msg.get('method') == 'projects':
+        pending_projects = True
+        if got_stale_reply and got_fresh_reply:
+            print(json.dumps({'kind':'projects','projects':[{'id':'p-ok','name':'OK','path':'/tmp/ok'}]}), flush=True)
+    elif 'peer_reply_id' in msg:
+        rid = msg['peer_reply_id']
+        res = msg['result']
+        if rid == 'stale-notice':
+            assert res.get('kind') == 'error' and res.get('code') == 'peer_timeout', f'expected peer_timeout for stale notice, got {res}'
+            got_stale_reply = True
+        elif rid == 'fresh-notice':
+            assert res.get('kind') == 'delivered', f'expected delivered for fresh notice, got {res}'
+            got_fresh_reply = True
+        if pending_projects and got_stale_reply and got_fresh_reply:
+            pending_projects = False
+            print(json.dumps({'kind':'projects','projects':[{'id':'p-ok','name':'OK','path':'/tmp/ok'}]}), flush=True)
+"#,
+        ]);
+        let mut client = Client::spawn(command).await.unwrap();
+        let delivered_texts = Arc::new(StdMutex::new(Vec::<String>::new()));
+        let delivered_clone = delivered_texts.clone();
+        let enabled = client
+            .enable_peer_bridge(
+                "devbox".into(),
+                "Devbox".into(),
+                Arc::new(move |envelope| {
+                    let delivered_clone = delivered_clone.clone();
+                    Box::pin(async move {
+                        if let latte_work_protocol::peer::Query::DeliverNotice { text, .. } =
+                            envelope.query
+                        {
+                            delivered_clone.lock().unwrap().push(text);
+                        }
+                        latte_work_protocol::peer::QueryResult::Delivered {
+                            outcome: Box::new(latte_work_protocol::SessionSendOutcome {
+                                target_host_id: "local".into(),
+                                target_session_id: "s-target".into(),
+                                target_title: "Target".into(),
+                                request_id: None,
+                                delivery: latte_work_protocol::PeerDeliveryKind::Notice,
+                                hop: 0,
+                                message: "ok".into(),
+                            }),
+                        }
+                    })
+                }),
+            )
+            .await
+            .unwrap();
+        assert!(enabled);
+        let resp = client.request(Request::Projects).await.unwrap();
+        assert!(matches!(resp, Response::Projects { projects } if projects.len() == 1));
+        assert_eq!(
+            delivered_texts.lock().unwrap().as_slice(),
+            &["fresh-after-recovery".to_owned()],
+            "stalled timed-out notice must be rejected at DuplexTransport without invoking handler"
         );
     }
 }

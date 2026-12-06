@@ -1,7 +1,21 @@
 import { useLayoutEffect, useRef } from "react";
 
+function cleanDisplayTitle(raw: string): string {
+  let out = raw;
+  for (const marker of [
+    "\n\n引用（相对项目；绝对路径在当前主机，按现有权限读取）：",
+    "\n\n文件引用（相对路径基于当前项目根目录；绝对路径位于当前执行主机。仅引用路径，按当前权限读取）：",
+    "\n\n会话注释（所选原文与用户评论）：",
+  ]) {
+    const idx = out.indexOf(marker);
+    if (idx > 0) out = out.slice(0, idx);
+  }
+  return out;
+}
+
 /** Measure only the hovered row; the browser animates without per-frame JS. */
 export function SessionTitle({ title }: { title: string }) {
+  const displayTitle = cleanDisplayTitle(title);
   const viewport = useRef<HTMLSpanElement>(null);
   const text = useRef<HTMLSpanElement>(null);
   useLayoutEffect(() => {
@@ -91,11 +105,11 @@ export function SessionTitle({ title }: { title: string }) {
       row.removeEventListener("contextmenu", stop);
       row.removeEventListener("keydown", key);
     };
-  }, [title]);
+  }, [displayTitle]);
   return (
     <span className="session-title-viewport" ref={viewport}>
       <span className="session-title-text" ref={text}>
-        {title}
+        {displayTitle}
       </span>
     </span>
   );

@@ -666,6 +666,10 @@ impl AgentAdapter for Claude {
         }
         if self.side_read_only {
             settings["disableAllHooks"] = json!(true);
+        } else if !matches!(self.phase, Phase::Discovering)
+            && crate::cli_tools::is_sessions_tool_active(&config.settings_dir)
+        {
+            settings["permissions"]["allow"] = json!(crate::cli_tools::claude_allowed_tools());
         }
         // An absent override leaves native environment/settings resolution intact.
         // Settings env overrides inherited env. Keep turn-specific effort and

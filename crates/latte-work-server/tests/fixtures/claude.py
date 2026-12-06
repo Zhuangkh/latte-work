@@ -418,6 +418,31 @@ for line in sys.stdin:
             emit({'type':'assistant','message':{'content':[{'type':'text','text':output}]}})
             emit({'type':'result','subtype':'success','is_error':False})
             continue
+        stripped_prompt=text
+        for ref_marker in ('\n\n引用（','\n引用（','\n\n文件引用（','\n文件引用（'):
+            if ref_marker in stripped_prompt:
+                stripped_prompt=stripped_prompt.split(ref_marker,1)[0]
+        if stripped_prompt.startswith('来自  的协作消息：\n\n'):
+            stripped_prompt=stripped_prompt[len('来自  的协作消息：\n\n'):]
+        if stripped_prompt.startswith('echo-reply:'):
+            reply_body=stripped_prompt[len('echo-reply:'):]
+            emit({'type':'assistant','message':{'content':[{'type':'text','text':reply_body}]}})
+            emit({'type':'result','subtype':'success','is_error':False})
+            continue
+        if stripped_prompt.startswith('sleep-echo:'):
+            _,delay_ms,reply_body=stripped_prompt.split(':',2)
+            time.sleep(int(delay_ms)/1000.0)
+            emit({'type':'assistant','message':{'content':[{'type':'text','text':reply_body}]}})
+            emit({'type':'result','subtype':'success','is_error':False})
+            continue
+        if stripped_prompt.startswith('latte-continue:'):
+            import shlex
+            args=['latte-continue']+shlex.split(stripped_prompt[len('latte-continue:'):])
+            completed=subprocess.run(args,capture_output=True,text=True)
+            output=completed.stdout if completed.returncode==0 else f'ERR({completed.returncode}):{completed.stderr}'
+            emit({'type':'assistant','message':{'content':[{'type':'text','text':output}]}})
+            emit({'type':'result','subtype':'success','is_error':False})
+            continue
         if text in ('usage','usage-alias','usage-unknown'):
             alias=text!='usage'
             response_model='model_api/experimental_0812' if alias else 'fixture-model'

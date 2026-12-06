@@ -139,6 +139,20 @@ pub(crate) fn active(database: &Database, request_id: &str) -> usize {
         .unwrap_or_default()
 }
 
+/// True only when no decoded Send attempt currently owns `request_id` AND one SQLite
+/// snapshot (taken while holding the admission registry lock) proves `request_id` is
+/// absent from both `requests` and every `message_queue` state.
+pub(crate) fn confirmed_absent(database: &Database, request_id: &str) -> bool {
+    let k = key(database, request_id);
+    let Ok(state) = registry().lock() else {
+        return false;
+    };
+    if state.counts.contains_key(&k) {
+        return false;
+    }
+    db(database, |store| store.request_identity_absent(request_id)).unwrap_or(false)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

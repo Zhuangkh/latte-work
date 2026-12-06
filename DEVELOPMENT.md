@@ -305,6 +305,52 @@ Focused tests: `npm test`, adapter/runtime unit tests and the final-binary
 `agent_commands_discovery_dispatch_resume_and_unsupported_are_native` test. A real
 CLI smoke check should separately verify discovery and a non-model native command.
 
+### Cross-host `@` conversation references and internal `latte-continue` tools
+
+Typing `@` at the root level of the composer queries visible unarchived conversations
+across all connected hosts (`local_session_catalog`, falling back to `recent_sessions`
+on older servers) alongside workspace files, presenting conversations and files in
+separate grouped sections. Remote conversations display a muted trailing host badge
+(`devbox`, `sandbox`, or the local host label when composing on a remote host);
+same-host local conversations omit the badge. Selected conversations render as inline
+speech-bubble chips with a 350ms hover card (title, project, host, status) and
+click-to-jump navigation in both the composer and rendered user transcripts. Sent
+user messages also collapse side-chat and reply `> ...` quote blocks into a compact
+disclosure chip (`QuoteSummary`) matching `AnnotationSummary`.
+
+Prompts serialize session references as backward-compatible `type: "file"` `session://`
+URIs (`session://<host_id>/<session_id>?h=...&p=...&cli=...`, while also accepting
+legacy `type: "session"` entries) inside the bounded reference manifest so both
+upgraded and older desktop clients strip the manifest cleanly without inlining full
+transcripts. Each `serve` instance provisions `<state_dir>/bin/latte-continue` (symlinked to
+`latte-continue-server`), listens on a `0600` `<state_dir>/cli.sock` authenticated by
+session-scoped HMAC tokens (`LATTE_CONTINUE_TOKEN`), and exposes the built-in
+`Continue Sessions` (`platform:latte-continue-sessions`) skill under Platform skills
+(`skills.rs`). Toggling `Continue Sessions` in Skills Settings gates prompt injection,
+`PATH`/socket environment injection, and live `cli.sock` enforcement simultaneously.
+
+Access from `latte-continue` is strictly capability-gated to conversations explicitly
+`@`-referenced in human-authored prompts of the calling session (plus 1-hop inbound
+return grants recorded in `peer_session_grants` when an authorized peer interacts with
+the session; agent-originated turns in `inter_session_turns` never escalate third-party
+grants). Supported subcommands cover both progressive reading (`hosts`, `list`, `search`,
+`show`, `turn`) and session coordination (`status`, `wait`, `send`, `event`, `watch`)
+over the full-duplex `peer::Request::RegisterPeerBridge` channel routed 1-hop by the
+desktop hub (`devbox ↔ local`, `devbox A ↔ sandbox B`). Automatic cross-session wakeups
+carry a hop counter capped at `MAX_AUTO_HOPS = 2`, automatically downgrading further hops
+to non-waking `EventKind::Notice` events while preserving the target session's own
+`model`, `effort`, and `permission_mode`. All exported text redacts Provider secrets,
+environment secrets, inline `Bearer`/`sk-*`/`ghp_*` tokens, and hidden projects, and
+wraps output in `<continue-session-reference>` provenance tags. Before `Send`, the
+desktop also stages redacted `CachedSessionSnapshot` records onto the execution host
+(`stage_peer_session_snapshots`, bounded to 256 rows / 512 KiB per snapshot, plus
+read-through caching on live reads) so Agents fall back to `source="cached-snapshot"`
+if the peer host sleeps or disconnects mid-turn.
+Focused checks: `SessionMentions.test.tsx`, `referenceMessage.test.ts`, `peer_sessions`,
+`cli_tools`, and `skills` server unit tests, `duplex_peer_bridge_handles_reverse_queries_while_idle_and_in_flight`,
+`traex_platform_instructions_preserve_native_instructions_and_toggle_cleanly`, and final-binary
+`cross_host_peer_bridge_cli_redaction_and_offline_snapshot_fallback`.
+
 ## Remembered Agent selections
 
 The desktop persists explicit model and effort choices per host / Agent in local

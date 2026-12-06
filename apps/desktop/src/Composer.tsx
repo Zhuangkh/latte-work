@@ -1,5 +1,6 @@
 import { ImageGallery } from "./ImageGallery";
 import {
+  Fragment,
   useCallback,
   useEffect,
   useLayoutEffect,
@@ -17,6 +18,7 @@ import {
   FileVideo,
   Folder,
   GitFork,
+  MessageCircle,
   MessageSquare,
   Plus,
   Search,
@@ -26,7 +28,12 @@ import {
 } from "lucide-react";
 import { chooseReferencePath, message, request } from "./api";
 import { useModelConfigVersion } from "./modelConfigVersion";
-import type { AgentSlashCommand, FileEntry, SkillInfo } from "./protocol";
+import type {
+  AgentSlashCommand,
+  FileEntry,
+  SessionSummaryItem,
+  SkillInfo,
+} from "./protocol";
 import type { ModelPickerHandle } from "./ModelPicker";
 import {
   commandTitle,
@@ -51,9 +58,15 @@ import {
   clipboardFilePaths,
   importClipboardFile,
   isLongPaste,
+  sessionReferencePath,
   storePastedFile,
   type ComposerReference,
 } from "./pasteAttachments";
+import {
+  SessionChipTooltip,
+  sessionHostBadgeLabel,
+  useSessionMentions,
+} from "./SessionMentions";
 import { skillCreatorPrompt } from "./skillCreator";
 import { dragHasFiles } from "./fileDrag";
 import { AttachmentImage } from "./AttachmentImage";
@@ -98,9 +111,11 @@ export function resolveComposerReferences(
     projectPath !== undefined &&
     references.scope.startsWith(projectScopePrefix)
   ) {
-    return references.entries.filter((entry) => entry.path.startsWith("/"));
+    return references.entries.filter(
+      (entry) => entry.path.startsWith("/") || !!entry.sessionRef,
+    );
   }
-  return [];
+  return references.entries.filter((entry) => !!entry.sessionRef);
 }
 
 const EXPANDED_TOOLBAR_CONTROL =
@@ -162,7 +177,8 @@ type Option = {
   label: string;
   detail: string;
   badge?: string;
-  icon: "file" | "folder" | "back" | "command";
+  section?: string;
+  icon: "file" | "folder" | "back" | "command" | "session";
   uiAction?: AppCommandAction;
   choose: () => void;
 };
@@ -268,6 +284,21 @@ export function Composer(props: Props) {
   const inlineAttached = attached.filter((entry) => !entry.attachmentKind);
   const separateAttached = attached.filter((entry) => !!entry.attachmentKind);
   const [trigger, setTrigger] = useState<ComposerTrigger | null>(null);
+  const sessionMentions = useSessionMentions();
+  const [sessionCandidates, setSessionCandidates] = useState<
+    SessionSummaryItem[]
+  >([]);
+  const [hoveredSessionChip, setHoveredSessionChip] = useState<{
+    anchor: HTMLElement;
+    entry: ComposerReference;
+  } | null>(null);
+  const chipHoverTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  useEffect(
+    () => () => {
+      if (chipHoverTimer.current !== null) clearTimeout(chipHoverTimer.current);
+    },
+    [],
+  );
   const [commands, setCommands] = useState<AgentSlashCommand[]>([]);
   const [commandsLoadedScope, setCommandsLoadedScope] = useState("");
   const sideAgent = !sideChat && supportsSideChatAgent(agent);
@@ -616,8 +647,49 @@ export function Composer(props: Props) {
     catalogScope,
   ]);
   useEffect(() => {
+    const canSearchSessions =
+      menu &&
+      !addMenu &&
+      mode === "files" &&
+      browse === null &&
+      slash < 0 &&
+      !!sessionMentions;
+    if (!canSearchSessions || !sessionMentions) {
+      setSessionCandidates([]);
+      return;
+    }
+    let disposed = false;
+    const exclude = { hostId, sessionId };
+    const limit = query.trim() ? 6 : 5;
+    setSessionCandidates(
+      sessionMentions.instantSessions(query, exclude, limit),
+    );
+    const timer = window.setTimeout(() => {
+      void sessionMentions
+        .searchSessions(query, exclude, limit)
+        .then((items) => {
+          if (!disposed) setSessionCandidates(items);
+        })
+        .catch(() => undefined);
+    }, 80);
+    return () => {
+      disposed = true;
+      window.clearTimeout(timer);
+    };
+  }, [
+    menu,
+    addMenu,
+    mode,
+    browse,
+    slash,
+    query,
+    hostId,
+    sessionId,
+    sessionMentions,
+  ]);
+  useEffect(() => {
     setSelected(0);
-  }, [query, path, mode, entries, commands]);
+  }, [query, path, mode, entries, commands, sessionCandidates.length]);
   useEffect(() => {
     root.current
       ?.querySelector('[aria-selected="true"]')
@@ -625,7 +697,7 @@ export function Composer(props: Props) {
   }, [selected]);
   function replaceTrigger(
     replacement: string,
-    entry?: FileEntry,
+    entry?: ComposerReference,
     range?: InlineSelection,
   ) {
     const selection = range ?? inputSelection();
@@ -674,14 +746,30 @@ export function Composer(props: Props) {
     onChange(next);
     return true;
   }
-  function attach(entry: FileEntry) {
+  function attach(entry: ComposerReference) {
     if (attached.length >= 20) {
-      setNotice("最多添加 20 个文件或目录引用");
+      setNotice("最多添加 20 个文件、目录或对话引用");
       return;
     }
     replaceTrigger("", entry);
     close();
     setNotice("");
+  }
+  function attachSessionItem(item: SessionSummaryItem) {
+    attach({
+      path: sessionReferencePath(item.host_id, item.session_id),
+      name: item.title || "未命名对话",
+      directory: false,
+      sessionRef: {
+        hostId: item.host_id,
+        hostName: item.host_name,
+        projectId: item.project_id,
+        projectName: item.project_name || undefined,
+        projectPath: item.project_path || undefined,
+        sessionId: item.session_id,
+        status: item.status,
+      },
+    });
   }
   async function addExternal(directory?: boolean) {
     if (externalBusy || !connected || !projectId) return;
@@ -749,6 +837,42 @@ export function Composer(props: Props) {
   const action = appCommandAction(value, nativeCommands, sideAgent);
   const localNavigation =
     sideChat && action !== "model" && action !== "effort" ? null : action;
+  const groupedReferenceMenu =
+    mode === "files" && browse === null && slash < 0 && !!sessionMentions;
+  const sessionOptions: Option[] =
+    mode === "files" && browse === null && slash < 0
+      ? sessionCandidates.map((item) => {
+          const hostLabel = sessionHostBadgeLabel(
+            item.host_id,
+            item.host_name,
+            hostId,
+          );
+          return {
+            id: `session:${item.host_id}:${item.session_id}`,
+            label: item.title || "未命名对话",
+            detail: hostLabel ?? "",
+            section: groupedReferenceMenu ? "对话" : undefined,
+            icon: "session" as const,
+            choose: () => attachSessionItem(item),
+          };
+        })
+      : [];
+  const fileOptions: Option[] =
+    !loading && !error
+      ? entries
+          .filter((item) => item.name.toLowerCase().includes(filter))
+          .map((item) => ({
+            id: `entry:${item.path}`,
+            label: item.name,
+            detail: path || "",
+            section: groupedReferenceMenu ? "文件" : undefined,
+            icon: item.directory ? ("folder" as const) : ("file" as const),
+            choose: () =>
+              item.directory && browse !== null
+                ? navigate(item.path)
+                : attach(item),
+          }))
+      : [];
   const options: Option[] =
     mode === "commands"
       ? unifiedComposerCommands(
@@ -820,22 +944,8 @@ export function Composer(props: Props) {
                 },
               ]
             : []),
-          ...(!loading && !error
-            ? entries
-                .filter((item) => item.name.toLowerCase().includes(filter))
-                .map((item) => ({
-                  id: `entry:${item.path}`,
-                  label: item.name,
-                  detail: path || "",
-                  icon: item.directory
-                    ? ("folder" as const)
-                    : ("file" as const),
-                  choose: () =>
-                    item.directory && browse !== null
-                      ? navigate(item.path)
-                      : attach(item),
-                }))
-            : []),
+          ...sessionOptions,
+          ...fileOptions,
         ];
   const index = Math.min(selected, Math.max(0, options.length - 1));
   const autocomplete = {
@@ -1295,6 +1405,9 @@ export function Composer(props: Props) {
             ? "消息、引用文本与注释总内容过长，请缩短后再发送。"
             : "消息与注释总内容过长，请缩短后再发送。",
         );
+      if (sessionMentions && attached.some((entry) => !!entry.sessionRef)) {
+        await sessionMentions.stageSessionSnapshots(hostId, attached);
+      }
       if (await onSubmit(prompt)) {
         if (!props.referenceState && currentScope.current === owner)
           setReferences({ scope: owner, entries: [] });
@@ -1479,6 +1592,62 @@ export function Composer(props: Props) {
         if (!dragDepth.current) setDragging(false);
       }}
       onDrop={dropFiles}
+      onMouseOver={(event) => {
+        const target = event.target as Element | null;
+        const chip = target?.closest<HTMLElement>(
+          "[data-session-reference-path]",
+        );
+        if (!chip) return;
+        const refPath = chip.dataset.sessionReferencePath;
+        const entry = inlineAttached.find(
+          (item) => item.path === refPath && !!item.sessionRef,
+        );
+        if (!entry?.sessionRef) return;
+        if (hoveredSessionChip?.anchor === chip) return;
+        if (chipHoverTimer.current !== null)
+          clearTimeout(chipHoverTimer.current);
+        chipHoverTimer.current = setTimeout(() => {
+          chipHoverTimer.current = null;
+          if (chip.isConnected) {
+            setHoveredSessionChip({ anchor: chip, entry });
+          }
+        }, 350);
+      }}
+      onMouseOut={(event) => {
+        const target = event.target as Element | null;
+        const chip = target?.closest<HTMLElement>(
+          "[data-session-reference-path]",
+        );
+        if (!chip) return;
+        const related = event.relatedTarget as Node | null;
+        if (related && chip.contains(related)) return;
+        if (chipHoverTimer.current !== null) {
+          clearTimeout(chipHoverTimer.current);
+          chipHoverTimer.current = null;
+        }
+        setHoveredSessionChip((prev) => (prev?.anchor === chip ? null : prev));
+      }}
+      onClickCapture={(event) => {
+        const target = event.target as Element | null;
+        if (target?.closest("button[data-remove-reference]")) {
+          setHoveredSessionChip(null);
+          return;
+        }
+        const chip = target?.closest<HTMLElement>(
+          "[data-session-reference-path]",
+        );
+        if (!chip || !sessionMentions) return;
+        const refPath = chip.dataset.sessionReferencePath;
+        const entry = inlineAttached.find(
+          (item) => item.path === refPath && !!item.sessionRef,
+        );
+        if (entry?.sessionRef) {
+          event.preventDefault();
+          event.stopPropagation();
+          setHoveredSessionChip(null);
+          void sessionMentions.openSessionReference(entry.sessionRef);
+        }
+      }}
     >
       {(props.winterDecor !== undefined ||
         props.runningStream !== undefined) && (
@@ -1653,81 +1822,110 @@ export function Composer(props: Props) {
           >
             {options.map((option, i) => {
               const Icon =
-                option.icon === "folder"
-                  ? Folder
-                  : option.icon === "file"
-                    ? FileText
-                    : option.icon === "back"
-                      ? ArrowLeft
-                      : option.badge
-                        ? Box
-                        : option.uiAction === "model"
-                          ? Cpu
-                          : option.uiAction === "effort"
-                            ? SlidersHorizontal
-                            : option.uiAction === "subagents"
-                              ? GitFork
-                              : option.uiAction === "side"
-                                ? MessageSquare
-                                : Terminal;
+                option.icon === "session"
+                  ? MessageCircle
+                  : option.icon === "folder"
+                    ? Folder
+                    : option.icon === "file"
+                      ? FileText
+                      : option.icon === "back"
+                        ? ArrowLeft
+                        : option.badge
+                          ? Box
+                          : option.uiAction === "model"
+                            ? Cpu
+                            : option.uiAction === "effort"
+                              ? SlidersHorizontal
+                              : option.uiAction === "subagents"
+                                ? GitFork
+                                : option.uiAction === "side"
+                                  ? MessageSquare
+                                  : Terminal;
               const folderEntry =
                 option.icon === "folder" && option.id.startsWith("entry:")
                   ? entries.find((item) => `entry:${item.path}` === option.id)
                   : undefined;
+              const showSection =
+                option.section && option.section !== options[i - 1]?.section;
               return (
-                <div
-                  key={option.id}
-                  id={`${listId}-${i}`}
-                  title={
-                    option.id.startsWith("entry:")
-                      ? option.id.slice(6)
-                      : option.icon === "command"
-                        ? [option.id, option.detail].filter(Boolean).join(" · ")
-                        : `${option.label} ${option.detail}`.trim()
-                  }
-                  role="option"
-                  aria-selected={i === index}
-                  onMouseEnter={() => setSelected(i)}
-                  onMouseDown={(event) => event.preventDefault()}
-                  onClick={option.choose}
-                  className="composer-menu-option"
-                >
-                  <Icon size={14.5} strokeWidth={1.7} aria-hidden="true" />
-                  <span className="composer-menu-option-primary">
-                    {option.icon === "command" ? option.id : option.label}
-                  </span>
-                  {option.badge && (
-                    <Badge className="composer-command-badge">
-                      {option.badge}
-                    </Badge>
-                  )}
-                  {option.detail && <small>{option.detail}</small>}
-                  {folderEntry && (
-                    <span
-                      className="composer-menu-folder-drill"
-                      aria-hidden="true"
-                      onClick={(event) => {
-                        event.stopPropagation();
-                        completeDirectory(folderEntry);
-                      }}
+                <Fragment key={option.id}>
+                  {showSection && (
+                    <div
+                      className="composer-menu-section-label"
+                      role="presentation"
                     >
-                      {i === index && (
-                        <span className="composer-menu-hint">Tab</span>
-                      )}
-                      <ChevronRight size={13.5} />
-                    </span>
+                      {option.section}
+                    </div>
                   )}
-                </div>
+                  <div
+                    id={`${listId}-${i}`}
+                    title={
+                      option.id.startsWith("entry:")
+                        ? option.id.slice(6)
+                        : option.icon === "command"
+                          ? [option.id, option.detail]
+                              .filter(Boolean)
+                              .join(" · ")
+                          : `${option.label} ${option.detail}`.trim()
+                    }
+                    role="option"
+                    aria-selected={i === index}
+                    onMouseEnter={() => setSelected(i)}
+                    onMouseDown={(event) => event.preventDefault()}
+                    onClick={option.choose}
+                    className={`composer-menu-option${option.icon === "session" ? " composer-menu-option--session" : ""}`}
+                  >
+                    <Icon
+                      size={option.icon === "session" ? 15 : 14.5}
+                      strokeWidth={1.75}
+                      aria-hidden="true"
+                    />
+                    <span className="composer-menu-option-primary">
+                      {option.icon === "command" ? option.id : option.label}
+                    </span>
+                    {option.badge && (
+                      <Badge className="composer-command-badge">
+                        {option.badge}
+                      </Badge>
+                    )}
+                    {option.detail && <small>{option.detail}</small>}
+                    {folderEntry && (
+                      <span
+                        className="composer-menu-folder-drill"
+                        aria-hidden="true"
+                        onClick={(event) => {
+                          event.stopPropagation();
+                          completeDirectory(folderEntry);
+                        }}
+                      >
+                        {i === index && (
+                          <span className="composer-menu-hint">Tab</span>
+                        )}
+                        <ChevronRight size={13.5} />
+                      </span>
+                    )}
+                  </div>
+                </Fragment>
               );
             })}
             {loading && (
-              <p role="status">
-                {mode === "commands"
-                  ? "正在读取命令与技能…"
-                  : "正在读取项目目录…"}
-              </p>
+              <>
+                {groupedReferenceMenu && sessionOptions.length > 0 && (
+                  <div
+                    className="composer-menu-section-label"
+                    role="presentation"
+                  >
+                    文件
+                  </div>
+                )}
+                <p role="status">
+                  {mode === "commands"
+                    ? "正在读取命令与技能…"
+                    : "正在读取项目目录…"}
+                </p>
+              </>
             )}
-            {error && (
+            {error && !sessionOptions.length && (
               <div className="composer-menu-error" role="alert">
                 {error}
                 <button onClick={() => retry((n) => n + 1)}>重试</button>
@@ -1875,6 +2073,7 @@ export function Composer(props: Props) {
               ref={inlineInput}
               value={value}
               references={inlineAttached}
+              currentHostId={hostId}
               recognizedCommands={recognizedCommands}
               activeCommandTriggerStart={activeCommandTriggerStart}
               label={props.inputLabel ?? "任务输入"}
@@ -1957,6 +2156,7 @@ export function Composer(props: Props) {
               ref={inlineInput}
               value={value}
               references={inlineAttached}
+              currentHostId={hostId}
               label={props.inputLabel ?? "任务输入"}
               disabled={disabled || sending || pasting}
               autocomplete={autocomplete}
@@ -2196,6 +2396,20 @@ export function Composer(props: Props) {
           localNavigation,
         )}
       </div>
+      {hoveredSessionChip && hoveredSessionChip.entry.sessionRef && !menu && (
+        <SessionChipTooltip
+          anchor={hoveredSessionChip.anchor}
+          title={hoveredSessionChip.entry.name}
+          sessionRef={
+            sessionMentions
+              ? sessionMentions.resolveSessionMeta(
+                  hoveredSessionChip.entry.sessionRef,
+                )
+              : hoveredSessionChip.entry.sessionRef
+          }
+          canOpen={!!sessionMentions}
+        />
+      )}
     </div>
   );
 }

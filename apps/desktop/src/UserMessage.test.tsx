@@ -10,6 +10,7 @@ import { afterEach, expect, it, vi } from "vitest";
 import { LinkHandling } from "./LinkHandling";
 import { MessageActionsProvider } from "./MessageContent";
 import { UserMessage } from "./UserMessage";
+import { annotationPrompt } from "./annotations";
 import { legacyReferenceMarker, referencePrompt } from "./referenceMessage";
 import { readWorkspace } from "./workspaceState";
 const mocks = vi.hoisted(() => ({ copyText: vi.fn(), load: vi.fn() }));
@@ -250,4 +251,60 @@ it("renders @ file and directory references inline inside the user message bubbl
       .querySelector(".user-message")
       ?.querySelectorAll(".user-inline-reference"),
   ).toHaveLength(1);
+});
+
+it("collapses side-chat quoted snippets into an annotation-style chip above the user bubble and opens the quote dialog on click", async () => {
+  const quoteText = [
+    "三、变更文件与全套验证状态",
+    "修改文件（均位于隔离 worktree）：",
+    "",
+    "src/ra2/opponents.mjs: 动态视野姿态状态机 + 5 项缺陷修复。",
+  ].join("\n");
+  const formattedQuote = quoteText
+    .split("\n")
+    .map((line) => `> ${line}`)
+    .join("\n");
+  const userQuestion =
+    "先不让模型重跑。使用上一轮模型写的策略，来用最新的 server + npc 策略，来跑个分";
+  const prefixLen = formattedQuote.length + 2;
+  const prompt = referencePrompt(`${formattedQuote}\n\n${userQuestion}`, [
+    {
+      name: "opponents.mjs",
+      path: "src/ra2/opponents.mjs",
+      directory: false,
+      inlineOffset: prefixLen + 8,
+    },
+  ]);
+
+  const view = render(<UserMessage text={prompt} at={Date.now()} active />);
+  const bubble = view.container.querySelector(".user-message")!;
+  // Quoted snippet must NOT expand raw inside the user message bubble
+  expect(bubble.textContent).not.toContain("三、变更文件与全套验证状态");
+  expect(bubble.textContent).toContain("先不让模型重跑。");
+  // Inline @ reference offset remains exact after peeling off the quote prefix
+  expect(bubble.querySelector(".user-inline-reference")?.textContent).toContain(
+    "opponents.mjs",
+  );
+
+  const chipBtn = screen.getByRole("button", { name: "文本片段" });
+  expect(chipBtn.getAttribute("aria-expanded")).toBe("false");
+
+  fireEvent.click(chipBtn);
+  const dialog = await screen.findByRole("dialog", { name: "引用的文本片段" });
+  expect(dialog.querySelector("blockquote")?.textContent).toBe(quoteText);
+});
+
+it("collapses quote-only prompts paired with annotations into side-by-side summary chips", () => {
+  const prompt = annotationPrompt("> 侧边结论一\n\n> 侧边结论二", [
+    {
+      id: "ann-1",
+      quote: "原文片段",
+      comment: "补充说明",
+      source: { message: 1, start: 0, end: 4 },
+    },
+  ]);
+  const view = render(<UserMessage text={prompt} at={Date.now()} active />);
+  expect(view.container.querySelector(".user-message")).toBeNull();
+  expect(screen.getByRole("button", { name: "2 段文本片段" })).toBeTruthy();
+  expect(screen.getByRole("button", { name: "1 条注释" })).toBeTruthy();
 });

@@ -1242,7 +1242,7 @@ export function buildSessionPathIndex(
     if (ev.kind === "user" || ev.kind === "queued_message_sent") {
       const parsed = userMessageContent(ev.text);
       for (const ref of parsed.references) {
-        if (ref.attachmentKind) continue;
+        if (ref.attachmentKind || ref.sessionRef) continue;
         if (ref.directory) {
           const dir = resolveDirectoryAgainst(
             { kind: "project", dir: "" },

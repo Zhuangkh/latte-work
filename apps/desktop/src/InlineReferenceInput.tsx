@@ -11,6 +11,7 @@ import {
 import { createPortal } from "react-dom";
 import { dragHasFiles } from "./fileDrag";
 import { referenceKind } from "./referenceMessage";
+import { sessionHostBadgeLabel } from "./SessionMentions";
 import type { ComposerReference } from "./pasteAttachments";
 
 export interface InlineSelection {
@@ -29,6 +30,7 @@ export interface InlineReferenceInputHandle {
 interface Props {
   value: string;
   references: ComposerReference[];
+  currentHostId?: string;
   label: string;
   disabled: boolean;
   autocomplete: {
@@ -62,6 +64,7 @@ function signature(text: string, references: ComposerReference[]) {
       entry.name,
       entry.directory,
       entry.mimeType,
+      entry.sessionRef?.hostName ?? "",
       position(entry, text.length),
     ]),
   ]);
@@ -276,11 +279,29 @@ function icon(directory: boolean) {
   return svg;
 }
 
+function sessionIcon() {
+  const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+  svg.setAttribute("viewBox", "0 0 24 24");
+  svg.setAttribute("width", "13.5");
+  svg.setAttribute("height", "13.5");
+  svg.setAttribute("aria-hidden", "true");
+  const path = document.createElementNS("http://www.w3.org/2000/svg", "path");
+  path.setAttribute("fill", "none");
+  path.setAttribute("stroke", "currentColor");
+  path.setAttribute("stroke-width", "1.8");
+  path.setAttribute("stroke-linecap", "round");
+  path.setAttribute("stroke-linejoin", "round");
+  path.setAttribute("d", "M7.9 20A9 9 0 1 0 4 16.1L2 22Z");
+  svg.append(path);
+  return svg;
+}
+
 function render(
   root: HTMLElement,
   text: string,
   references: ComposerReference[],
   disabled: boolean,
+  currentHostId = "local",
 ) {
   root.replaceChildren();
   const previews: { entry: ComposerReference; target: HTMLElement }[] = [];
@@ -295,24 +316,46 @@ function render(
   for (const { entry, offset } of sorted) {
     root.append(document.createTextNode(text.slice(cursor, offset)));
     const chip = document.createElement("span");
-    chip.className = "composer-inline-reference";
+    chip.className = entry.sessionRef
+      ? "composer-inline-reference composer-inline-reference--session"
+      : "composer-inline-reference";
     chip.contentEditable = "false";
     chip.dataset.referencePath = entry.path;
-    chip.title = entry.path;
-    const kind = document.createElement("small");
-    kind.textContent = "引用";
-    chip.append(kind);
-    if (!entry.directory && referenceKind(entry) === "image") {
-      const target = document.createElement("span");
-      target.className = "composer-inline-image";
-      chip.append(target);
-      previews.push({ entry, target });
-    } else {
-      chip.append(icon(entry.directory));
+    if (entry.sessionRef) {
+      chip.dataset.sessionReferencePath = entry.path;
+      chip.append(sessionIcon());
       const name = document.createElement("span");
       name.className = "composer-inline-reference-name";
       name.textContent = entry.name;
       chip.append(name);
+      const badge = sessionHostBadgeLabel(
+        entry.sessionRef.hostId,
+        entry.sessionRef.hostName,
+        currentHostId,
+      );
+      if (badge) {
+        const hostEl = document.createElement("small");
+        hostEl.className = "composer-inline-reference-host";
+        hostEl.textContent = badge;
+        chip.append(hostEl);
+      }
+    } else {
+      chip.title = entry.path;
+      const kind = document.createElement("small");
+      kind.textContent = "引用";
+      chip.append(kind);
+      if (!entry.directory && referenceKind(entry) === "image") {
+        const target = document.createElement("span");
+        target.className = "composer-inline-image";
+        chip.append(target);
+        previews.push({ entry, target });
+      } else {
+        chip.append(icon(entry.directory));
+        const name = document.createElement("span");
+        name.className = "composer-inline-reference-name";
+        name.textContent = entry.name;
+        chip.append(name);
+      }
     }
     const remove = document.createElement("button");
     remove.type = "button";
@@ -417,10 +460,18 @@ export const InlineReferenceInput = forwardRef<
     }
     const focused = document.activeElement === element;
     const caret = focused ? rememberSelection() : lastSelection.current;
-    setPreviews(render(element, props.value, props.references, props.disabled));
+    setPreviews(
+      render(
+        element,
+        props.value,
+        props.references,
+        props.disabled,
+        props.currentHostId,
+      ),
+    );
     domSignature.current = next;
     if (focused && caret) setCaret(element, caret.start, caret.afterPath);
-  }, [props.value, props.references, props.disabled]);
+  }, [props.value, props.references, props.disabled, props.currentHostId]);
   function edited(finishedComposition = false) {
     const element = root.current;
     if (!element || composing.current) return;

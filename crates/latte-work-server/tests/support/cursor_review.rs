@@ -679,9 +679,11 @@ async fn cursor_review_configured_path_cannot_replace_the_discovered_executable(
     );
     let record = &inputs(root.path())[0];
     assert_eq!(record["binary"], agent.to_str().unwrap());
+    let expected_bin = host.directory.path().canonicalize().unwrap().join("bin");
+    let expected_path = format!("{}:{path}", expected_bin.display());
     assert_eq!(
-        record["path"], path,
-        "configured PATH remains available to CLI dependencies"
+        record["path"], expected_path,
+        "built-in CLI tools bin directory is prepended while preserving configured PATH suffix"
     );
 }
 

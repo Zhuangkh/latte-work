@@ -1,3 +1,4 @@
+import type { ComposerReference } from "./pasteAttachments";
 import { referenceMessage } from "./referenceMessage";
 
 export interface Annotation {
@@ -122,6 +123,110 @@ export function userMessageContent(text: string) {
         )
       : content.references;
   return { ...content, ...annotated, references };
+}
+
+function unquoteBlock(block: string): string | null {
+  if (!block) return null;
+  const lines = block.split("\n");
+  if (!lines.every((line) => line.startsWith(">"))) return null;
+  return lines
+    .map((line) => (line.startsWith("> ") ? line.slice(2) : line.slice(1)))
+    .join("\n");
+}
+
+/**
+ * Extract side-chat / reply quote blocks (`> ...`) from a persisted user prompt
+ * so sent messages collapse quoted snippets into a compact disclosure chip
+ * (matching `AnnotationSummary`) while keeping inline `@` offsets exact.
+ */
+export function extractQuotedSnippets(
+  text: string,
+  references: ComposerReference[] = [],
+  allowQuoteOnly = false,
+): {
+  text: string;
+  quotes: string[];
+  references: ComposerReference[];
+} {
+  const quotes: string[] = [];
+  let cursor = 0;
+  while (cursor < text.length) {
+    const sep = text.indexOf("\n\n", cursor);
+    if (sep < 0) break;
+    const candidate = text.slice(cursor, sep);
+    const unquoted = unquoteBlock(candidate);
+    if (unquoted === null) break;
+    const afterSep = sep + 2;
+    if (!text.slice(afterSep).trim()) break;
+    quotes.push(unquoted);
+    cursor = afterSep;
+  }
+
+  if (quotes.length > 0) {
+    const body = text.slice(cursor);
+    if (allowQuoteOnly) {
+      const restQuote = unquoteBlock(body.trimEnd());
+      if (restQuote !== null) {
+        quotes.push(restQuote);
+        const zeroed = references.map((ref) =>
+          !ref.attachmentKind && ref.inlineOffset !== undefined
+            ? { ...ref, inlineOffset: 0 }
+            : ref,
+        );
+        return { text: "", quotes, references: zeroed };
+      }
+    }
+    const adjusted = references.map((ref) =>
+      !ref.attachmentKind && ref.inlineOffset !== undefined
+        ? {
+            ...ref,
+            inlineOffset: Math.max(
+              0,
+              Math.min(body.length, ref.inlineOffset - cursor),
+            ),
+          }
+        : ref,
+    );
+    return { text: body, quotes, references: adjusted };
+  }
+
+  if (allowQuoteOnly && text.trim()) {
+    const onlyQuote = unquoteBlock(text.trimEnd());
+    if (onlyQuote !== null) {
+      const zeroed = references.map((ref) =>
+        !ref.attachmentKind && ref.inlineOffset !== undefined
+          ? { ...ref, inlineOffset: 0 }
+          : ref,
+      );
+      return { text: "", quotes: [onlyQuote], references: zeroed };
+    }
+  }
+
+  // Leading slash skills place formatted quotes at the end (`/skill ...\n\n> quote`).
+  if (text.trimStart().startsWith("/")) {
+    let end = text.length;
+    const trailingQuotes: string[] = [];
+    while (end > 0) {
+      const sep = text.lastIndexOf("\n\n", end - 1);
+      if (sep <= 0) break;
+      const candidate = text.slice(sep + 2, end);
+      const unquoted = unquoteBlock(candidate);
+      if (unquoted === null || !text.slice(0, sep).trim()) break;
+      trailingQuotes.unshift(unquoted);
+      end = sep;
+    }
+    if (trailingQuotes.length > 0) {
+      const body = text.slice(0, end);
+      const adjusted = references.map((ref) =>
+        !ref.attachmentKind && ref.inlineOffset !== undefined
+          ? { ...ref, inlineOffset: Math.min(ref.inlineOffset, body.length) }
+          : ref,
+      );
+      return { text: body, quotes: trailingQuotes, references: adjusted };
+    }
+  }
+
+  return { text, quotes: [], references };
 }
 
 export function annotationRange(

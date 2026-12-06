@@ -18,3 +18,10 @@ export const attachmentLabels: Record<AttachmentKind, string> = {
   file: "文件",
   text: "粘贴文本",
 };
+
+export function sessionReferencePath(
+  hostId: string,
+  sessionId: string,
+): string {
+  return `session://${hostId}/${sessionId}`;
+}

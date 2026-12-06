@@ -167,6 +167,11 @@ async fn connect_host(
         })
         .await
         .map_err(|e| e.to_string())?;
+    let host_label = if host.ssh.is_none() && host.name.trim().is_empty() {
+        "本机".to_owned()
+    } else {
+        host.name.clone()
+    };
     state
         .host_targets
         .lock()
@@ -179,6 +184,15 @@ async fn connect_host(
         .lock()
         .await
         .insert(host.id.clone(), client.clone());
+    let _ = client
+        .lock()
+        .await
+        .enable_peer_bridge(
+            host.id.clone(),
+            host_label,
+            peer_handler_for_host(app.clone(), host.id.clone()),
+        )
+        .await;
     if host.ssh.is_none() {
         let app = app.clone();
         let host = host.clone();
@@ -411,17 +425,265 @@ async fn local_client(
     app: &tauri::AppHandle,
     state: &Connections,
 ) -> Result<Arc<Mutex<Client>>, String> {
-    if let Some(client) = state.clients.lock().await.get("local").cloned() {
+    let existing = state.clients.lock().await.get("local").cloned();
+    if let Some(client) = existing {
         return Ok(client);
     }
-    let client = Arc::new(Mutex::new(connect_local(app).await?));
-    Ok(state
-        .clients
-        .lock()
-        .await
-        .entry("local".into())
-        .or_insert(client)
-        .clone())
+    let raw = connect_local(app).await?;
+    let server_id = raw.server_id().to_owned();
+    let candidate = Arc::new(Mutex::new(raw));
+    let (client, inserted_new) = {
+        let mut clients = state.clients.lock().await;
+        if let Some(existing) = clients.get("local").cloned() {
+            (existing, false)
+        } else {
+            clients.insert("local".into(), candidate.clone());
+            (candidate, true)
+        }
+    };
+    if inserted_new {
+        state
+            .server_ids
+            .lock()
+            .await
+            .insert("local".into(), server_id);
+        let _ = client
+            .lock()
+            .await
+            .enable_peer_bridge(
+                "local".into(),
+                "本机".into(),
+                peer_handler_for_host(app.clone(), "local".into()),
+            )
+            .await;
+    }
+    Ok(client)
+}
+
+fn peer_query_selector(query: &latte_work_protocol::peer::Query) -> (Option<&str>, bool, bool) {
+    use latte_work_protocol::peer::Query;
+    match query {
+        Query::Hosts => (None, false, true),
+        Query::List { host_id, .. } | Query::Search { host_id, .. } => {
+            let single = host_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("all") && *s != "*");
+            (single, false, false)
+        }
+        Query::Overview { host_id, .. }
+        | Query::Turn { host_id, .. }
+        | Query::Snapshot { host_id, .. }
+        | Query::Status { host_id, .. } => (Some(host_id.as_str()), false, false),
+        Query::DeliverNotice { host_id, .. }
+        | Query::DeliverMessage { host_id, .. }
+        | Query::Watch { host_id, .. } => (Some(host_id.as_str()), true, false),
+    }
+}
+
+fn selector_matches_host(selector: &str, origin: &str, host_id: &str, host_name: &str) -> bool {
+    let trimmed = selector.trim();
+    let effective = if trimmed.eq_ignore_ascii_case("self") {
+        origin
+    } else if trimmed.eq_ignore_ascii_case("local") || trimmed == "本机" {
+        "local"
+    } else {
+        trimmed
+    };
+    host_id == effective || host_name.eq_ignore_ascii_case(effective)
+}
+
+fn peer_handler_for_host(
+    app: tauri::AppHandle,
+    origin_host_id: String,
+) -> latte_work_client::PeerHandler {
+    Arc::new(move |envelope| {
+        let app = app.clone();
+        let origin = origin_host_id.clone();
+        Box::pin(async move {
+            let latte_work_client::PeerRequestEnvelope {
+                query,
+                start_deadline,
+            } = envelope;
+            let state = app.state::<Connections>();
+            if state.quitting.load(Ordering::SeqCst) {
+                return latte_work_protocol::peer::QueryResult::Error {
+                    code: "app_quitting".into(),
+                    message: "桌面端正在退出".into(),
+                };
+            }
+            let (target_selector, is_mutation, hosts_only) = peer_query_selector(&query);
+            let mut descriptors = Vec::new();
+            let local_name = state
+                .host_targets
+                .lock()
+                .await
+                .get("local")
+                .map(|h| h.name.trim().to_owned())
+                .filter(|name| !name.is_empty())
+                .unwrap_or_else(|| "本机".to_owned());
+            let need_local = !hosts_only
+                && target_selector
+                    .is_none_or(|sel| selector_matches_host(sel, &origin, "local", &local_name));
+            let local_primary = state.clients.lock().await.get("local").cloned();
+            let local_lane = if hosts_only {
+                local_primary
+            } else if need_local {
+                match local_primary {
+                    Some(primary) if is_mutation => {
+                        if tokio::time::Instant::now() >= start_deadline {
+                            return latte_work_protocol::peer::QueryResult::Error {
+                                code: "peer_timeout".into(),
+                                message: "目标主机连接准备超时，请求未发送；请稍后重试".into(),
+                            };
+                        }
+                        match tokio::time::timeout_at(
+                            start_deadline,
+                            request_client(
+                                &app,
+                                &state,
+                                "local",
+                                primary,
+                                request_channels::Lane::Peer,
+                            ),
+                        )
+                        .await
+                        {
+                            Ok(Ok(lane)) => Some(lane),
+                            Ok(Err(_)) => None,
+                            Err(_) => {
+                                return latte_work_protocol::peer::QueryResult::Error {
+                                    code: "peer_timeout".into(),
+                                    message: "目标主机连接准备超时，请求未发送；请稍后重试".into(),
+                                };
+                            }
+                        }
+                    }
+                    Some(primary) => {
+                        request_client(&app, &state, "local", primary, request_channels::Lane::Peer)
+                            .await
+                            .ok()
+                    }
+                    None => None,
+                }
+            } else {
+                None
+            };
+            let app_local = app.clone();
+            descriptors.push(latte_work_client::peer_router::PeerHostDescriptor {
+                host_id: "local".into(),
+                host_name: local_name,
+                client: local_lane,
+                launch_config: Some(Arc::new(move |agent| {
+                    let app = app_local.clone();
+                    Box::pin(async move {
+                        providers::with_store(app, move |store| {
+                            store.launch_for_host("local", &agent)
+                        })
+                        .await
+                    })
+                })),
+            });
+            let mut known: std::collections::BTreeMap<String, String> =
+                std::collections::BTreeMap::new();
+            if let Ok(saved) = load_hosts(app.clone()) {
+                for host in saved {
+                    if host.id != "local" {
+                        known.insert(host.id, host.name);
+                    }
+                }
+            }
+            for (id, host) in state.host_targets.lock().await.iter() {
+                if id != "local" {
+                    known.insert(id.clone(), host.name.clone());
+                }
+            }
+            for (host_id, host_name) in known {
+                let effective_name = if host_name.trim().is_empty() {
+                    "SSH 主机".to_owned()
+                } else {
+                    host_name
+                };
+                let need_this_host = !hosts_only
+                    && target_selector.is_none_or(|sel| {
+                        selector_matches_host(sel, &origin, &host_id, &effective_name)
+                    });
+                let primary = state.clients.lock().await.get(&host_id).cloned();
+                let lane = if hosts_only {
+                    primary
+                } else if need_this_host {
+                    match primary {
+                        Some(primary) if is_mutation => {
+                            if tokio::time::Instant::now() >= start_deadline {
+                                return latte_work_protocol::peer::QueryResult::Error {
+                                    code: "peer_timeout".into(),
+                                    message: "目标主机连接准备超时，请求未发送；请稍后重试".into(),
+                                };
+                            }
+                            match tokio::time::timeout_at(
+                                start_deadline,
+                                request_client(
+                                    &app,
+                                    &state,
+                                    &host_id,
+                                    primary,
+                                    request_channels::Lane::Peer,
+                                ),
+                            )
+                            .await
+                            {
+                                Ok(Ok(lane)) => Some(lane),
+                                Ok(Err(_)) => None,
+                                Err(_) => {
+                                    return latte_work_protocol::peer::QueryResult::Error {
+                                        code: "peer_timeout".into(),
+                                        message: "目标主机连接准备超时，请求未发送；请稍后重试"
+                                            .into(),
+                                    };
+                                }
+                            }
+                        }
+                        Some(primary) => request_client(
+                            &app,
+                            &state,
+                            &host_id,
+                            primary,
+                            request_channels::Lane::Peer,
+                        )
+                        .await
+                        .ok(),
+                        None => None,
+                    }
+                } else {
+                    None
+                };
+                let app_remote = app.clone();
+                let provider_host = host_id.clone();
+                descriptors.push(latte_work_client::peer_router::PeerHostDescriptor {
+                    host_id,
+                    host_name: effective_name,
+                    client: lane,
+                    launch_config: Some(Arc::new(move |agent| {
+                        let app = app_remote.clone();
+                        let provider_host = provider_host.clone();
+                        Box::pin(async move {
+                            providers::with_store(app, move |store| {
+                                store.launch_for_host(&provider_host, &agent)
+                            })
+                            .await
+                        })
+                    })),
+                });
+            }
+            latte_work_client::peer_router::execute_query_with_deadline(
+                &origin,
+                descriptors,
+                query,
+                start_deadline,
+            )
+            .await
+        })
+    })
 }
 async fn claim_resource(
     state: &Connections,
@@ -482,13 +744,17 @@ async fn request_client(
     };
     let expected = state.server_ids.lock().await.get(host_id).cloned();
     let client = channels
-        .client(lane, || async {
-            let client = reconnect_for_cleanup(app, state, host_id).await?;
-            if expected.as_deref() != Some(client.server_id()) {
-                return Err("HOST_CONNECTION_LOST:后台实例已变化，请重新连接".to_owned());
-            }
-            Ok(client)
-        })
+        .client_checked(
+            lane,
+            |c| !c.is_broken(),
+            || async {
+                let client = reconnect_for_cleanup(app, state, host_id).await?;
+                if expected.as_deref() != Some(client.server_id()) {
+                    return Err("HOST_CONNECTION_LOST:后台实例已变化，请重新连接".to_owned());
+                }
+                Ok(client)
+            },
+        )
         .await?;
     if !state
         .clients
@@ -547,6 +813,14 @@ async fn host_request(
             | Request::ModelsForProvider { .. }
     ) {
         return Err("Provider 配置由 App 管理，请使用 App 设置入口".into());
+    }
+    if matches!(
+        request,
+        Request::DeliverPeerSessionNotice { .. }
+            | Request::DeliverPeerSessionMessage { .. }
+            | Request::WatchPeerSession { .. }
+    ) {
+        return Err("此内部请求仅限后台服务桥接调用".into());
     }
     let client = state
         .clients

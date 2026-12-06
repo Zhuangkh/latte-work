@@ -20,9 +20,12 @@ pub fn references(text: &str) -> Vec<TaskSource> {
     refs.iter()
         .take(20)
         .filter_map(|r| {
-            let path = r["path"]
-                .as_str()
-                .filter(|p| !p.is_empty() && p.len() <= 4096 && !p.contains('\0'))?;
+            let path = r["path"].as_str().filter(|p| {
+                !p.is_empty()
+                    && p.len() <= 4096
+                    && !p.contains('\0')
+                    && !p.starts_with("session://")
+            })?;
             let kind = match r["type"].as_str()? {
                 "file" => SourceKind::File,
                 "directory" => SourceKind::Directory,

@@ -90,6 +90,128 @@ export type Session = {
 };
 export type RecentCursor = { updated_at: number; id: string };
 export type RecentSession = { session: Session; updated_at: number };
+export type PeerHostInfo = {
+  host_id: string;
+  host_name: string;
+  connected: boolean;
+  is_self: boolean;
+};
+export type SessionSummaryItem = {
+  host_id: string;
+  host_name: string;
+  project_id: string;
+  project_name: string;
+  project_path: string;
+  session_id: string;
+  title: string;
+  agent: string;
+  status: Status;
+  updated_at: number;
+  created_at: number;
+  archived: boolean;
+};
+export type SessionTurnDigest = {
+  turn_index: number;
+  request_id: string;
+  at: number;
+  user_text: string;
+  assistant_text: string;
+  tool_count: number;
+  changed_files: number;
+  subagent_count: number;
+  status?: Status;
+};
+export type SessionToolDigest = {
+  id: string;
+  name: string;
+  input_summary: string;
+  output_summary?: string;
+  is_error: boolean;
+};
+export type SessionOverview = {
+  meta: SessionSummaryItem;
+  total_turns: number;
+  turns: Array<SessionTurnDigest>;
+  subagents: Array<Subagent>;
+  cached_fallback: boolean;
+  snapshot_at?: number;
+};
+export type SessionTurnDetail = {
+  meta: SessionSummaryItem;
+  turn_index: number;
+  total_turns: number;
+  request_id: string;
+  at: number;
+  user_text: string;
+  assistant_text: string;
+  tools: Array<SessionToolDigest>;
+  changed_files: Array<TaskChange>;
+  subagents: Array<Subagent>;
+  status?: Status;
+  cached_fallback: boolean;
+  snapshot_at?: number;
+};
+export type SessionSearchHit = {
+  meta: SessionSummaryItem;
+  turn_index?: number;
+  match_kind: string;
+  snippet: string;
+  cached_fallback: boolean;
+};
+export type CachedSessionSnapshot = {
+  meta: SessionSummaryItem;
+  turns: Array<SessionTurnDetail>;
+  subagents: Array<Subagent>;
+  captured_at: number;
+};
+export type SessionLiveStatus = {
+  meta: SessionSummaryItem;
+  agent_session_open: boolean;
+  agent_session_busy: boolean;
+  phase?: ExecutionPhase;
+  queued_messages: number;
+  queue_paused: boolean;
+  queue_pause_reason?: string;
+  pending_approval: boolean;
+  pending_question: boolean;
+  active_subagents: number;
+  active_background_tasks: number;
+  total_turns: number;
+  last_assistant_text?: string;
+  status_message?: string;
+};
+export type PeerSessionCaller = {
+  host_id: string;
+  host_name: string;
+  session_id: string;
+  title: string;
+  hop: number;
+};
+export type PeerDeliveryKind =
+  "started" | "queued" | "notice" | "downgraded_to_notice";
+export type SessionSendOutcome = {
+  target_host_id: string;
+  target_session_id: string;
+  target_title: string;
+  request_id?: string;
+  delivery: PeerDeliveryKind;
+  hop: number;
+  message: string;
+};
+export type PeerWatchMode = "notice" | "wake";
+export type SessionWatchOutcome = {
+  watcher_id: string;
+  target_host_id: string;
+  target_session_id: string;
+  target_title: string;
+  mode: PeerWatchMode;
+  already_settled: boolean;
+  settled_status?: Status;
+  queued_messages?: number;
+  queue_paused?: boolean;
+  queue_pause_reason?: string;
+  summary?: string;
+};
 export type ExecutionPhase = "waiting" | "thinking" | "replying";
 export type ContextUsage = {
   model: string;
@@ -515,6 +637,65 @@ export type Request =
   | { method: "pinned_sessions" }
   | { method: "recent_sessions"; before: RecentCursor | null }
   | {
+      method: "local_session_catalog";
+      query: string | null;
+      limit: number | null;
+      include_archived: boolean;
+      session_ids?: Array<string>;
+    }
+  | {
+      method: "local_session_overview";
+      session_id: string;
+      turn_offset: number | null;
+      turn_limit: number | null;
+    }
+  | {
+      method: "local_session_turn_detail";
+      session_id: string;
+      turn_index: number;
+    }
+  | {
+      method: "local_session_search";
+      query: string;
+      session_id: string | null;
+      session_ids?: Array<string>;
+      limit: number | null;
+    }
+  | { method: "local_session_snapshot"; session_id: string }
+  | {
+      method: "stage_peer_session_snapshots";
+      snapshots: Array<CachedSessionSnapshot>;
+    }
+  | { method: "local_session_live_status"; session_id: string }
+  | {
+      method: "deliver_peer_session_notice";
+      session_id: string;
+      caller: PeerSessionCaller;
+      text: string;
+      notice_id?: string;
+      start_budget_ms?: bigint;
+      sent_offset_ms?: bigint;
+    }
+  | {
+      method: "deliver_peer_session_message";
+      session_id: string;
+      request_id: string;
+      caller: PeerSessionCaller;
+      text: string;
+      provider?: TurnProvider;
+      start_budget_ms?: bigint;
+      sent_offset_ms?: bigint;
+    }
+  | {
+      method: "watch_peer_session";
+      session_id: string;
+      caller: PeerSessionCaller;
+      mode: PeerWatchMode;
+      note?: string;
+      start_budget_ms?: bigint;
+      sent_offset_ms?: bigint;
+    }
+  | {
       method: "rename_session";
       session_id: string;
       title: string;
@@ -769,6 +950,22 @@ export type Response =
       sessions: Array<RecentSession>;
       next: RecentCursor | null;
     }
+  | {
+      kind: "session_catalog";
+      sessions: Array<SessionSummaryItem>;
+      warnings: Array<string>;
+    }
+  | { kind: "session_overview"; overview: SessionOverview }
+  | { kind: "session_turn_detail"; turn: SessionTurnDetail }
+  | {
+      kind: "session_search";
+      hits: Array<SessionSearchHit>;
+      warnings: Array<string>;
+    }
+  | { kind: "session_snapshot"; snapshot: CachedSessionSnapshot }
+  | { kind: "session_live_status"; status: SessionLiveStatus }
+  | { kind: "peer_session_delivered"; outcome: SessionSendOutcome }
+  | { kind: "peer_session_watched"; outcome: SessionWatchOutcome }
   | { kind: "side_chat_history"; sessions: Array<Session>; next: string | null }
   | {
       kind: "project_agent_sessions";
@@ -896,6 +1093,7 @@ export type Response =
       side_chat_controls: boolean;
       claude_side_chat: boolean;
       side_chat_inherit_permission: boolean;
+      peer_sessions: boolean;
     }
   | { kind: "projects"; projects: Array<Project> }
   | { kind: "project"; project: Project }

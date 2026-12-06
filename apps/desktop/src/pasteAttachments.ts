@@ -1,19 +1,36 @@
 import { invoke } from "@tauri-apps/api/core";
 import { native } from "./api";
-import type { FileEntry, Request, Response } from "./protocol";
-import { attachmentKind, type AttachmentKind } from "./attachmentKinds";
+import type { FileEntry, Request, Response, Status } from "./protocol";
+import {
+  attachmentKind,
+  sessionReferencePath,
+  type AttachmentKind,
+} from "./attachmentKinds";
 export {
   attachmentKind,
   attachmentLabels,
+  sessionReferencePath,
   type AttachmentKind,
 } from "./attachmentKinds";
+
+export interface SessionReferenceMeta {
+  hostId: string;
+  hostName: string;
+  projectId: string;
+  projectName?: string;
+  projectPath?: string;
+  sessionId: string;
+  status?: Status;
+}
 
 export interface ComposerReference extends FileEntry {
   attachmentKind?: AttachmentKind;
   mimeType?: string;
   size?: number;
-  /** Draft-only caret position for a path reference in the composer text. */
+  /** Draft-only caret position for a path or session reference in the composer text. */
   inlineOffset?: number;
+  /** Present when this `@` reference targets a local or cross-host conversation. */
+  sessionRef?: SessionReferenceMeta;
 }
 export const MAX_PASTE_FILE = 64 * 1024 * 1024;
 export function isLongPaste(text: string) {

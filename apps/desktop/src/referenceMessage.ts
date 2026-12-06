@@ -1,5 +1,9 @@
-import type { ComposerReference } from "./pasteAttachments";
-import { attachmentKind } from "./attachmentKinds";
+import type {
+  ComposerReference,
+  SessionReferenceMeta,
+} from "./pasteAttachments";
+import type { Status } from "./protocol";
+import { attachmentKind, sessionReferencePath } from "./attachmentKinds";
 
 export const referenceMarker =
   "\n\n引用（相对项目；绝对路径在当前主机，按现有权限读取）：\n";
@@ -73,6 +77,33 @@ function trimPreservingInlineOffsets(
   };
 }
 
+function encodeSessionReferenceUri(s: SessionReferenceMeta): string {
+  const params = new URLSearchParams();
+  if (s.hostName) params.set("h", s.hostName.slice(0, 128));
+  if (s.projectId) params.set("p", s.projectId.slice(0, 128));
+  if (s.projectName) params.set("pn", s.projectName.slice(0, 256));
+  if (s.projectPath) params.set("pp", s.projectPath.slice(0, 1024));
+  if (s.status) params.set("st", s.status);
+  params.set("cli", `latte-continue show ${s.hostId}/${s.sessionId}`);
+  const qs = params.toString();
+  return `${sessionReferencePath(s.hostId, s.sessionId)}${qs ? `?${qs}` : ""}`;
+}
+
+function nonEmptyStr(value: unknown, maxLen: number): string | undefined {
+  return typeof value === "string" && value.length > 0 && value.length <= maxLen
+    ? value
+    : undefined;
+}
+
+function decodePart(raw: string | undefined): string {
+  if (!raw) return "";
+  try {
+    return decodeURIComponent(raw);
+  } catch {
+    return raw;
+  }
+}
+
 /** The same bounded manifest is sent to the Agent and persisted with the request. */
 export function referencePrompt(text: string, references: ComposerReference[]) {
   if (!references.length) return text.trim();
@@ -80,7 +111,10 @@ export function referencePrompt(text: string, references: ComposerReference[]) {
     text,
     references,
   );
-  const body = trimmed || "请查看所附文件。";
+  const hasFiles = references.some((entry) => !entry.sessionRef);
+  const body =
+    trimmed ||
+    (hasFiles ? "请查看所附文件。" : "请结合所引用的对话上下文处理。");
   return `${body}${referenceMarker}${JSON.stringify(
     references.map((entry) => {
       const inlineOffset =
@@ -89,6 +123,16 @@ export function referencePrompt(text: string, references: ComposerReference[]) {
         Number.isFinite(entry.inlineOffset)
           ? adjustOffset(entry.inlineOffset)
           : undefined;
+      if (entry.sessionRef) {
+        // Use the v1-compatible `type: "file"` + `session://` URI envelope so
+        // even unupgraded Continue clients hide the manifest and render a chip.
+        return {
+          path: encodeSessionReferenceUri(entry.sessionRef),
+          type: "file",
+          name: entry.name || "对话引用",
+          ...(inlineOffset !== undefined ? { offset: inlineOffset } : {}),
+        };
+      }
       return {
         path: entry.path,
         type: entry.directory ? "directory" : "file",
@@ -126,46 +170,161 @@ export function referenceMessage(text: string): {
       return original;
     const bodyText = text.slice(0, marker.index);
     const references: ComposerReference[] = [];
+    const validStatuses = new Set<Status>([
+      "ready",
+      "running",
+      "waiting",
+      "completed",
+      "failed",
+      "stopped",
+      "unknown",
+    ]);
     for (const entry of entries) {
+      if (!entry || typeof entry !== "object" || Array.isArray(entry)) {
+        return original;
+      }
+      const record = entry as Record<string, unknown>;
+      const offsetOk =
+        record.offset === undefined ||
+        (typeof record.offset === "number" &&
+          Number.isSafeInteger(record.offset) &&
+          record.offset >= 0 &&
+          record.offset <= 131072);
+      if (!offsetOk) return original;
+
+      const isSessionEntry =
+        record.type === "session" ||
+        (typeof record.path === "string" &&
+          record.path.startsWith("session://") &&
+          record.type === "file");
+
+      if (isSessionEntry) {
+        const allowedKeys = new Set([
+          "path",
+          "type",
+          "name",
+          "host_id",
+          "host_name",
+          "project_id",
+          "project_name",
+          "project_path",
+          "session_id",
+          "status",
+          "cli",
+          "offset",
+        ]);
+        if (
+          Object.keys(record).some((key) => !allowedKeys.has(key)) ||
+          typeof record.path !== "string" ||
+          !record.path.startsWith("session://") ||
+          record.path.length > 4096 ||
+          record.path.includes("\0")
+        ) {
+          return original;
+        }
+        const withoutScheme = record.path.slice("session://".length);
+        const qIndex = withoutScheme.indexOf("?");
+        const pathPart =
+          qIndex >= 0 ? withoutScheme.slice(0, qIndex) : withoutScheme;
+        const queryPart = qIndex >= 0 ? withoutScheme.slice(qIndex + 1) : "";
+        const slashIdx = pathPart.indexOf("/");
+        const pathHost =
+          slashIdx >= 0 ? decodePart(pathPart.slice(0, slashIdx)) : "";
+        const pathSession =
+          slashIdx >= 0 ? decodePart(pathPart.slice(slashIdx + 1)) : "";
+        const params = new URLSearchParams(queryPart);
+
+        const hostId =
+          nonEmptyStr(record.host_id, 128) ?? nonEmptyStr(pathHost, 128);
+        const sessionId =
+          nonEmptyStr(record.session_id, 128) ?? nonEmptyStr(pathSession, 128);
+        const name = nonEmptyStr(record.name, 256);
+        const rawStatus =
+          nonEmptyStr(record.status, 32) ?? nonEmptyStr(params.get("st"), 32);
+        if (
+          !hostId ||
+          !sessionId ||
+          !name ||
+          (record.status !== undefined &&
+            (typeof record.status !== "string" ||
+              !validStatuses.has(record.status as Status)))
+        ) {
+          return original;
+        }
+        const hostName =
+          nonEmptyStr(record.host_name, 128) ??
+          nonEmptyStr(params.get("h"), 128) ??
+          (hostId === "local" ? "本机" : hostId);
+        const projectId =
+          nonEmptyStr(record.project_id, 128) ??
+          nonEmptyStr(params.get("p"), 128) ??
+          "";
+        const projectName =
+          nonEmptyStr(record.project_name, 256) ??
+          nonEmptyStr(params.get("pn"), 256);
+        const projectPath =
+          nonEmptyStr(record.project_path, 4096) ??
+          nonEmptyStr(params.get("pp"), 4096);
+        const status =
+          rawStatus && validStatuses.has(rawStatus as Status)
+            ? (rawStatus as Status)
+            : undefined;
+
+        const sessionRef: SessionReferenceMeta = {
+          hostId,
+          hostName,
+          projectId,
+          sessionId,
+          ...(projectName ? { projectName } : {}),
+          ...(projectPath ? { projectPath } : {}),
+          ...(status ? { status } : {}),
+        };
+        references.push({
+          path: sessionReferencePath(sessionRef.hostId, sessionRef.sessionId),
+          name,
+          directory: false,
+          sessionRef,
+          ...(typeof record.offset === "number"
+            ? { inlineOffset: Math.min(record.offset, bodyText.length) }
+            : {}),
+        });
+        continue;
+      }
+
       if (
-        !entry ||
-        typeof entry !== "object" ||
-        Array.isArray(entry) ||
-        Object.keys(entry).some(
+        Object.keys(record).some(
           (key) =>
             !["path", "type", "name", "kind", "mime_type", "offset"].includes(
               key,
             ),
         ) ||
-        typeof entry.path !== "string" ||
-        !entry.path ||
-        entry.path.length > 4096 ||
-        entry.path.includes("\0") ||
-        !["file", "directory"].includes(entry.type) ||
-        (entry.kind !== undefined &&
-          !["image", "video", "file", "text"].includes(entry.kind)) ||
-        (entry.name !== undefined &&
-          (typeof entry.name !== "string" ||
-            !entry.name ||
-            entry.name.length > 256)) ||
-        (entry.mime_type !== undefined &&
-          (typeof entry.mime_type !== "string" ||
-            entry.mime_type.length > 128)) ||
-        (entry.offset !== undefined &&
-          (typeof entry.offset !== "number" ||
-            !Number.isSafeInteger(entry.offset) ||
-            entry.offset < 0 ||
-            entry.offset > 131072))
+        typeof record.path !== "string" ||
+        !record.path ||
+        record.path.length > 4096 ||
+        record.path.includes("\0") ||
+        !["file", "directory"].includes(String(record.type)) ||
+        (record.kind !== undefined &&
+          !["image", "video", "file", "text"].includes(String(record.kind))) ||
+        (record.name !== undefined &&
+          (typeof record.name !== "string" ||
+            !record.name ||
+            record.name.length > 256)) ||
+        (record.mime_type !== undefined &&
+          (typeof record.mime_type !== "string" ||
+            record.mime_type.length > 128))
       )
         return original;
       references.push({
-        path: entry.path,
-        name: entry.name ?? entry.path.split("/").at(-1) ?? entry.path,
-        directory: entry.type === "directory",
-        attachmentKind: entry.kind,
-        mimeType: entry.mime_type,
-        ...(entry.offset !== undefined
-          ? { inlineOffset: Math.min(entry.offset, bodyText.length) }
+        path: record.path,
+        name:
+          (record.name as string | undefined) ??
+          record.path.split("/").at(-1) ??
+          record.path,
+        directory: record.type === "directory",
+        attachmentKind: record.kind as ComposerReference["attachmentKind"],
+        mimeType: record.mime_type as string | undefined,
+        ...(typeof record.offset === "number"
+          ? { inlineOffset: Math.min(record.offset, bodyText.length) }
           : {}),
       });
     }

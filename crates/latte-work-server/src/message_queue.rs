@@ -136,6 +136,15 @@ impl Store {
         turn: &SendTurn,
         promote_unconfirmed_close: bool,
     ) -> Result<()> {
+        self.enqueue_and_promote_checked(id, turn, promote_unconfirmed_close, &|| Ok(()))
+    }
+    pub fn enqueue_and_promote_checked(
+        &self,
+        id: &str,
+        turn: &SendTurn,
+        promote_unconfirmed_close: bool,
+        pre_commit_check: &dyn Fn() -> Result<()>,
+    ) -> Result<()> {
         if turn.text.trim().is_empty()
             || turn.text.len() > 128 * 1024
             || turn.request_id.is_empty()
@@ -190,6 +199,7 @@ impl Store {
         if promote_unconfirmed_close {
             Self::promote_unconfirmed_close_in_tx(&tx, id)?;
         }
+        pre_commit_check()?;
         tx.commit()?;
         Ok(())
     }

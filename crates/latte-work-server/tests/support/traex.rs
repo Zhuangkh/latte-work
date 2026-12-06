@@ -1546,19 +1546,24 @@ async fn traex_platform_instructions_preserve_native_text_on_start_resume_and_di
         assert!(instructions.starts_with("FIXTURE_NATIVE_DEVELOPER_INSTRUCTIONS\n\nContinue"));
         assert!(!instructions.contains("description:"));
     }
-    assert!(matches!(
-        ask(
-            &mut client,
-            Request::SetSkillState {
-                project_id: None,
-                id: "platform:latte-work-context".into(),
-                state: SkillState::Disabled,
-                expected_state: SkillState::Enabled
-            }
-        )
-        .await,
-        Response::Skills { .. }
-    ));
+    for platform_id in [
+        "platform:latte-work-context",
+        "platform:latte-continue-sessions",
+    ] {
+        assert!(matches!(
+            ask(
+                &mut client,
+                Request::SetSkillState {
+                    project_id: None,
+                    id: platform_id.into(),
+                    state: SkillState::Disabled,
+                    expected_state: SkillState::Enabled
+                }
+            )
+            .await,
+            Response::Skills { .. }
+        ));
+    }
     send(&mut client, &id, "disabled", "disabled").await;
     until(&mut client, &id, Status::Completed).await;
     let last: serde_json::Value = serde_json::from_str(

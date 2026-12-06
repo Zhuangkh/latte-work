@@ -32,12 +32,18 @@ import {
   Folder,
   FolderOpen,
   Globe,
+  MessageCircle,
   Save,
 } from "lucide-react";
 import { invoke } from "@tauri-apps/api/core";
 import { message } from "./api";
 import { hasRichComposerMarkdown } from "./composerMarkdown";
 import type { ComposerReference } from "./pasteAttachments";
+import {
+  SessionChipTooltip,
+  sessionHostBadgeLabel,
+  useSessionMentions,
+} from "./SessionMentions";
 import {
   classifyInlineCode,
   classifyLinkHref,
@@ -749,11 +755,96 @@ function UserCodeBlock({ children }: { children?: ReactNode }) {
 
 export function UserInlineReferenceChip({
   reference,
+  currentHostId = "local",
 }: {
   reference: ComposerReference;
+  currentHostId?: string;
 }) {
   const actions = useContext(MessageActionsContext);
+  const sessionMentions = useSessionMentions();
   const [point, setPoint] = useState<{ x: number; y: number } | null>(null);
+  const [hoverOpen, setHoverOpen] = useState(false);
+  const chipRef = useRef<HTMLElement | null>(null);
+  const hoverTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(
+    () => () => {
+      if (hoverTimer.current !== null) clearTimeout(hoverTimer.current);
+    },
+    [],
+  );
+
+  if (reference.sessionRef) {
+    const resolved = sessionMentions
+      ? sessionMentions.resolveSessionMeta(reference.sessionRef)
+      : reference.sessionRef;
+    const badge = sessionHostBadgeLabel(
+      resolved.hostId,
+      resolved.hostName,
+      currentHostId,
+    );
+    const canJump = Boolean(sessionMentions);
+    const startHover = () => {
+      if (hoverTimer.current !== null) clearTimeout(hoverTimer.current);
+      hoverTimer.current = setTimeout(() => setHoverOpen(true), 350);
+    };
+    const endHover = () => {
+      if (hoverTimer.current !== null) clearTimeout(hoverTimer.current);
+      hoverTimer.current = null;
+      setHoverOpen(false);
+    };
+    const sessionContent = (
+      <>
+        <MessageCircle size={13.5} strokeWidth={1.8} aria-hidden="true" />
+        <span className="composer-inline-reference-name">{reference.name}</span>
+        {badge && (
+          <small className="composer-inline-reference-host">{badge}</small>
+        )}
+      </>
+    );
+    return (
+      <>
+        {canJump ? (
+          <button
+            ref={(el) => {
+              chipRef.current = el;
+            }}
+            type="button"
+            className="composer-inline-reference composer-inline-reference--session user-inline-reference"
+            onMouseEnter={startHover}
+            onMouseLeave={endHover}
+            onFocus={startHover}
+            onBlur={endHover}
+            onClick={() => {
+              endHover();
+              void sessionMentions?.openSessionReference(resolved);
+            }}
+          >
+            {sessionContent}
+          </button>
+        ) : (
+          <span
+            ref={(el) => {
+              chipRef.current = el;
+            }}
+            className="composer-inline-reference composer-inline-reference--session user-inline-reference"
+            onMouseEnter={startHover}
+            onMouseLeave={endHover}
+          >
+            {sessionContent}
+          </span>
+        )}
+        {hoverOpen && chipRef.current && (
+          <SessionChipTooltip
+            anchor={chipRef.current}
+            title={reference.name}
+            sessionRef={resolved}
+            canOpen={canJump}
+          />
+        )}
+      </>
+    );
+  }
   const isExternal =
     reference.path.startsWith("/") || reference.path.startsWith("~/");
   const normalizedPath =

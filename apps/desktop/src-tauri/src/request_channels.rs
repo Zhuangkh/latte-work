@@ -9,6 +9,7 @@ pub enum Lane {
     Read,
     Control,
     Metadata,
+    Peer,
 }
 pub fn lane(request: &Request) -> Lane {
     match request {
@@ -18,6 +19,9 @@ pub fn lane(request: &Request) -> Lane {
         | Request::ConfirmAgentClosed { .. }
         | Request::ArchiveSession { archived: true, .. }
         | Request::UpdateProject { .. }
+        | Request::DeliverPeerSessionNotice { .. }
+        | Request::DeliverPeerSessionMessage { .. }
+        | Request::WatchPeerSession { .. }
         | Request::Send { .. }
         | Request::SendQueued { .. }
         | Request::ResumeMessageQueue { .. }
@@ -41,6 +45,13 @@ pub fn lane(request: &Request) -> Lane {
         | Request::Models { .. }
         | Request::ModelsForProvider { .. }
         | Request::ReadFile { .. }
+        | Request::StagePeerSessionSnapshots { .. }
+        | Request::LocalSessionCatalog { .. }
+        | Request::LocalSessionOverview { .. }
+        | Request::LocalSessionTurnDetail { .. }
+        | Request::LocalSessionSearch { .. }
+        | Request::LocalSessionSnapshot { .. }
+        | Request::LocalSessionLiveStatus { .. }
         | Request::SubagentTranscript { .. }
         | Request::Diff { .. }
         | Request::Changes { .. }
@@ -57,29 +68,58 @@ pub fn lane(request: &Request) -> Lane {
 pub struct Channels<C> {
     pub primary: Arc<Mutex<C>>,
     control: OnceCell<Arc<Mutex<C>>>,
-    metadata: OnceCell<Arc<Mutex<C>>>,
+    metadata: Mutex<Option<Arc<Mutex<C>>>>,
+    peer: Mutex<Option<Arc<Mutex<C>>>>,
 }
 impl<C> Channels<C> {
     pub fn new(primary: Arc<Mutex<C>>) -> Self {
         Self {
             primary,
             control: OnceCell::new(),
-            metadata: OnceCell::new(),
+            metadata: Mutex::new(None),
+            peer: Mutex::new(None),
         }
     }
+    #[cfg(test)]
     pub async fn client<F, Fut, E>(&self, lane: Lane, connect: F) -> Result<Arc<Mutex<C>>, E>
     where
         F: FnOnce() -> Fut,
         Fut: Future<Output = Result<C, E>>,
     {
-        let cell = match lane {
+        self.client_checked(lane, |_| true, connect).await
+    }
+    pub async fn client_checked<F, Fut, E, H>(
+        &self,
+        lane: Lane,
+        healthy: H,
+        connect: F,
+    ) -> Result<Arc<Mutex<C>>, E>
+    where
+        F: FnOnce() -> Fut,
+        Fut: Future<Output = Result<C, E>>,
+        H: Fn(&C) -> bool,
+    {
+        let slot = match lane {
             Lane::Read => return Ok(self.primary.clone()),
-            Lane::Control => &self.control,
+            Lane::Control => {
+                return self
+                    .control
+                    .get_or_try_init(|| async { Ok(Arc::new(Mutex::new(connect().await?))) })
+                    .await
+                    .cloned();
+            }
             Lane::Metadata => &self.metadata,
+            Lane::Peer => &self.peer,
         };
-        cell.get_or_try_init(|| async { Ok(Arc::new(Mutex::new(connect().await?))) })
-            .await
-            .cloned()
+        let mut guard = slot.lock().await;
+        if let Some(existing) = guard.as_ref()
+            && healthy(&*existing.lock().await)
+        {
+            return Ok(existing.clone());
+        }
+        let fresh = Arc::new(Mutex::new(connect().await?));
+        *guard = Some(fresh.clone());
+        Ok(fresh)
     }
 }
 #[cfg(test)]
@@ -168,5 +208,53 @@ mod tests {
             .await
             .unwrap();
         assert!(!Arc::ptr_eq(&old, &new));
+    }
+    #[tokio::test]
+    async fn snapshot_staging_uses_metadata_and_peer_lane_self_heals_broken_connections() {
+        assert!(matches!(
+            lane(&Request::StagePeerSessionSnapshots {
+                snapshots: Vec::new(),
+            }),
+            Lane::Metadata
+        ));
+        let channels = Channels::new(Arc::new(Mutex::new((0_u8, false))));
+        let meta = channels
+            .client_checked(
+                Lane::Metadata,
+                |(_, broken)| !*broken,
+                || async { Ok::<_, ()>((1, false)) },
+            )
+            .await
+            .unwrap();
+        let peer_1 = channels
+            .client_checked(
+                Lane::Peer,
+                |(_, broken)| !*broken,
+                || async { Ok::<_, ()>((2, false)) },
+            )
+            .await
+            .unwrap();
+        assert!(!Arc::ptr_eq(&meta, &peer_1));
+        peer_1.lock().await.1 = true;
+        let peer_2 = channels
+            .client_checked(
+                Lane::Peer,
+                |(_, broken)| !*broken,
+                || async { Ok::<_, ()>((3, false)) },
+            )
+            .await
+            .unwrap();
+        assert!(!Arc::ptr_eq(&peer_1, &peer_2));
+        assert!(Arc::ptr_eq(
+            &meta,
+            &channels
+                .client_checked(
+                    Lane::Metadata,
+                    |(_, broken)| !*broken,
+                    || async { Ok::<_, ()>((4, false)) }
+                )
+                .await
+                .unwrap()
+        ));
     }
 }
