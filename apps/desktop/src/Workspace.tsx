@@ -178,7 +178,6 @@ const labels = {
   diff: "变更",
   turnChanges: "本轮变更",
   subagents: "子智能体",
-  subagent: "子智能体",
 };
 const NOOP = () => {};
 /** Maximum number of non-selected non-empty workspace pages kept mounted for quick switching. */
@@ -232,7 +231,6 @@ const icons = {
   artifact: FileText,
   browser: Globe2,
   subagents: Bot,
-  subagent: Bot,
   terminal: TerminalSquare,
   files: Files,
   diff: GitCompareArrows,
@@ -1122,12 +1120,9 @@ const WorkspacePage = memo(function WorkspacePage({
                 ? `${tab.terminal.title} (${badge}) · ${tab.hostName ?? hostName}`
                 : `${tab.terminal.title} · ${tab.hostName ?? hostName}`;
             })()
-          : tab.kind === "subagent"
-            ? (subagents?.tasks.find((task) => task.id === tab.taskId)?.title ??
-              tab.title)
-            : tab.kind === "turnChanges" || tab.kind === "browser"
-              ? tab.title
-              : labels[tab.kind];
+          : tab.kind === "turnChanges" || tab.kind === "browser"
+            ? tab.title
+            : labels[tab.kind];
   return (
     <div
       className={`workspace-page${tabs.length ? "" : " empty"}`}
@@ -1224,7 +1219,7 @@ const WorkspacePage = memo(function WorkspacePage({
               ref={sideMenuTrigger}
               size="sm"
               active={sideMenuOpen}
-              className={`panel-toggle${sideMenuOpen ? " is-active" : ""}`}
+              className="panel-toggle"
               label="侧边聊天操作"
               title="侧边聊天操作"
               aria-haspopup="menu"
@@ -1249,7 +1244,8 @@ const WorkspacePage = memo(function WorkspacePage({
           <button
             ref={dirMenuTrigger}
             type="button"
-            className={`terminal-dir-trigger${dirMenuOpen ? " is-active" : ""}`}
+            className="terminal-dir-trigger"
+            data-active={dirMenuOpen ? "true" : undefined}
             aria-label="切换终端目录"
             aria-haspopup="menu"
             aria-expanded={dirMenuOpen}
@@ -1748,9 +1744,9 @@ const WorkspacePage = memo(function WorkspacePage({
                   connected
                 }
               />
-            ) : tab.kind === "subagents" || tab.kind === "subagent" ? (
+            ) : tab.kind === "subagents" ? (
               <SubagentsPanel
-                taskId={tab.kind === "subagent" ? tab.taskId : undefined}
+                taskId={tab.taskId}
                 hostId={hostId}
                 sessionId={sessionId}
                 projectId={project?.id}

@@ -472,3 +472,32 @@ fn deleting_provider_removes_only_its_bindings_and_persists() {
             .contains(&removed)
     );
 }
+
+#[test]
+fn provider_view_releases_os_lock_immediately_for_subsequent_opens_and_writes() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut initial = ProviderStore::open(directory.path(), None).unwrap();
+    let id = save(&mut initial, draft("Cached"));
+    initial.bind("local", "claude", Some(id.clone())).unwrap();
+    let view = initial.into_view();
+
+    // Holding `ProviderView` in memory must not hold `providers.lock`: another
+    // `ProviderStore::open` in the same process (or another window) succeeds immediately.
+    let mut second = ProviderStore::open(directory.path(), None).unwrap();
+    let second_id = save(&mut second, draft("Second"));
+    drop(second);
+
+    assert_eq!(
+        view.snapshot_for_host("local", "claude")
+            .unwrap()
+            .unwrap()
+            .provider
+            .id,
+        id
+    );
+    let refreshed = crate::ProviderView::open(directory.path(), None).unwrap();
+    let Response::Providers { providers, .. } = refreshed.list() else {
+        panic!()
+    };
+    assert!(providers.iter().any(|p| p.id == second_id));
+}

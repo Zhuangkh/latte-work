@@ -243,11 +243,11 @@ export function BrowserTools({
   }
   return (
     <>
-      <button
+      <IconButton
         ref={trigger}
-        type="button"
-        className="icon-button"
-        aria-label="浏览器菜单"
+        size="sm"
+        active={menu}
+        label="浏览器菜单"
         aria-haspopup="menu"
         aria-expanded={menu}
         disabled={!ready || busy}
@@ -259,8 +259,8 @@ export function BrowserTools({
           }
         }}
       >
-        <MoreHorizontal size={16} />
-      </button>
+        <MoreHorizontal size={15.5} />
+      </IconButton>
       {menu && trigger.current && (
         <BrowserMenu
           trigger={trigger.current}

@@ -220,6 +220,14 @@ export function WorkspaceFiles({
           </Badge>
         )}
         <div className="workspace-file-actions">
+          <IconButton
+            size="sm"
+            label="刷新"
+            disabled={loading}
+            onClick={() => refresh((v) => v + 1)}
+          >
+            <RefreshCw size={15} />
+          </IconButton>
           {isMarkdownFile(file) && (
             <IconButton
               size="sm"
@@ -258,14 +266,6 @@ export function WorkspaceFiles({
             onClick={() => setTreeOpen((value) => !value)}
           >
             <Folders size={15} />
-          </IconButton>
-          <IconButton
-            size="sm"
-            label="刷新"
-            disabled={loading}
-            onClick={() => refresh((v) => v + 1)}
-          >
-            <RefreshCw size={15} />
           </IconButton>
         </div>
       </Subbar>

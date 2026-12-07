@@ -15,7 +15,7 @@ import {
 import { SiteIcon } from "./SiteIcon";
 import { webLink } from "./browserLinks";
 import { isHiddenOrInert, useOverlayLayer } from "./Modal";
-import { Button, Dialog } from "./ui";
+import { Button, Dialog, IconButton } from "./ui";
 import { message } from "./api";
 
 export type SiteInfo = {
@@ -219,19 +219,20 @@ export function BrowserSiteInfo({
     : [];
   return (
     <>
-      <button
+      <IconButton
         ref={trigger}
-        type="button"
-        className="icon-button browser-site-trigger"
+        size="xs"
+        active={open && active}
+        className="browser-site-trigger"
         title="站点信息"
-        aria-label="站点信息"
+        label="站点信息"
         aria-haspopup="dialog"
         aria-expanded={open && active}
         disabled={!ready || !address}
         onClick={() => setOpen((value) => !value)}
       >
-        <SlidersHorizontal size={16} />
-      </button>
+        <SlidersHorizontal size={13.5} />
+      </IconButton>
       {open &&
         active &&
         address &&
@@ -264,15 +265,14 @@ export function BrowserSiteInfo({
                 {page === "main" ? (
                   <SiteIcon url={url} />
                 ) : (
-                  <button
-                    type="button"
-                    className="icon-button"
-                    aria-label="返回站点信息"
+                  <IconButton
+                    size="xs"
+                    label="返回站点信息"
                     disabled={busy}
                     onClick={() => setPage("main")}
                   >
-                    <ArrowLeft size={16} />
-                  </button>
+                    <ArrowLeft size={14} />
+                  </IconButton>
                 )}
                 <strong title={host}>
                   {page === "main"
@@ -281,15 +281,14 @@ export function BrowserSiteInfo({
                       ? "连接详情"
                       : "Cookie 和网站数据"}
                 </strong>
-                <button
-                  type="button"
-                  className="icon-button"
-                  aria-label="关闭站点信息"
+                <IconButton
+                  size="xs"
+                  label="关闭站点信息"
                   disabled={busy}
                   onClick={() => setOpen(false)}
                 >
-                  <X size={16} />
-                </button>
+                  <X size={14} />
+                </IconButton>
               </header>
               {(page !== "main" || info?.title) && (
                 <p

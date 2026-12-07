@@ -101,23 +101,25 @@ export function StatusCenter({
   const rect = trigger.current?.getBoundingClientRect();
   return (
     <>
-      <button
+      <IconButton
         ref={trigger}
-        className="panel-toggle icon-button status-center-trigger"
+        size="sm"
+        active={open}
+        className="panel-toggle status-center-trigger"
         data-level={notices[0]?.level}
-        aria-label={total ? `状态提示（${total}）` : "状态提示"}
+        label={total ? `状态提示（${total}）` : "状态提示"}
         aria-haspopup="dialog"
         aria-expanded={open}
         title={total ? `${total} 条状态提示` : "状态提示"}
         onClick={() => setOpen((value) => !value)}
       >
-        <Bell size={16} />
+        <Bell size={15.5} />
         {total > 0 && (
           <span className="status-center-count" aria-hidden="true">
             {total > 99 ? "99+" : total}
           </span>
         )}
-      </button>
+      </IconButton>
       <span className="visually-hidden" role="status" aria-live="polite">
         {total ? `有 ${total} 条状态提示` : "当前没有状态提示"}
       </span>

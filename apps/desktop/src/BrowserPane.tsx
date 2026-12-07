@@ -17,6 +17,7 @@ import { BrowserTools } from "./BrowserTools";
 import { BrowserSiteInfo, type SiteInfo } from "./BrowserSiteInfo";
 import { rememberSiteIcon } from "./SiteIcon";
 import { browserPreview } from "./browserPreview";
+import { IconButton } from "./ui";
 type BrowserTab = Extract<WorkspaceTab, { kind: "browser" }>;
 export const MAX_RETAINED_BROWSERS = 6;
 export const BROWSER_IDLE_TTL_MS = 2 * 60 * 60 * 1000;
@@ -360,36 +361,33 @@ export function BrowserPane({
           action("navigate", url);
         }}
       >
-        <button
-          type="button"
-          className="icon-button"
-          aria-label="后退"
+        <IconButton
+          size="sm"
+          label="后退"
           title="后退"
           disabled={!ready}
           onClick={() => action("back")}
         >
-          <ArrowLeft size={16} />
-        </button>
-        <button
-          type="button"
-          className="icon-button"
-          aria-label="前进"
+          <ArrowLeft size={15} />
+        </IconButton>
+        <IconButton
+          size="sm"
+          label="前进"
           title="前进"
           disabled={!ready}
           onClick={() => action("forward")}
         >
-          <ArrowRight size={16} />
-        </button>
-        <button
-          type="button"
-          className="icon-button"
-          aria-label="刷新网页"
+          <ArrowRight size={15} />
+        </IconButton>
+        <IconButton
+          size="sm"
+          label="刷新网页"
           title="刷新"
           disabled={!ready || !tab.url}
           onClick={() => action("reload")}
         >
-          <RotateCw size={16} />
-        </button>
+          <RotateCw size={15} />
+        </IconButton>
         <div className="browser-address">
           <BrowserSiteInfo
             key={tab.url}
@@ -407,10 +405,9 @@ export function BrowserPane({
             disabled={!ready}
           />
         </div>
-        <button
-          type="button"
-          className="icon-button"
-          aria-label="在系统浏览器中打开"
+        <IconButton
+          size="sm"
+          label="在系统浏览器中打开"
           title="在系统浏览器中打开"
           disabled={!tab.url}
           onClick={() =>
@@ -419,8 +416,8 @@ export function BrowserPane({
             )
           }
         >
-          <ExternalLink size={16} />
-        </button>
+          <ExternalLink size={15} />
+        </IconButton>
         <BrowserTools
           id={nativeId}
           workspaceId={workspaceId}

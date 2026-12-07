@@ -120,9 +120,7 @@ export default function App() {
     workbench.workspace.tabs.some(
       (tab) =>
         tab.id === workbench.workspace.current &&
-        (tab.kind === "subagents" ||
-          tab.kind === "subagent" ||
-          tab.kind === "taskInfo"),
+        (tab.kind === "subagents" || tab.kind === "taskInfo"),
     );
   const sessionBusy =
     !!session &&

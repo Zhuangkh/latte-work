@@ -151,6 +151,30 @@ interface Props {
 }
 const FOLLOW_THRESHOLD = 90;
 
+function measureWorkingDotsVisible(
+  scrollerEl: HTMLElement | null,
+  statusEl: HTMLElement | null,
+): boolean {
+  if (!statusEl) return false;
+  if (!scrollerEl) return true;
+  const scrollerRect = scrollerEl.getBoundingClientRect();
+  const dotsEl =
+    statusEl.querySelector<HTMLElement>(".working-dots") ?? statusEl;
+  const targetRect = dotsEl.getBoundingClientRect();
+  if (scrollerRect.height > 0 && targetRect.height > 0) {
+    return (
+      targetRect.bottom > scrollerRect.top + 1 &&
+      targetRect.top < scrollerRect.bottom - 1
+    );
+  }
+  const maxScroll = Math.max(
+    0,
+    scrollerEl.scrollHeight - scrollerEl.clientHeight,
+  );
+  if (maxScroll <= 2) return true;
+  return maxScroll - scrollerEl.scrollTop <= 24;
+}
+
 export function Conversation({
   composerPrediction,
   captureQueuedPredictionRetirement,
@@ -357,6 +381,8 @@ export function Conversation({
     connected &&
     (liveSessionState === "opening" || liveSessionState === "restoring");
   const [away, setAway] = useState(false);
+  const workingStatusRef = useRef<HTMLDivElement>(null);
+  const [workingDotsVisible, setWorkingDotsVisible] = useState(true);
   const liveTurnTasks = useMemo(
     () =>
       session
@@ -970,10 +996,61 @@ export function Conversation({
   }
   const instantWelcomeExit = !isBlankNewTask && !exitingFromSend.current;
   const showWelcomeEffect = ambientMotion.enabled && isBlankNewTask;
+  const workingStatusAnimated =
+    Boolean(workingStatus) &&
+    connected &&
+    (session?.status !== "waiting" || stopping);
+  const syncWorkingDotsVisible = useCallback(() => {
+    if (!workingStatusAnimated) {
+      setWorkingDotsVisible(false);
+      return;
+    }
+    setWorkingDotsVisible(
+      measureWorkingDotsVisible(scroller.current, workingStatusRef.current),
+    );
+  }, [workingStatusAnimated]);
+  useLayoutEffect(() => {
+    syncWorkingDotsVisible();
+    const scrollerEl = scroller.current;
+    const statusEl = workingStatusRef.current;
+    if (!scrollerEl || !statusEl || !workingStatusAnimated) return;
+    const intersection =
+      typeof IntersectionObserver === "undefined"
+        ? undefined
+        : new IntersectionObserver(() => syncWorkingDotsVisible(), {
+            root: scrollerEl,
+            threshold: [0, 0.1, 0.5, 1],
+          });
+    intersection?.observe(statusEl);
+    const resize =
+      typeof ResizeObserver === "undefined"
+        ? undefined
+        : new ResizeObserver(() => syncWorkingDotsVisible());
+    resize?.observe(scrollerEl);
+    const messagesEl = scrollerEl.querySelector(".messages");
+    if (messagesEl) resize?.observe(messagesEl);
+    return () => {
+      intersection?.disconnect();
+      resize?.disconnect();
+    };
+  }, [
+    syncWorkingDotsVisible,
+    workingStatusAnimated,
+    workingStatus,
+    events,
+    preparingHistory,
+    pendingApprovals.length,
+    pendingQuestions.length,
+    positionScope,
+  ]);
   const showRunningStream =
     ambientMotion.enabled &&
     Boolean(active) &&
+    connected &&
+    (session?.status !== "waiting" || stopping) &&
+    !workingDotsVisible &&
     !isBlankNewTask &&
+    !preparingHistory &&
     !historyLoading &&
     !settingsOpen &&
     pendingApprovals.length === 0 &&
@@ -1044,6 +1121,7 @@ export function Conversation({
               follow: follow.current,
             });
             setAway(!follow.current);
+            syncWorkingDotsVisible();
             if (
               !follow.current &&
               hasEarlierHistory &&
@@ -1361,10 +1439,9 @@ export function Conversation({
               </ImageGallery>
               {workingStatus && (
                 <WorkingStatus
+                  ref={workingStatusRef}
                   label={workingStatus}
-                  animated={
-                    connected && (session?.status !== "waiting" || stopping)
-                  }
+                  animated={workingStatusAnimated}
                 />
               )}
             </div>
@@ -1376,10 +1453,21 @@ export function Conversation({
             entries={turnEntries}
             scroller={scroller}
             onNavigate={(top) => {
-              follow.current = false;
-              setAway(true);
-              positions.set(positionScope, { top, follow: false });
-              scroller.current?.scrollTo({ top });
+              const el = scroller.current;
+              const maxScroll = el
+                ? Math.max(0, el.scrollHeight - el.clientHeight)
+                : 0;
+              const targetTop = Math.min(Math.max(0, top), maxScroll);
+              const nearTail = maxScroll - targetTop < FOLLOW_THRESHOLD;
+              follow.current = nearTail;
+              setAway(!nearTail);
+              positions.set(positionScope, {
+                top: targetTop,
+                follow: nearTail,
+              });
+              el?.scrollTo({ top: targetTop });
+              syncWorkingDotsVisible();
+              requestAnimationFrame(syncWorkingDotsVisible);
             }}
             hasEarlierHistory={hasEarlierHistory}
             earlierHistoryLoading={earlierHistoryLoading}
@@ -1449,7 +1537,14 @@ export function Conversation({
         <div className="composer-context">
           {session && (
             <>
-              <ComposerTaskTriggers dock={taskDock} />
+              <ComposerTaskTriggers
+                dock={taskDock}
+                mainRunning={
+                  Boolean(workingStatus) &&
+                  connected &&
+                  (session.status !== "waiting" || stopping)
+                }
+              />
               <ComposerTaskDrawer
                 dock={taskDock}
                 onOpenSubagents={openSubagents}
@@ -1480,6 +1575,8 @@ export function Conversation({
                 scroller.current?.scrollTo({
                   top: scroller.current.scrollHeight,
                 });
+                setWorkingDotsVisible(true);
+                requestAnimationFrame(syncWorkingDotsVisible);
               }}
             >
               <ArrowDown size={14} />

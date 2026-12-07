@@ -61,6 +61,14 @@ pub struct ProviderStore {
     config: Config,
     _lock: File,
 }
+
+/// Lock-free in-memory snapshot of validated Provider configuration.
+/// Holds no OS file descriptor or lock, making it safe to cache across read operations.
+/// Intentionally not Debug/Serialize: credentials must never reach the WebView or logs.
+#[derive(Clone)]
+pub struct ProviderView {
+    config: Config,
+}
 fn regular(path: &Path) -> Result<bool> {
     match path.symlink_metadata() {
         Ok(meta) if meta.is_file() => Ok(true),
@@ -102,6 +110,150 @@ fn read_config(path: &Path) -> Result<Config> {
     validate_config(&config)?;
     Ok(config)
 }
+impl Config {
+    fn bindings(&self, host: &str) -> Option<&BTreeMap<String, String>> {
+        if host == "local" {
+            Some(&self.bindings)
+        } else {
+            self.host_bindings.get(host)
+        }
+    }
+    fn catalog<'a>(
+        &self,
+        bindings: impl Iterator<Item = (&'a str, &'a String, &'a String)>,
+    ) -> Response {
+        Response::Providers {
+            providers: self.providers.iter().map(|r| r.metadata.clone()).collect(),
+            bindings: bindings
+                .map(|(host, agent, id)| AgentProviderBinding {
+                    host_id: Some(host.to_owned()),
+                    agent: agent.clone(),
+                    provider_id: id.clone(),
+                    provider_revision: self
+                        .providers
+                        .iter()
+                        .find(|r| &r.metadata.id == id)
+                        .expect("validated binding")
+                        .metadata
+                        .revision
+                        .clone(),
+                })
+                .collect(),
+        }
+    }
+    fn list(&self) -> Response {
+        self.catalog(
+            self.bindings
+                .iter()
+                .map(|(agent, id)| ("local", agent, id))
+                .chain(self.host_bindings.iter().flat_map(|(host, b)| {
+                    b.iter().map(move |(agent, id)| (host.as_str(), agent, id))
+                })),
+        )
+    }
+    fn list_for_host(&self, host: &str) -> Result<Response> {
+        validate_id(host)?;
+        Ok(self.catalog(
+            self.bindings(host)
+                .into_iter()
+                .flat_map(|b| b.iter().map(move |(agent, id)| (host, agent, id))),
+        ))
+    }
+    fn snapshot_for_host(&self, host: &str, agent: &str) -> Result<Option<ProviderSnapshot>> {
+        validate_id(host)?;
+        validate_id(agent)?;
+        self.bindings(host)
+            .and_then(|b| b.get(agent))
+            .map(|id| {
+                let record = self
+                    .providers
+                    .iter()
+                    .find(|r| &r.metadata.id == id)
+                    .context("关联的 Provider 不存在")?;
+                Ok(ProviderSnapshot {
+                    provider: record.metadata.clone(),
+                    credential: record.credential.clone(),
+                })
+            })
+            .transpose()
+    }
+    fn environments_for_host(&self, host: &str) -> Result<BTreeMap<String, AgentEnvironment>> {
+        validate_id(host)?;
+        Ok(self
+            .agent_environments
+            .get(host)
+            .cloned()
+            .unwrap_or_default())
+    }
+    fn launch_for_host(&self, host: &str, agent: &str) -> Result<TurnProvider> {
+        let provider = self.snapshot_for_host(host, agent)?;
+        let environment = self
+            .agent_environments
+            .get(host)
+            .and_then(|agents| agents.get(agent))
+            .cloned()
+            .unwrap_or_default();
+        // Keep existing identities byte-for-byte when no overrides are configured.
+        Ok(if environment.0.is_empty() {
+            provider
+                .map(|p| TurnProvider::Snapshot(Box::new(p)))
+                .unwrap_or(TurnProvider::Cli)
+        } else {
+            TurnProvider::Configured {
+                provider: provider.map(Box::new),
+                environment,
+            }
+        })
+    }
+    fn model_endpoint(&self, draft: ProviderDraft) -> Result<discovery::ModelEndpoint> {
+        let old = draft
+            .id
+            .as_ref()
+            .and_then(|id| self.providers.iter().find(|p| &p.metadata.id == id));
+        let credential = if draft.auth == latte_work_protocol::ProviderAuth::None {
+            String::new()
+        } else if let Some(value) = draft.credential {
+            value
+        } else {
+            let old = old.context("请填写 API Key")?;
+            if old.metadata.base_url.trim_end_matches('/') != draft.base_url.trim_end_matches('/')
+                || old.metadata.auth != draft.auth
+                || old.metadata.protocol != draft.protocol
+            {
+                bail!("地址或协议已更改，请重新填写 API Key 后获取模型");
+            }
+            old.credential.clone()
+        };
+        discovery::ModelEndpoint::new(draft.base_url, draft.protocol, draft.auth, credential)
+    }
+}
+
+impl ProviderView {
+    /// Opens `ProviderStore` under its short-lived OS lock, validates/initializes
+    /// disk state, and immediately releases `providers.lock` before returning.
+    pub fn open(directory: &Path, legacy: Option<&Path>) -> Result<Self> {
+        Ok(ProviderStore::open(directory, legacy)?.into_view())
+    }
+    pub fn list(&self) -> Response {
+        self.config.list()
+    }
+    pub fn list_for_host(&self, host: &str) -> Result<Response> {
+        self.config.list_for_host(host)
+    }
+    pub fn snapshot_for_host(&self, host: &str, agent: &str) -> Result<Option<ProviderSnapshot>> {
+        self.config.snapshot_for_host(host, agent)
+    }
+    pub fn environments_for_host(&self, host: &str) -> Result<BTreeMap<String, AgentEnvironment>> {
+        self.config.environments_for_host(host)
+    }
+    pub fn launch_for_host(&self, host: &str, agent: &str) -> Result<TurnProvider> {
+        self.config.launch_for_host(host, agent)
+    }
+    pub fn model_endpoint(&self, draft: ProviderDraft) -> Result<discovery::ModelEndpoint> {
+        self.config.model_endpoint(draft)
+    }
+}
+
 impl ProviderStore {
     /// Migrate once by reading the legacy file directly, without starting its daemon.
     /// The legacy file is never modified. Invalid configuration fails closed.
@@ -155,89 +307,30 @@ impl ProviderStore {
         }
         Ok(store)
     }
-    fn bindings(&self, host: &str) -> Option<&BTreeMap<String, String>> {
-        if host == "local" {
-            Some(&self.config.bindings)
-        } else {
-            self.config.host_bindings.get(host)
+    /// Drops the exclusive OS file lock immediately and returns a lock-free read view.
+    pub fn into_view(self) -> ProviderView {
+        ProviderView {
+            config: self.config,
         }
     }
-    fn catalog<'a>(
-        &self,
-        bindings: impl Iterator<Item = (&'a str, &'a String, &'a String)>,
-    ) -> Response {
-        Response::Providers {
-            providers: self
-                .config
-                .providers
-                .iter()
-                .map(|r| r.metadata.clone())
-                .collect(),
-            bindings: bindings
-                .map(|(host, agent, id)| AgentProviderBinding {
-                    host_id: Some(host.to_owned()),
-                    agent: agent.clone(),
-                    provider_id: id.clone(),
-                    provider_revision: self
-                        .config
-                        .providers
-                        .iter()
-                        .find(|r| &r.metadata.id == id)
-                        .expect("validated binding")
-                        .metadata
-                        .revision
-                        .clone(),
-                })
-                .collect(),
+    /// Clones a lock-free read view from the store's current validated state.
+    pub fn view(&self) -> ProviderView {
+        ProviderView {
+            config: self.config.clone(),
         }
     }
     /// Includes every association so a Provider in use cannot be offered for deletion.
     pub fn list(&self) -> Response {
-        self.catalog(
-            self.config
-                .bindings
-                .iter()
-                .map(|(agent, id)| ("local", agent, id))
-                .chain(self.config.host_bindings.iter().flat_map(|(host, b)| {
-                    b.iter().map(move |(agent, id)| (host.as_str(), agent, id))
-                })),
-        )
+        self.config.list()
     }
     pub fn list_for_host(&self, host: &str) -> Result<Response> {
-        validate_id(host)?;
-        Ok(self.catalog(
-            self.bindings(host)
-                .into_iter()
-                .flat_map(|b| b.iter().map(move |(agent, id)| (host, agent, id))),
-        ))
+        self.config.list_for_host(host)
     }
     pub fn snapshot_for_host(&self, host: &str, agent: &str) -> Result<Option<ProviderSnapshot>> {
-        validate_id(host)?;
-        validate_id(agent)?;
-        self.bindings(host)
-            .and_then(|b| b.get(agent))
-            .map(|id| {
-                let record = self
-                    .config
-                    .providers
-                    .iter()
-                    .find(|r| &r.metadata.id == id)
-                    .context("关联的 Provider 不存在")?;
-                Ok(ProviderSnapshot {
-                    provider: record.metadata.clone(),
-                    credential: record.credential.clone(),
-                })
-            })
-            .transpose()
+        self.config.snapshot_for_host(host, agent)
     }
     pub fn environments_for_host(&self, host: &str) -> Result<BTreeMap<String, AgentEnvironment>> {
-        validate_id(host)?;
-        Ok(self
-            .config
-            .agent_environments
-            .get(host)
-            .cloned()
-            .unwrap_or_default())
+        self.config.environments_for_host(host)
     }
     pub fn save_environment(
         &mut self,
@@ -266,25 +359,7 @@ impl ProviderStore {
         Ok(environment)
     }
     pub fn launch_for_host(&self, host: &str, agent: &str) -> Result<TurnProvider> {
-        let provider = self.snapshot_for_host(host, agent)?;
-        let environment = self
-            .config
-            .agent_environments
-            .get(host)
-            .and_then(|agents| agents.get(agent))
-            .cloned()
-            .unwrap_or_default();
-        // Keep existing identities byte-for-byte when no overrides are configured.
-        Ok(if environment.0.is_empty() {
-            provider
-                .map(|p| TurnProvider::Snapshot(Box::new(p)))
-                .unwrap_or(TurnProvider::Cli)
-        } else {
-            TurnProvider::Configured {
-                provider: provider.map(Box::new),
-                environment,
-            }
-        })
+        self.config.launch_for_host(host, agent)
     }
     pub fn bind(&mut self, host: &str, agent: &str, id: Option<String>) -> Result<Response> {
         validate_id(host)?;
@@ -355,25 +430,7 @@ impl ProviderStore {
         Ok(self.list())
     }
     pub fn model_endpoint(&self, draft: ProviderDraft) -> Result<discovery::ModelEndpoint> {
-        let old = draft
-            .id
-            .as_ref()
-            .and_then(|id| self.config.providers.iter().find(|p| &p.metadata.id == id));
-        let credential = if draft.auth == latte_work_protocol::ProviderAuth::None {
-            String::new()
-        } else if let Some(value) = draft.credential {
-            value
-        } else {
-            let old = old.context("请填写 API Key")?;
-            if old.metadata.base_url.trim_end_matches('/') != draft.base_url.trim_end_matches('/')
-                || old.metadata.auth != draft.auth
-                || old.metadata.protocol != draft.protocol
-            {
-                bail!("地址或协议已更改，请重新填写 API Key 后获取模型");
-            }
-            old.credential.clone()
-        };
-        discovery::ModelEndpoint::new(draft.base_url, draft.protocol, draft.auth, credential)
+        self.config.model_endpoint(draft)
     }
     pub fn save(&mut self, mut draft: ProviderDraft) -> Result<Response> {
         draft.name = draft.name.trim().to_owned();

@@ -125,7 +125,7 @@
   padding: 4px var(--space-2);
   border-bottom: 1px solid var(--color-border-subtle);
 }
-.browser-toolbar .icon-button {
+.browser-toolbar > .ui-icon-btn {
   flex: 0 0 28px;
 }
 .browser-toolbar input {

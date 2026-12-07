@@ -146,7 +146,7 @@ import {
 | `--radius-island` | `12px` | `StageIsland`, `.sidebar-preview`, `Composer`, user message bubble |
 | `--radius-card` / `--radius-track` | `10px` | `Card`, `CardList`, `DataTable`, `EmptyState`, `ApprovalCard`, `Popover`, `.composer-menu`, `Segmented` track |
 | `--radius-control` | `8px` | **All** buttons, icon buttons, inputs, `SearchInput`, `Select`, `NoticeBanner`, `NavRow`, `MenuRow`, `FloatingPill`, `.activity-well`, workspace tabs, segmented thumbs |
-| `--radius-badge` | `5px` | `<Kbd>`, `<Badge>`, inline `<code>`, `.composer-link-pill`, `.annotation-marker`, `.annotation-index`, tool status tags |
+| `--radius-badge` | `5px` | `<Kbd>`, `<Badge>`, inline `<code>`, `.composer-link-pill`, `.annotation-marker`, tool status tags |
 | `--radius-pill` | `999px` | Reserved strictly for `Switch` tracks, status dots, and circular swatches |
 
 Do not introduce arbitrary intermediate radii (`3px`, `18px`, `20px`, `24px`, or
@@ -189,6 +189,16 @@ the subpixel:
     - `subtle`: Default secondary keycap (`--color-btn-bg` + `--color-border`) for
       `取消`, `编辑` (clean label without redundant trailing `>` chevrons), `拒绝`, and
       `跳过`.
+    - `ghost` (`IconButton` default across `Topbar`, `Workspace` tab header, `Subbar`,
+      `Sidebar`, `BrowserPane`, and `TaskInfo`): `28×28` (`size="sm"`, `6px` radius)
+      borderless chrome control — transparent at rest, `--color-hover` on hover, and
+      flat borderless neutral fill (`background: var(--color-selected)`,
+      `border-color: transparent`, `color: var(--color-text)`, `box-shadow: none`,
+      never brand-blue icon tint) whenever toggled on or holding an open popover/menu.
+      Across workspace `Subbar`s (`子智能体` `List`, `文件` `Folders`, `变更` `PanelRight`,
+      `浏览器` `MoreHorizontal`), transient actions (`刷新`) precede stateful view toggles
+      (`源码/预览`, `自动换行`, `并排差异`) and the right-rail/menu toggle anchors in the
+      far-right `8px` slot directly aligned beneath the workspace header's `PanelRight`.
     - `danger` & `intent="danger"`: Calibrated crimson keycap (`--color-danger-surface`,
       `--color-danger-border`, `--color-danger-text`) for destructive confirmations
       (`确认移除`, `确认删除`, `卸载`). Row-level delete icons use `variant="ghost"
@@ -418,12 +428,23 @@ To keep every page visually calm, dense, and cohesive:
       active coding sessions, and paused immediately when `settingsOpen`,
       `document.hidden`, `preparingHistory`, or `prefers-reduced-motion: reduce`
       is active).
-    - **Task Lifecycle & Focus Motion** (pure GPU-composited CSS, all gated on
-      `data-ambient-motion="on"` and disabled under `prefers-reduced-motion`):
-      - Active running sessions render a subtle `1.5px` style-matched top-edge
-        stream (`.composer-running-stream`) along `.composer`.
-      - Pending approval and question cards gently pulse (`3.6s`) to catch
-        peripheral attention without jarring flashes.
+    - **Task Lifecycle, Status Signal & Focus Motion** (pure GPU-composited CSS,
+      globally gated on `:root[data-ambient-motion="on"]` — so turning off
+      `界面动效` freezes welcome stages, `.composer-running-stream`, completion
+      glints, `<WorkingStatus>` `•••`, `<StatusSignal>` `•••` / `>_`, and task
+      dock icon breathing into crisp static glyphs — and also disabled under
+      `prefers-reduced-motion`):
+      - **Single-Heartbeat Bottom Budget**: While `<WorkingStatus>` (`•••` in
+        `--color-primary`, calm static label without text shimmer) is visible in
+        the `.conversation-scroll` viewport, it owns the sole turn heartbeat;
+        `.composer-running-stream` activates softly along `.composer`'s top edge
+        **only** when `<WorkingStatus>` is outside the scroll viewport (measured
+        directly via viewport bounds / `IntersectionObserver`, never decoupled
+        scroll-distance thresholds).
+      - Pending approval and question cards (`.approval-card` / `.question-card`)
+        use a calm, unclipped static `inset 0 0 0 1px` `--color-primary`-tinted
+        border (`color-mix(in srgb, var(--color-primary) 34%, var(--color-border))`)
+        without outer pulsing halos that would clip inside `.approval-dock`.
       - Long-running tasks (`>= 15s`) emit a single `880ms` emerald-primary
         completion glint (`.conversation-completion-glint`) along the top edge
         when transitioning to `completed`.
@@ -465,19 +486,23 @@ To keep every page visually calm, dense, and cohesive:
      soft row fills (`--color-hover` / `--color-row-selected`) with zero focus
      border rings (`box-shadow: none`).
 - **Six-State Semantic Signal Grammar (`StatusSignal`)**:
-  - `running`: 3-dot emerald pulse (`•••`, `--color-success`) — reserved for
-    active main-conversation turns.
-  - `background`: Breathing emerald terminal prompt (`>_` `<TerminalPromptIcon animated />`,
-    `--color-success`) — used when the main conversation turn is idle while
-    subagents, background commands, or side chats are running, and on active
-    `ComposerTaskDock` triggers/rows.
+  - `running`: 3-dot `--color-primary` wave (`•••`, `3.5px` micro-dots, `1.8s`
+    calm `0.21 → 0.88` wave) — primary foreground heartbeat reserved for active
+    conversation turns (main conversation or side chat).
+  - `background`: Baseline-aligned micro terminal prompt (`>_`
+    `<TerminalPromptIcon animated />` in `16×16` viewBox, `strokeWidth: 1.28` /
+    `~1.12px` physical stroke, secondary `--color-primary` mix, `1.8s` 2-beat
+    left-to-right `>` → `_` soft wave at `0.86` peak) — optically lighter than
+    `running` `•••`, used when conversation turns are idle while subagents or
+    background commands are running, and inside `ComposerTaskDrawer` rows.
   - `waiting`: Amber `CirclePause` (`13.5px`, `--color-warning`)
-  - `unread`: `6px` sky-blue solid dot (`--color-unread`)
+  - `unread`: `5.5px` sky-blue solid dot (`--color-unread`)
   - `failed`: Coral-red `CircleAlert` (`13.5px`, `--color-danger`)
   - `unknown`: Muted `CircleHelp` (`13.5px`, `--color-text-muted`) — **Safety
     invariant:** never infer completion or success after a transport/daemon
     interruption; preserve `unknown` (`状态待确认`) until reconciled.
-  - `idle`: **Visual silence** (render nothing).
+  - `idle`: **Visual silence** (render nothing across project, pinned, and
+    recent session rows — never add decorative host globes to idle history rows).
 
 ---
 
@@ -514,14 +539,17 @@ To keep every page visually calm, dense, and cohesive:
     multi-segment stopped turns show one top `.turn-stop-summary` banner (`CircleStop`
     + total step count + `<DiffStat>` + compact duration + `已停止` pill) so child
     `ProcessSummary` segments do not repeat `已停止`.
-  - Unconfirmed tools never assert completed edits or reads (`发起 N 项操作`); if a
-    background task or async subagent from that turn is still active, the leading
-    `>_` prompt stays animated. When expanded, `.turn-process-content` separates
-    process logs from the final reply below with a `1px` `--color-border-subtle`
-    bottom hairline.
+  - Unconfirmed tools never assert completed edits or reads (`发起 N 项操作`), and
+    folded `<ProcessSummary>` headers keep a calm static `>_` icon so active
+    background work does not duplicate motion above `ComposerTaskTriggers`. When
+    expanded, `.turn-process-content` separates process logs from the final reply
+    below with a `1px` `--color-border-subtle` bottom hairline.
 - **Unified `>_` Terminal Prompt Execution Icon (`TerminalPromptIcon`)**:
-  - Pending `<ToolGroup>` headers and pending `<ToolRow>` items render a breathing
-    `14px` `<TerminalPromptIcon animated />` (`>_` chevron + softly pulsing cursor)
+  - Collapsed Level-1 `<ToolGroup>` headers and collapsed standalone Level-1
+    `<ToolRow>` rows render a static `14px` `<TerminalPromptIcon />` so they do
+    not compete with `<WorkingStatus>` right below them; expanded standalone
+    `<ToolRow>` items and expanded Level-2 pending `<ToolRow>` items inside a
+    `<ToolGroup>` render `<TerminalPromptIcon animated />` (`1.8s` 2-beat wave)
     in place of a spinning loader ring.
   - Once completed, `Bash`, `Monitor`, and subagent (`Task` / `Agent` / `Subagent`)
     rows and groups settle into the static `>_` `<TerminalPromptIcon />`.
@@ -629,11 +657,14 @@ var(--color-border)`) `.activity-well` containers:
 - **`TurnNavigator` (`TURN_PAGE_SIZE = 12`)**:
   - Anchored along the left conversation gutter (`width: 28px`), rendering up to
     **12** compact horizontal turn bars (`6px` resting, `10px` hover, `12px` solid
-    `--color-primary` — exact `2×` resting length — for `aria-current="location"`).
+    `--color-primary` — exact `2×` resting length — for `aria-current="location"`),
+    all centered symmetrically along the rail's `x = 14px` vertical spine inside a
+    constant `12px` opaque paint box.
   - When a session exceeds 12 turns (or `hasEarlierHistory` on host), renders `^`
-    (`上一页对话轮次`) and `v` (`下一页对话轮次`) pagination buttons that page the
-    12-bar preview window (fetching earlier turns on demand with `LoaderCircle`)
-    without jumping the user's scroll viewport until a bar is clicked.
+    (`上一页轮次`) and `v` (`下一页轮次`) pagination buttons centered on the exact
+    same `x = 14px` axis that page the 12-bar preview window (fetching earlier turns
+    on demand with `LoaderCircle`) without jumping the user's scroll viewport until
+    a bar is clicked.
   - Hovering or focusing any bar opens `.turn-navigator-preview` (`max-width:
     360px`) showing a 2-line prompt excerpt, 3-line reply excerpt, and turn status.
 - **Feed-Style Upward Scroll Auto-Loading**:
@@ -657,9 +688,11 @@ var(--color-border)`) `.activity-well` containers:
     `running` or `paused` items exist in that category (collapsed by default;
     zero idle chrome; unconfirmed/disconnected items downgrade to `unknown` and
     do not claim live activity).
-  - Each trigger displays `<StatusSignal>` (`background` `>_` emerald breathing
-    prompt or `waiting` amber pause) + label + tabular count (`tabular-nums`) +
-    rotating `13px` chevron.
+  - Each trigger preserves its category icon (`Bot` for `子智能体` and micro `>_`
+    `<StatusSignal status="background" />` for `后台任务`, switching to `waiting`
+    amber pause when paused) + label + tabular count (`tabular-nums`) + rotating
+    `13px` chevron, staying static while the main turn is actively running and
+    gently breathing only when the main turn is idle.
   - Clicking a trigger opens an anchored non-full-width `10px` elevated popover
     (`.composer-task-drawer`: `width: min(360px, 100%)`, `--color-elevated`,
     `--shadow-popover`, `32px` header + `6px`-rounded scrollable rows) floating
@@ -684,6 +717,21 @@ var(--color-border)`) `.activity-well` containers:
     `foreground_busy` is true, clicking automatically opens a fresh terminal tab
     in the target directory (`create_terminal` `cwd`) without polluting the
     running foreground process.
+- **Unified Single-Tab Subagents Master-Detail Pane (`SubagentsPanel.tsx` + `workspaceState.ts`)**:
+  - Each conversation workspace maintains at most **one** `子智能体` (`id: "subagents"`,
+    `kind: "subagents"`, optional `taskId`) tab; legacy persisted per-child
+    `kind: "subagent"` tabs coalesce automatically into this unified tab on load.
+  - **`0` Subagents (Full-Pane Calm Empty State)**: Hides the secondary `<Subbar>`
+    and right task rail so an empty session never renders a double-empty split
+    view, centering `<EmptyState>` (`当前对话尚未启动子智能体`) across the pane.
+  - **`>= 1` Subagents (Responsive Master-Detail + Always-Toggleable Task List)**:
+    Renders a `38px` `<Subbar>` with the selected subagent's live status glyph,
+    title, `role · duration` badge, tabular `i/N` position counter, and a
+    `[≡ 列表]` toggle button (`aria-expanded`, usable even when `N === 1`).
+    Containers `>= 560px` dock the `228px` right task rail alongside the live
+    `<SubagentTranscript>`; narrower panes (`< 560px`, e.g. default `350px`
+    sidebar) collapse the list into an in-pane slide-over drawer that dismisses
+    on selection, scrim click, or `Escape`.
 
 ### Rich WYSIWYG Markdown Composer & Ultra-Compact `@` / `/` Menus
 

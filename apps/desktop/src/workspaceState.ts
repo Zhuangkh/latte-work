@@ -9,7 +9,7 @@ export type WorkspaceTab = {
 } & (
   | {
       id: string;
-      kind: "files" | "diff" | "subagents" | "taskInfo";
+      kind: "files" | "diff" | "taskInfo";
       requestId?: string;
       snapshotSessionId?: string;
       snapshotAt?: number | null;
@@ -18,6 +18,11 @@ export type WorkspaceTab = {
       reference?: FileEntry;
       sessionId?: string;
       markdownPreviewRequest?: number;
+    }
+  | {
+      id: string;
+      kind: "subagents";
+      taskId?: string;
     }
   | {
       id: string;
@@ -42,7 +47,6 @@ export type WorkspaceTab = {
       name: string;
       directory: boolean;
     }
-  | { id: string; kind: "subagent"; taskId: string; title: string }
   | { id: string; kind: "browser"; url: string; title: string }
   | {
       id: string;
@@ -217,14 +221,21 @@ export function readWorkspace(key: string): WorkspaceState {
     if (serialized === null) return DEFAULT_WORKSPACE_STATE;
     const saved = JSON.parse(serialized);
     if (saved && Array.isArray(saved.tabs)) {
+      type LegacySubagentTab = {
+        id: string;
+        kind: "subagent";
+        taskId: string;
+        title: string;
+        hostId?: string;
+        hostName?: string;
+        project?: Project;
+      };
+      type RawSavedTab = WorkspaceTab | LegacySubagentTab;
       const ids = new Set<string>();
-      let tabs: WorkspaceTab[] = saved.tabs.filter((tab: WorkspaceTab) => {
+      const rawTabs: RawSavedTab[] = saved.tabs.filter((tab: RawSavedTab) => {
         if (!tab || typeof tab.id !== "string" || ids.has(tab.id)) return false;
         const valid =
-          tab.kind === "files" ||
-          tab.kind === "diff" ||
-          tab.kind === "subagents" ||
-          tab.kind === "taskInfo"
+          tab.kind === "files" || tab.kind === "diff" || tab.kind === "taskInfo"
             ? (tab.path === undefined || typeof tab.path === "string") &&
               (tab.file === undefined || typeof tab.file === "string") &&
               (tab.reference === undefined ||
@@ -239,47 +250,85 @@ export function readWorkspace(key: string): WorkspaceState {
                   tab.requestId.length <= 256 &&
                   typeof tab.snapshotSessionId === "string" &&
                   !!tab.snapshotSessionId))
-            : tab.kind === "sideChat"
-              ? (tab.draft === undefined || typeof tab.draft === "boolean") &&
-                (tab.title === undefined || typeof tab.title === "string") &&
-                (tab.customTitle === undefined ||
-                  typeof tab.customTitle === "boolean") &&
-                /^sideChat:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(
-                  tab.id,
-                )
-              : tab.kind === "artifact"
-                ? typeof tab.path === "string" &&
-                  !!tab.path &&
-                  typeof tab.name === "string" &&
-                  typeof tab.directory === "boolean"
-                : tab.kind === "browser"
-                  ? !!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(
-                      tab.id,
-                    ) &&
-                    typeof tab.title === "string" &&
-                    typeof tab.url === "string" &&
-                    (tab.url === "" || webLink(tab.url) !== null)
-                  : tab.kind === "turnChanges"
-                    ? typeof tab.requestId === "string" &&
-                      !!tab.requestId &&
-                      tab.requestId.length <= 256 &&
-                      typeof tab.sessionId === "string" &&
-                      !!tab.sessionId &&
+            : tab.kind === "subagents"
+              ? tab.taskId === undefined ||
+                (typeof tab.taskId === "string" && !!tab.taskId)
+              : tab.kind === "sideChat"
+                ? (tab.draft === undefined || typeof tab.draft === "boolean") &&
+                  (tab.title === undefined || typeof tab.title === "string") &&
+                  (tab.customTitle === undefined ||
+                    typeof tab.customTitle === "boolean") &&
+                  /^sideChat:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(
+                    tab.id,
+                  )
+                : tab.kind === "artifact"
+                  ? typeof tab.path === "string" &&
+                    !!tab.path &&
+                    typeof tab.name === "string" &&
+                    typeof tab.directory === "boolean"
+                  : tab.kind === "browser"
+                    ? !!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(
+                        tab.id,
+                      ) &&
                       typeof tab.title === "string" &&
-                      (tab.file === undefined || typeof tab.file === "string")
-                    : tab.kind === "subagent"
-                      ? typeof tab.taskId === "string" &&
-                        !!tab.taskId &&
-                        typeof tab.title === "string"
-                      : tab.kind === "terminal" &&
-                        tab.terminal?.id === tab.id &&
-                        typeof tab.terminal.project_id === "string" &&
-                        typeof tab.terminal.title === "string" &&
-                        (tab.sessionId === undefined ||
-                          typeof tab.sessionId === "string");
+                      typeof tab.url === "string" &&
+                      (tab.url === "" || webLink(tab.url) !== null)
+                    : tab.kind === "turnChanges"
+                      ? typeof tab.requestId === "string" &&
+                        !!tab.requestId &&
+                        tab.requestId.length <= 256 &&
+                        typeof tab.sessionId === "string" &&
+                        !!tab.sessionId &&
+                        typeof tab.title === "string" &&
+                        (tab.file === undefined || typeof tab.file === "string")
+                      : tab.kind === "subagent"
+                        ? typeof tab.taskId === "string" &&
+                          !!tab.taskId &&
+                          typeof tab.title === "string"
+                        : tab.kind === "terminal" &&
+                          tab.terminal?.id === tab.id &&
+                          typeof tab.terminal.project_id === "string" &&
+                          typeof tab.terminal.title === "string" &&
+                          (tab.sessionId === undefined ||
+                            typeof tab.sessionId === "string");
         if (valid) ids.add(tab.id);
         return valid;
       });
+      const subagentTabs = rawTabs.filter(
+        (
+          tab,
+        ): tab is Extract<RawSavedTab, { kind: "subagents" | "subagent" }> =>
+          tab.kind === "subagents" || tab.kind === "subagent",
+      );
+      let tabs: WorkspaceTab[];
+      if (subagentTabs.length > 0) {
+        const currentSubagent = subagentTabs.find(
+          (tab) => tab.id === saved.current,
+        );
+        const selectedTaskId =
+          currentSubagent?.taskId ??
+          [...subagentTabs].reverse().find((tab) => tab.taskId)?.taskId;
+        const unifiedSubagents: WorkspaceTab = {
+          id: "subagents",
+          kind: "subagents",
+          ...(selectedTaskId ? { taskId: selectedTaskId } : {}),
+        };
+        const firstSubagent = subagentTabs[0];
+        tabs = rawTabs.flatMap((tab): WorkspaceTab[] =>
+          tab === firstSubagent
+            ? [unifiedSubagents]
+            : tab.kind === "subagents" || tab.kind === "subagent"
+              ? []
+              : [tab],
+        );
+        if (subagentTabs.some((tab) => tab.id === saved.current)) {
+          saved.current = "subagents";
+        }
+      } else {
+        tabs = rawTabs.filter(
+          (tab): tab is WorkspaceTab => tab.kind !== "subagent",
+        );
+      }
       const reviewTabs = tabs.filter(
         (tab) => tab.kind === "diff" || tab.kind === "turnChanges",
       );
@@ -577,15 +626,20 @@ export function setSideChatDraft(
   }));
 }
 export function openSubagent(workspaceId: string, task: Subagent) {
-  const id = `subagent:${task.id}`;
   updateWorkspace(workspaceId, (state) => ({
-    tabs: state.tabs.some((tab) => tab.id === id)
-      ? state.tabs
+    tabs: state.tabs.some((tab) => tab.id === "subagents")
+      ? state.tabs.map((tab) =>
+          tab.id === "subagents" && tab.kind === "subagents"
+            ? tab.taskId === task.id
+              ? tab
+              : { ...tab, taskId: task.id }
+            : tab,
+        )
       : [
           ...state.tabs,
-          { id, kind: "subagent", taskId: task.id, title: task.title },
+          { id: "subagents", kind: "subagents", taskId: task.id },
         ],
-    current: id,
+    current: "subagents",
     visible: true,
     conversationActive: false,
   }));

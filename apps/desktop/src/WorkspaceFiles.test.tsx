@@ -187,7 +187,14 @@ it("switches files from the tree and keeps the preview when the tree is hidden",
     .getByRole("button", { name: "隐藏文件树" })
     .closest<HTMLDivElement>(".workspace-file-header")!;
   expect(within(header).getByText("README.md")).toBeTruthy();
-  expect(within(header).getByRole("button", { name: "刷新" })).toBeTruthy();
+  const headerActions = Array.from(
+    header.querySelectorAll<HTMLButtonElement>(
+      ".workspace-file-actions button",
+    ),
+  );
+  expect(headerActions[0]?.getAttribute("aria-label")).toBe("刷新");
+  expect(headerActions.at(-1)?.getAttribute("aria-label")).toBe("隐藏文件树");
+  expect(headerActions.at(-1)?.dataset.active).toBe("true");
   const tree = screen.getByRole("navigation", { name: "项目文件树" });
   const selected = await within(tree).findByRole("button", {
     name: "README.md",

@@ -223,7 +223,7 @@ it("classifies main running vs background tasks and side chats without inferring
       status: "running",
       agent_session_busy: true,
     }),
-  ).toEqual({ kind: "running" });
+  ).toEqual({ kind: "running", reason: "main" });
 
   expect(
     sessionSidebarActivity(
@@ -255,7 +255,7 @@ it("classifies main running vs background tasks and side chats without inferring
       status: "completed",
       side_chat_status: "running",
     }),
-  ).toEqual({ kind: "background", reason: "sideChat" });
+  ).toEqual({ kind: "running", reason: "sideChat" });
 
   // Offline host never claims side chat is still running or waiting.
   expect(

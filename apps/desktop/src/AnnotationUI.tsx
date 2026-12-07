@@ -456,9 +456,17 @@ export function AnnotationSummary({
               const isEditing = editingId === entry.id && !!onSave;
               return (
                 <li key={entry.id}>
-                  <span className="annotation-index">{index + 1}</span>
                   <div className="annotation-copy">
-                    <span>所选文本：</span>
+                    <div className="annotation-eyebrow">
+                      <span className="annotation-index">{index + 1}</span>
+                      <span
+                        className="annotation-eyebrow-dot"
+                        aria-hidden="true"
+                      >
+                        ·
+                      </span>
+                      <span className="annotation-label">所选文本：</span>
+                    </div>
                     <blockquote>{entry.quote}</blockquote>
                     {isEditing ? (
                       <>
@@ -577,11 +585,21 @@ export function ForwardedQuoteSummary({
           <ol className="annotation-list">
             {quotes.map((quote, index) => (
               <li key={index}>
-                {quotes.length > 1 && (
-                  <span className="annotation-index">{index + 1}</span>
-                )}
                 <div className="annotation-copy">
-                  <span>{originLabel}：</span>
+                  <div className="annotation-eyebrow">
+                    {quotes.length > 1 && (
+                      <>
+                        <span className="annotation-index">{index + 1}</span>
+                        <span
+                          className="annotation-eyebrow-dot"
+                          aria-hidden="true"
+                        >
+                          ·
+                        </span>
+                      </>
+                    )}
+                    <span className="annotation-label">{originLabel}：</span>
+                  </div>
                   <blockquote>{quote}</blockquote>
                 </div>
               </li>

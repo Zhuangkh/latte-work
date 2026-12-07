@@ -889,11 +889,7 @@ export function ProcessSummary({
           aria-hidden="true"
         />
       ) : (
-        <TerminalPromptIcon
-          size={14}
-          animated={stats?.pending ?? false}
-          className="turn-process-icon"
-        />
+        <TerminalPromptIcon size={14} className="turn-process-icon" />
       )}
       <span className="turn-process-narrative">{narrative}</span>
       {effectiveDiff && (

@@ -65,32 +65,75 @@ it.each([false, true])(
     });
   },
 );
-it("restores named child tabs with stable IDs without sharing another conversation", async () => {
+it("reuses a single unified subagents tab across child selections without sharing another conversation", async () => {
   const key = crypto.randomUUID();
-  const task = {
-    id: "child",
-    native_id: "native",
+  const makeTask = (id: string, title: string) => ({
+    id,
+    native_id: `native-${id}`,
     tool_use_id: null,
-    title: "Child task",
+    title,
     status: "completed" as const,
     summary: null,
     last_tool: null,
     started_at: 1,
     updated_at: 2,
-  };
-  openSubagent(key, task);
-  openSubagent(key, task);
+  });
+  openSubagent(key, makeTask("child-a", "Child A"));
+  openSubagent(key, makeTask("child-b", "Child B"));
+  openSubagent(key, makeTask("child-b", "Child B"));
   vi.resetModules();
   const reloaded = await import("./workspaceState");
-  expect(reloaded.readWorkspace(key).tabs).toEqual([
-    {
-      id: "subagent:child",
-      kind: "subagent",
-      taskId: "child",
-      title: "Child task",
-    },
-  ]);
+  expect(reloaded.readWorkspace(key)).toMatchObject({
+    tabs: [
+      {
+        id: "subagents",
+        kind: "subagents",
+        taskId: "child-b",
+      },
+    ],
+    current: "subagents",
+    visible: true,
+  });
   expect(reloaded.readWorkspace(crypto.randomUUID()).tabs).toEqual([]);
+});
+it("coalesces legacy persisted subagents list and per-child subagent tabs into one unified tab", async () => {
+  const key = crypto.randomUUID();
+  localStorage.setItem(
+    "latte-work.conversation-workspace.v1:" + key,
+    JSON.stringify({
+      tabs: [
+        { id: "files", kind: "files", path: "src", file: "src/main.ts" },
+        { id: "subagents", kind: "subagents" },
+        {
+          id: "subagent:alpha",
+          kind: "subagent",
+          taskId: "alpha",
+          title: "Alpha",
+        },
+        {
+          id: "subagent:beta",
+          kind: "subagent",
+          taskId: "beta",
+          title: "Beta",
+        },
+      ],
+      current: "subagent:alpha",
+      visible: true,
+      expanded: false,
+      width: 640,
+    }),
+  );
+  vi.resetModules();
+  const reloaded = await import("./workspaceState");
+  expect(reloaded.readWorkspace(key)).toMatchObject({
+    tabs: [
+      { id: "files", kind: "files", path: "src", file: "src/main.ts" },
+      { id: "subagents", kind: "subagents", taskId: "alpha" },
+    ],
+    current: "subagents",
+    visible: true,
+    width: 640,
+  });
 });
 it("persists layout, selection and file navigation across a fresh module load", async () => {
   const key = workspaceKey(crypto.randomUUID());

@@ -738,11 +738,12 @@ describe("ToolRow and ToolGroup semantic presentation", () => {
     expect(
       groupSummary.querySelector(".activity-group-summary")?.textContent,
     ).toBe("正在后台运行 1 条命令并协同 2 个子智能体");
+    expect(groupSummary.querySelector("svg.ui-terminal-prompt")).not.toBeNull();
     expect(
       groupSummary
         .querySelector("svg.ui-terminal-prompt")
         ?.getAttribute("data-animated"),
-    ).toBe("true");
+    ).toBeNull();
 
     const rows = container.querySelectorAll(".activity-row > summary");
     expect(rows).toHaveLength(3);
@@ -784,6 +785,33 @@ describe("ToolRow and ToolGroup semantic presentation", () => {
         .querySelector(".activity-group > summary svg.ui-terminal-prompt")
         ?.getAttribute("data-animated"),
     ).toBeNull();
+  });
+
+  it("keeps a collapsed standalone pending ToolRow static and animates >_ only when expanded", () => {
+    const singleRunningBash: ToolActivity = {
+      key: 299,
+      type: "tool",
+      name: "Bash",
+      input: { command: "cargo test --workspace" },
+      status: "pending",
+    };
+    const { container } = render(<ToolRow tool={singleRunningBash} />);
+    const details = container.querySelector(
+      "details.activity-row",
+    ) as HTMLDetailsElement;
+    const icon = () =>
+      container.querySelector(".activity-row > summary svg.ui-terminal-prompt");
+
+    expect(icon()).not.toBeNull();
+    expect(icon()?.getAttribute("data-animated")).toBeNull();
+
+    details.open = true;
+    fireEvent(details, new Event("toggle"));
+    expect(icon()?.getAttribute("data-animated")).toBe("true");
+
+    details.open = false;
+    fireEvent(details, new Event("toggle"));
+    expect(icon()?.getAttribute("data-animated")).toBeNull();
   });
 
   it("renders net confirmed DiffStat on settled ToolGroup headers while excluding unconfirmed edits", () => {

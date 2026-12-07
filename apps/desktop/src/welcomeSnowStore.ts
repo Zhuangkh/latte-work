@@ -104,7 +104,14 @@ const listeners = new Set<() => void>();
 let fallbackSettings: AmbientMotionSettings | null = null;
 let cachedSnapshot: AmbientMotionSettings = DEFAULT_SETTINGS;
 
+function syncDocumentAmbientMotion(enabled: boolean) {
+  if (typeof document !== "undefined" && document.documentElement) {
+    document.documentElement.dataset.ambientMotion = enabled ? "on" : "off";
+  }
+}
+
 function setSnapshot(next: AmbientMotionSettings): AmbientMotionSettings {
+  syncDocumentAmbientMotion(next.enabled);
   if (
     cachedSnapshot.enabled === next.enabled &&
     cachedSnapshot.style === next.style

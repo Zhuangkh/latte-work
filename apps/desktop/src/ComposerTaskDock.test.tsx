@@ -58,12 +58,14 @@ function Harness({
   scope = "local:s1",
   state,
   hidden = false,
+  mainRunning = false,
   onOpenSubagents,
   onOpenSubagent,
 }: {
   scope?: string;
   state?: SubagentsState;
   hidden?: boolean;
+  mainRunning?: boolean;
   onOpenSubagents?: () => void;
   onOpenSubagent?: (task: Subagent) => void;
 }) {
@@ -71,7 +73,7 @@ function Harness({
   return (
     <div className="composer-wrap">
       <div className="composer-context">
-        <ComposerTaskTriggers dock={dock} />
+        <ComposerTaskTriggers dock={dock} mainRunning={mainRunning} />
         <ComposerTaskDrawer
           dock={dock}
           onOpenSubagents={onOpenSubagents}
@@ -387,5 +389,46 @@ describe("ComposerTaskDock", () => {
     });
     expect(screen.getByText("1m53s")).toBeTruthy();
     expect(hostRenders).toBe(rendersAfterResume);
+  });
+
+  it("keeps category trigger icons static while main turn runs and breathes gently when main turn is idle", () => {
+    const state: SubagentsState = {
+      tasks: [makeSubagent({ id: "sub-1", status: "running" })],
+      backgroundTasks: [makeBackgroundTask({ id: "bg-1", status: "running" })],
+      loading: false,
+      error: "",
+      truncated: false,
+    };
+
+    const view = render(
+      <Harness scope="local:s1" state={state} mainRunning={true} />,
+    );
+    const subTrigger = screen.getByRole("button", { name: /子智能体/ });
+    const bgTrigger = screen.getByRole("button", { name: /后台任务/ });
+
+    expect(
+      subTrigger
+        .querySelector(".composer-task-trigger-bot")
+        ?.getAttribute("data-animated"),
+    ).toBeNull();
+    expect(
+      bgTrigger
+        .querySelector("svg.ui-terminal-prompt")
+        ?.getAttribute("data-animated"),
+    ).toBeNull();
+
+    view.rerender(
+      <Harness scope="local:s1" state={state} mainRunning={false} />,
+    );
+    expect(
+      subTrigger
+        .querySelector(".composer-task-trigger-bot")
+        ?.getAttribute("data-animated"),
+    ).toBe("true");
+    expect(
+      bgTrigger
+        .querySelector("svg.ui-terminal-prompt")
+        ?.getAttribute("data-animated"),
+    ).toBe("true");
   });
 });

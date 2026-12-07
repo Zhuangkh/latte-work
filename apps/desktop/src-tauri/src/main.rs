@@ -653,7 +653,7 @@ fn peer_handler_for_host(
                 launch_config: Some(Arc::new(move |agent| {
                     let app = app_local.clone();
                     Box::pin(async move {
-                        providers::with_store(app, move |store| {
+                        providers::with_readonly_store(app, move |store| {
                             store.launch_for_host("local", &agent)
                         })
                         .await
@@ -744,7 +744,7 @@ fn peer_handler_for_host(
                         let app = app_remote.clone();
                         let provider_host = provider_host.clone();
                         Box::pin(async move {
-                            providers::with_store(app, move |store| {
+                            providers::with_readonly_store(app, move |store| {
                                 store.launch_for_host(&provider_host, &agent)
                             })
                             .await

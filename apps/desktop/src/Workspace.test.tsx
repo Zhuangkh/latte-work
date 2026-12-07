@@ -173,7 +173,7 @@ it.each([true, false])(
     }
   },
 );
-it("opens independent child tabs, reuses a selected child, retains the list and closes without stopping", async () => {
+it("keeps a single unified subagents tab while switching children in place, toggling the task list, and closing without stopping", async () => {
   updateWorkspace(props.workspaceId, {
     tabs: [{ id: "subagents", kind: "subagents" }],
     current: "subagents",
@@ -197,18 +197,24 @@ it("opens independent child tabs, reuses a selected child, retains the list and 
   };
   const view = render(<Workspace {...props} subagents={subagents} />);
   await act(async () => {});
-  fireEvent.click(screen.getByRole("button", { name: "完成 · 2" }));
-  fireEvent.click(screen.getByRole("button", { name: /alpha.*已完成/ }));
+  expect(screen.getAllByRole("tab")).toHaveLength(1);
   expect(
-    screen.getByRole("tab", { name: "alpha" }).getAttribute("aria-selected"),
+    screen.getByRole("tab", { name: "子智能体" }).getAttribute("aria-selected"),
   ).toBe("true");
   expect(screen.getByText("alpha result")).toBeTruthy();
   expect(screen.queryByText("任务标识")).toBeNull();
-  fireEvent.click(screen.getByRole("tab", { name: "子智能体" }));
+  expect(screen.getByText("1/2")).toBeTruthy();
+
+  fireEvent.click(screen.getByRole("button", { name: "完成 · 2" }));
   fireEvent.click(screen.getByRole("button", { name: /beta.*已完成/ }));
-  fireEvent.click(screen.getByRole("tab", { name: "子智能体" }));
+  expect(screen.getAllByRole("tab")).toHaveLength(1);
+  expect(screen.getByText("beta result")).toBeTruthy();
+  expect(screen.getByText("2/2")).toBeTruthy();
+
   fireEvent.click(screen.getByRole("button", { name: /alpha.*已完成/ }));
-  expect(screen.getAllByRole("tab")).toHaveLength(3);
+  expect(screen.getAllByRole("tab")).toHaveLength(1);
+  expect(screen.getByText("1/2")).toBeTruthy();
+
   const live = {
     ...subagents,
     tasks: subagents.tasks.map((task) =>
@@ -217,8 +223,23 @@ it("opens independent child tabs, reuses a selected child, retains the list and 
   };
   view.rerender(<Workspace {...props} subagents={live} />);
   expect(screen.getByText("updated alpha result")).toBeTruthy();
-  fireEvent.click(screen.getByRole("button", { name: "关闭alpha" }));
-  expect(screen.getAllByRole("tab")).toHaveLength(2);
+
+  const listToggle = screen.getByRole("button", { name: "子智能体列表" });
+  expect(listToggle.dataset.active).toBe("true");
+  expect(listToggle.getAttribute("aria-expanded")).toBe("true");
+  fireEvent.click(listToggle);
+  expect(listToggle.dataset.active).toBeUndefined();
+  expect(listToggle.getAttribute("aria-expanded")).toBe("false");
+  expect(
+    screen.queryByRole("complementary", { name: "子智能体列表" }),
+  ).toBeNull();
+  fireEvent.click(listToggle);
+  expect(
+    screen.getByRole("complementary", { name: "子智能体列表" }),
+  ).toBeTruthy();
+
+  fireEvent.click(screen.getByRole("button", { name: "关闭子智能体" }));
+  expect(screen.queryAllByRole("tab")).toHaveLength(0);
   expect(
     mocks.request.mock.calls.some(([, request]) =>
       ["send", "cancel", "close_agent_session"].includes(request.method),

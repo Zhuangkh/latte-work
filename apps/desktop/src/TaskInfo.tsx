@@ -38,11 +38,12 @@ import { webLink } from "./browserLinks";
 import { TaskFileRow } from "./TaskFileRow";
 import { SkillRow } from "./SkillRow";
 import { createTaskInfoReader } from "./taskInfoModel";
-import { SubagentsPanel } from "./SubagentsPanel";
+import { SubagentsTaskList } from "./SubagentsPanel";
 import type { SubagentsState } from "./useSubagents";
 import { openSubagent, openWorkspaceResource } from "./workspaceState";
 import { usePollingSnapshot } from "./usePollingSnapshot";
 import { useStatusIssues } from "./statusNotices";
+import { IconButton } from "./ui";
 import { useTaskDisclosure } from "./useTaskDisclosure";
 
 function Section({
@@ -344,9 +345,9 @@ export function TaskInfo({
   );
   const recordedEmpty = historyLoading ? "正在读取…" : "暂无记录";
   const refreshButton = (
-    <button
-      className="icon-button"
-      aria-label="刷新任务摘要"
+    <IconButton
+      size="sm"
+      label="刷新任务摘要"
       title="刷新任务摘要"
       disabled={!connected || current.loading || !project}
       onClick={() => {
@@ -354,8 +355,8 @@ export function TaskInfo({
         subagents.reload?.();
       }}
     >
-      <RefreshCw size={16} />
-    </button>
+      <RefreshCw size={15} />
+    </IconButton>
   );
   return (
     <div className="task-info">
@@ -416,13 +417,13 @@ export function TaskInfo({
         }
       >
         {subagents.tasks.length ? (
-          <SubagentsPanel
+          <SubagentsTaskList
+            embedded
             state={subagents}
             hostId={hostId}
             sessionId={sessionId}
             active={active}
-            connected={connected}
-            onOpen={(task) => openSubagent(workspaceId, task)}
+            onSelect={(task) => openSubagent(workspaceId, task)}
           />
         ) : (
           empty(
