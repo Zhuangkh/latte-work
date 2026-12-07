@@ -88,7 +88,12 @@ async fn export(
     if !plausible_session_id(id) {
         return Ok(None);
     }
-    let process = crate::agent_environment::command(binary)
+    let mut command = crate::agent_environment::configured_command(
+        binary,
+        allowed.first().map(PathBuf::as_path),
+        &config.environment,
+    );
+    command
         .envs(&config.environment.0)
         .current_dir(
             allowed
@@ -99,15 +104,8 @@ async fn export(
         .args(["session", "export", "--standalone", id])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .kill_on_drop(true)
-        .process_group(0)
-        .spawn()?;
-    let pid = process.id().context("OpenCode export PID missing")? as i32;
-    let mut group = Group {
-        child: process,
-        pid,
-    };
+        .stderr(Stdio::null());
+    let mut group = Group::spawn(&mut command)?;
     let stdout = group
         .child
         .stdout
@@ -294,11 +292,29 @@ fn message_events(message: &Value, pending_tail: &mut bool) -> Vec<EventKind> {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
+    use std::os::unix::fs::symlink as test_symlink;
+    #[cfg(windows)]
+    fn test_symlink(
+        src: impl AsRef<std::path::Path>,
+        dst: impl AsRef<std::path::Path>,
+    ) -> std::io::Result<()> {
+        if src.as_ref().is_dir() {
+            std::os::windows::fs::symlink_dir(src, dst)
+        } else {
+            std::os::windows::fs::symlink_file(src, dst)
+        }
+    }
+
     use super::*;
 
     fn fixture_binary() -> String {
         std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("tests/fixtures/opencode.py")
+            .join(if cfg!(windows) {
+                "src/agents/opencode/fixtures/agent.ps1"
+            } else {
+                "tests/fixtures/opencode.py"
+            })
             .to_string_lossy()
             .into_owned()
     }
@@ -431,7 +447,7 @@ mod tests {
 
         // Planting a symlink at the former path to a foreign directory must keep
         // former-path children readable while still rejecting foreign children.
-        std::os::unix::fs::symlink(&foreign_canonical, &old_dir).unwrap();
+        test_symlink(&foreign_canonical, &old_dir).unwrap();
         export_file(
             &new_dir,
             "ses_foreign_child",

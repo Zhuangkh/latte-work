@@ -1,4 +1,5 @@
 //! Read-only project inspection, with canonical containment and bounded output.
+use crate::managed_recovery::ManagedRecoveryExclusions;
 use anyhow::{Context, Result, bail};
 use latte_work_protocol::{ChangeSection, FileEntry, GitChange};
 use std::{
@@ -6,7 +7,7 @@ use std::{
     process::Stdio,
     time::Duration,
 };
-use tokio::{io::AsyncReadExt, process::Command};
+use tokio::io::AsyncReadExt;
 const LIMIT: usize = 512 * 1024;
 #[derive(Debug)]
 pub(crate) struct NotGitRepository;
@@ -43,6 +44,7 @@ pub async fn reference(root: &Path, path: &str) -> Result<FileEntry> {
     if path.len() > 4096 || path.contains('\0') || !Path::new(path).is_absolute() {
         bail!("请输入不超过 4096 字节的绝对路径");
     }
+    latte_work_platform::paths::absolute(Path::new(path))?;
     tokio::time::timeout(Duration::from_secs(5), async {
         let target = tokio::fs::canonicalize(path)
             .await
@@ -52,19 +54,18 @@ pub async fn reference(root: &Path, path: &str) -> Result<FileEntry> {
             bail!("只能引用普通文件或目录");
         }
         let root = tokio::fs::canonicalize(root).await?;
-        let reference = target.strip_prefix(&root).unwrap_or(&target);
-        let path = reference.to_str().context("路径不是 UTF-8")?;
+        let path = if let Ok(relative) = target.strip_prefix(&root) {
+            latte_work_platform::paths::relative_text(relative)?
+        } else {
+            target.to_str().context("路径不是 UTF-8")?.to_owned()
+        };
         Ok(FileEntry {
             name: target
                 .file_name()
                 .and_then(|name| name.to_str())
                 .unwrap_or("/")
                 .into(),
-            path: if path.is_empty() {
-                ".".into()
-            } else {
-                path.into()
-            },
+            path: if path.is_empty() { ".".into() } else { path },
             directory: metadata.is_dir(),
         })
     })
@@ -76,16 +77,24 @@ pub async fn reference(root: &Path, path: &str) -> Result<FileEntry> {
 pub fn browse_directories(path: Option<&str>) -> Result<latte_work_protocol::Response> {
     let folder = match path {
         Some(path) => std::path::PathBuf::from(path),
-        None => std::env::var_os("HOME")
-            .map(std::path::PathBuf::from)
-            .context("无法确定主目录，请输入绝对路径")?,
+        None => latte_work_platform::dirs::home_dir().context("无法确定主目录，请输入绝对路径")?,
     };
     if !folder.is_absolute() {
         bail!("目录必须是绝对路径");
     }
+    latte_work_platform::paths::absolute(&folder)?;
     let folder = folder.canonicalize().context("目录不存在或无法访问")?;
     let path = folder.to_str().context("目录路径不是 UTF-8")?.to_owned();
-    let parent = folder.parent().map(|p| p.to_string_lossy().into_owned());
+    let name = folder
+        .file_name()
+        .unwrap_or_else(|| folder.as_os_str())
+        .to_str()
+        .context("目录名称不是 UTF-8")?
+        .to_owned();
+    let parent = folder
+        .parent()
+        .map(|p| p.to_str().map(str::to_owned).context("目录路径不是 UTF-8"))
+        .transpose()?;
     let mut entries = Vec::new();
     let mut bytes = 0;
     let mut truncated = false;
@@ -119,6 +128,7 @@ pub fn browse_directories(path: Option<&str>) -> Result<latte_work_protocol::Res
     entries.sort_by(|a, b| a.name.cmp(&b.name));
     Ok(latte_work_protocol::Response::Directories {
         path,
+        name: Some(name),
         parent,
         entries,
         truncated,
@@ -126,6 +136,7 @@ pub fn browse_directories(path: Option<&str>) -> Result<latte_work_protocol::Res
 }
 pub fn resolve(root: &Path, relative: &str) -> Result<std::path::PathBuf> {
     let path = Path::new(relative);
+    latte_work_platform::paths::relative(path)?;
     if path.is_absolute()
         || path
             .components()
@@ -134,24 +145,41 @@ pub fn resolve(root: &Path, relative: &str) -> Result<std::path::PathBuf> {
         bail!("路径必须位于项目目录内");
     }
     let root = root.canonicalize()?;
+    latte_work_platform::paths::check_project_links(&root, path)?;
     let target = root.join(path).canonicalize()?;
     if !target.starts_with(&root) {
         bail!("拒绝访问指向项目外部的路径");
     }
     Ok(target)
 }
-pub fn list(root: &Path, path: &str) -> Result<Vec<FileEntry>> {
+pub fn list_excluding(
+    root: &Path,
+    path: &str,
+    exclusions: &ManagedRecoveryExclusions,
+) -> Result<Vec<FileEntry>> {
+    exclusions.require_visible(root, path)?;
     let canonical_root = root.canonicalize()?;
     let folder = resolve(root, path)?;
     let mut entries = Vec::new();
-    for entry in folder.read_dir()?.take(1001) {
+    for entry in folder.read_dir()? {
         let entry = entry?;
-        let name = entry.file_name().to_string_lossy().into_owned();
+        let name = entry
+            .file_name()
+            .to_str()
+            .context("文件名不是 UTF-8")?
+            .to_owned();
         if matches!(
             name.as_str(),
             ".git" | "node_modules" | "target" | ".DS_Store"
         ) {
             continue;
+        }
+        let relative = latte_work_platform::paths::relative_text(&Path::new(path).join(&name))?;
+        if exclusions.contains(root, &relative)? {
+            continue;
+        }
+        if entries.len() >= 1000 {
+            break;
         }
         let Ok(ft) = entry.file_type() else {
             continue;
@@ -167,11 +195,6 @@ pub fn list(root: &Path, path: &str) -> Result<Vec<FileEntry>> {
         } else {
             ft.is_dir()
         };
-        let relative = if path.is_empty() {
-            name.clone()
-        } else {
-            format!("{path}/{name}")
-        };
         entries.push(FileEntry {
             name,
             path: relative,
@@ -184,6 +207,10 @@ pub fn list(root: &Path, path: &str) -> Result<Vec<FileEntry>> {
             .then_with(|| a.name.cmp(&b.name))
     });
     Ok(entries)
+}
+#[cfg(all(test, unix))]
+fn list(root: &Path, path: &str) -> Result<Vec<FileEntry>> {
+    list_excluding(root, path, &ManagedRecoveryExclusions::empty())
 }
 pub async fn read(root: &Path, path: &str) -> Result<(String, bool)> {
     let target = resolve(root, path)?;
@@ -202,33 +229,78 @@ pub async fn read(root: &Path, path: &str) -> Result<(String, bool)> {
     }
     Ok((String::from_utf8_lossy(&bytes).into_owned(), truncated))
 }
-pub async fn diff(root: &Path) -> Result<(String, bool)> {
-    let ((unstaged, a), (staged, b), (status, c)) = tokio::try_join!(
-        git(root, &["diff", "--no-ext-diff", "--no-textconv", "--", "."]),
-        git(
-            root,
-            &[
-                "diff",
-                "--cached",
-                "--no-ext-diff",
-                "--no-textconv",
-                "--",
-                ".",
-            ],
-        ),
-        git(
-            root,
-            &["status", "--short", "--untracked-files=normal", "--", "."],
-        ),
-    )?;
-    Ok((
-        format!("# 工作区状态\n{status}\n# 未暂存改动\n{unstaged}\n# 已暂存改动\n{staged}"),
-        a || b || c,
-    ))
+pub async fn diff_excluding(
+    root: &Path,
+    exclusions: &ManagedRecoveryExclusions,
+) -> Result<(String, bool)> {
+    let (entries, mut truncated) = changes_excluding(root, exclusions).await?;
+    let status = entries
+        .iter()
+        .map(|entry| {
+            format!(
+                "{} {}\n",
+                entry.status,
+                crate::git_review::quote_path(&entry.path)
+            )
+        })
+        .collect::<String>();
+    let mut sections = Vec::new();
+    for section in [ChangeSection::Unstaged, ChangeSection::Staged] {
+        let paths: Vec<_> = entries
+            .iter()
+            .filter(|entry| entry.section == section)
+            .flat_map(|entry| {
+                std::iter::once(entry.path.as_str()).chain(entry.previous_path.as_deref())
+            })
+            .collect();
+        if paths.is_empty() {
+            sections.push(String::new());
+            continue;
+        }
+        // Renames crossing the private boundary are deliberately omitted by changes.
+        // Both validated endpoints preserve ordinary rename semantics in this patch.
+        let mut args = vec!["diff", "--no-ext-diff", "--no-textconv", "--find-renames"];
+        if section == ChangeSection::Staged {
+            args.push("--cached");
+        }
+        args.push("--");
+        args.extend(paths);
+        let (text, partial) = git(root, &args).await?;
+        truncated |= partial;
+        sections.push(text);
+    }
+    let mut text = format!(
+        "# 工作区状态\n{status}\n# 未暂存改动\n{}\n# 已暂存改动\n{}",
+        sections[0], sections[1]
+    );
+    if text.len() > LIMIT {
+        truncated = true;
+        let mut end = LIMIT;
+        while !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        text.truncate(end);
+    }
+    Ok((text, truncated))
+}
+#[cfg(all(test, unix))]
+async fn changes(root: &Path) -> Result<(Vec<GitChange>, bool)> {
+    changes_excluding(root, &ManagedRecoveryExclusions::empty()).await
+}
+#[cfg(all(test, unix))]
+async fn diff(root: &Path) -> Result<(String, bool)> {
+    diff_excluding(root, &ManagedRecoveryExclusions::empty()).await
+}
+#[cfg(all(test, unix))]
+async fn change_diff(root: &Path, path: &str, section: ChangeSection) -> Result<(String, bool)> {
+    change_diff_excluding(root, &ManagedRecoveryExclusions::empty(), path, section).await
 }
 /// Porcelain -z always reports repository-relative paths, including in subprojects.
 /// Read one bounded snapshot, and keep project paths literal throughout Git calls.
-pub async fn changes(root: &Path) -> Result<(Vec<GitChange>, bool)> {
+pub async fn changes_excluding(
+    root: &Path,
+    exclusions: &ManagedRecoveryExclusions,
+) -> Result<(Vec<GitChange>, bool)> {
     let (prefix, _) = git(root, &["rev-parse", "--show-prefix"]).await?;
     let prefix = prefix.strip_suffix('\n').unwrap_or(&prefix);
     let (status, mut truncated) = git(
@@ -266,6 +338,15 @@ pub async fn changes(root: &Path) -> Result<(Vec<GitChange>, bool)> {
         let previous_path = previous
             .and_then(|path| path.strip_prefix(prefix))
             .map(str::to_owned);
+        if exclusions.contains(root, path)?
+            || previous_path
+                .as_deref()
+                .map(|p| exclusions.contains(root, p))
+                .transpose()?
+                .unwrap_or(false)
+        {
+            continue;
+        }
         for (flag, section) in if flags == b"??" {
             vec![(b'?', ChangeSection::Untracked)]
         } else {
@@ -299,11 +380,13 @@ pub async fn changes(root: &Path) -> Result<(Vec<GitChange>, bool)> {
     }
     Ok((entries, truncated))
 }
-pub async fn change_diff(
+pub async fn change_diff_excluding(
     root: &Path,
+    exclusions: &ManagedRecoveryExclusions,
     path: &str,
     section: ChangeSection,
 ) -> Result<(String, bool)> {
+    exclusions.require_visible(root, path)?;
     if path.is_empty()
         || path.len() > 4096
         || path.contains('\0')
@@ -314,6 +397,13 @@ pub async fn change_diff(
     {
         bail!("路径必须位于项目目录内");
     }
+    let (entries, partial) = changes_excluding(root, exclusions).await?;
+    let Some(entry) = entries
+        .iter()
+        .find(|entry| entry.path == path && entry.section == section)
+    else {
+        return Ok((String::new(), partial));
+    };
     if section == ChangeSection::Untracked {
         let (text, truncated) = read(root, path).await?;
         // Plain contents, not a synthetic patch: binary and symlink checks stay in read().
@@ -329,11 +419,7 @@ pub async fn change_diff(
     if section == ChangeSection::Staged {
         args.push("--cached");
     }
-    let (entries, _) = changes(root).await?;
-    let previous = entries
-        .iter()
-        .find(|entry| entry.path == path && entry.section == section)
-        .and_then(|entry| entry.previous_path.as_deref());
+    let previous = entry.previous_path.as_deref();
     args.extend(["--", path]);
     if let Some(previous) = previous {
         args.push(previous);
@@ -341,8 +427,66 @@ pub async fn change_diff(
     git(root, &args).await
 }
 
+/// Index/worktree renames can be absent from one scoped diff. Keep both
+/// endpoints vetoed when the combined porcelain record crosses private storage.
+pub(crate) async fn private_rename_paths(
+    root: &Path,
+    exclusions: &ManagedRecoveryExclusions,
+) -> Result<std::collections::HashSet<String>> {
+    let (prefix, prefix_truncated) = git(root, &["rev-parse", "--show-prefix"]).await?;
+    let (status, truncated) = git(
+        root,
+        &[
+            "status",
+            "--porcelain=v1",
+            "-z",
+            "--untracked-files=all",
+            "--",
+            ".",
+        ],
+    )
+    .await?;
+    if truncated || prefix_truncated {
+        bail!("Git rename boundary information exceeds the read limit");
+    }
+    let prefix = prefix.trim_end_matches('\n');
+    let mut records = status.split('\0');
+    let mut veto = std::collections::HashSet::new();
+    while let Some(record) = records.next() {
+        if record.is_empty() {
+            continue;
+        }
+        if record.len() < 4 || record.as_bytes()[2] != b' ' {
+            bail!("Invalid Git rename boundary record");
+        }
+        if !record.as_bytes()[..2]
+            .iter()
+            .any(|flag| matches!(flag, b'R' | b'C'))
+        {
+            continue;
+        }
+        let previous = records
+            .next()
+            .context("Incomplete Git rename boundary record")?;
+        let path = record[3..].strip_prefix(prefix);
+        let previous = previous.strip_prefix(prefix);
+        if path
+            .map(|path| exclusions.contains(root, path))
+            .transpose()?
+            .unwrap_or(false)
+            || previous
+                .map(|path| exclusions.contains(root, path))
+                .transpose()?
+                .unwrap_or(false)
+        {
+            veto.extend(path.map(str::to_owned));
+            veto.extend(previous.map(str::to_owned));
+        }
+    }
+    Ok(veto)
+}
 pub(crate) async fn git(root: &Path, args: &[&str]) -> Result<(String, bool)> {
-    let mut child = Command::new("git")
+    let mut child = crate::agent_environment::command("git")
         .args([
             "--literal-pathspecs",
             "-c",
@@ -410,7 +554,24 @@ pub(crate) async fn git(root: &Path, args: &[&str]) -> Result<(String, bool)> {
         }
     }
     bytes.truncate(LIMIT);
-    Ok((String::from_utf8_lossy(&bytes).into_owned(), truncated))
+    if truncated
+        && let Err(error) = std::str::from_utf8(&bytes)
+        && error.error_len().is_none()
+    {
+        bytes.truncate(error.valid_up_to());
+    }
+    let text = if args.iter().any(|arg| {
+        matches!(
+            *arg,
+            "-z" | "--show-prefix" | "--show-toplevel" | "--absolute-git-dir"
+        )
+    }) {
+        String::from_utf8(bytes).context("Git 文件路径不是 UTF-8")?
+    } else {
+        // Diff contents are display-only; metadata used as paths must remain exact.
+        String::from_utf8_lossy(&bytes).into_owned()
+    };
+    Ok((text, truncated))
 }
 #[cfg(test)]
 mod tests {
@@ -533,6 +694,7 @@ mod tests {
                 .is::<NotGitRepository>()
         );
     }
+    #[cfg(unix)]
     #[tokio::test]
     async fn explicit_references_resolve_without_expanding_project_access() {
         let root = tempfile::tempdir().unwrap();
@@ -601,6 +763,40 @@ mod tests {
         );
     }
     #[test]
+    fn directory_browser_names_current_folder_and_root_natively() {
+        let temp = tempfile::tempdir().unwrap();
+        let folder = temp.path().join("中文 project");
+        std::fs::create_dir(&folder).unwrap();
+        let root = folder.ancestors().last().unwrap();
+        for (path, expected) in [
+            (&folder, "中文 project"),
+            (&root.to_owned(), root.to_str().unwrap()),
+        ] {
+            let response = browse_directories(path.to_str()).unwrap();
+            let latte_work_protocol::Response::Directories { name, .. } = response else {
+                panic!("expected directory listing");
+            };
+            // Canonical Windows roots use the verbatim prefix.
+            let expected = if path == root {
+                path.canonicalize().unwrap().to_str().unwrap().to_owned()
+            } else {
+                expected.to_owned()
+            };
+            assert_eq!(name.as_deref(), Some(expected.as_str()));
+        }
+    }
+    #[cfg(unix)]
+    #[test]
+    fn directory_browser_preserves_unix_backslashes_in_names() {
+        let temp = tempfile::tempdir().unwrap();
+        let folder = temp.path().join(r"foo\bar");
+        std::fs::create_dir(&folder).unwrap();
+        let response = browse_directories(folder.to_str()).unwrap();
+        assert!(
+            matches!(response, latte_work_protocol::Response::Directories { name: Some(name), .. } if name == r"foo\bar")
+        );
+    }
+    #[test]
     fn directory_picker_bounds_large_listings_and_rejects_files() {
         let root = tempfile::tempdir().unwrap();
         for i in 0..1001 {
@@ -614,6 +810,7 @@ mod tests {
         std::fs::write(&file, "not a folder").unwrap();
         assert!(browse_directories(file.to_str()).is_err());
     }
+    #[cfg(unix)]
     #[test]
     fn traversal_and_symlink_escape_are_denied() {
         let root = tempfile::tempdir().unwrap();
@@ -625,6 +822,7 @@ mod tests {
         std::fs::write(root.path().join("ok"), "text").unwrap();
         assert!(resolve(root.path(), "ok").is_ok());
     }
+    #[cfg(unix)]
     #[tokio::test]
     async fn changes_are_project_scoped_and_preserve_unusual_paths() {
         let root = tempfile::tempdir().unwrap();
@@ -715,5 +913,51 @@ mod tests {
                 .unwrap()
                 .1
         );
+    }
+    #[tokio::test]
+    async fn change_diff_missing_from_bounded_listing_preserves_partial_state() {
+        let root = tempfile::tempdir().unwrap();
+        let run = |args: &[&str]| {
+            let output = std::process::Command::new("git")
+                .args(args)
+                .current_dir(root.path())
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        };
+        run(&["init", "-q"]);
+        run(&["config", "core.autocrlf", "false"]);
+        let paths: Vec<_> = (0..1002)
+            .map(|index| format!("file-{index:04}.txt"))
+            .collect();
+        for path in &paths {
+            std::fs::write(root.path().join(path), b"actual contents\n").unwrap();
+        }
+        let exclusions = ManagedRecoveryExclusions::empty();
+        for section in [ChangeSection::Untracked, ChangeSection::Staged] {
+            if section == ChangeSection::Staged {
+                run(&["add", "."]);
+            }
+            let (entries, partial) = changes_excluding(root.path(), &exclusions).await.unwrap();
+            assert!(partial);
+            assert_eq!(entries.len(), 1000);
+            let missing = paths
+                .iter()
+                .find(|path| !entries.iter().any(|entry| &entry.path == *path))
+                .unwrap();
+            assert!(root.path().join(missing).is_file());
+            let result = change_diff_excluding(root.path(), &exclusions, missing, section)
+                .await
+                .unwrap();
+            assert!(result.0.is_empty());
+            assert!(
+                result.1,
+                "An omitted existing path must remain explicitly partial"
+            );
+        }
     }
 }

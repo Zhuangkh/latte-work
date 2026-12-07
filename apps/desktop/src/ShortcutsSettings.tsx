@@ -1,3 +1,4 @@
+import { shortcutLabel } from "./shortcutLabel";
 import { useState } from "react";
 import { SettingsPane } from "./SettingsPane";
 import {
@@ -154,23 +155,33 @@ export function ShortcutsSettings({
   const [query, setQuery] = useState("");
   const needle = query.trim().toLocaleLowerCase();
 
-  const filteredGroups = SHORTCUT_GROUPS.map((group) => ({
+  const groups = SHORTCUT_GROUPS.map((group) => ({
     ...group,
-    items: needle
-      ? group.items.filter((item) =>
-          [
-            group.title,
-            item.label,
-            item.description,
-            ...item.keys,
-            ...(item.keywords ?? []),
-          ]
-            .join(" ")
-            .toLocaleLowerCase()
-            .includes(needle),
-        )
-      : group.items,
-  })).filter((group) => group.items.length > 0);
+    items: group.items.map((item) => ({
+      ...item,
+      description: shortcutLabel(item.description),
+      keys: item.keys.map((key) => shortcutLabel(key)),
+    })),
+  }));
+  const filteredGroups = groups
+    .map((group) => ({
+      ...group,
+      items: needle
+        ? group.items.filter((item) =>
+            [
+              group.title,
+              item.label,
+              item.description,
+              ...item.keys,
+              ...(item.keywords ?? []),
+            ]
+              .join(" ")
+              .toLocaleLowerCase()
+              .includes(needle),
+          )
+        : group.items,
+    }))
+    .filter((group) => group.items.length > 0);
 
   return (
     <SettingsPane
@@ -193,7 +204,9 @@ export function ShortcutsSettings({
       {filteredGroups.length === 0 ? (
         <EmptyState
           title="没有匹配的快捷键"
-          description="可尝试按功能名称或按键（如 Enter、Esc、⌘）检索。"
+          description={shortcutLabel(
+            "可尝试按功能名称或按键（如 Enter、Esc、⌘）检索。",
+          )}
         />
       ) : (
         filteredGroups.map((group) => (

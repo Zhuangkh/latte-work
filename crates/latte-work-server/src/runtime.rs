@@ -8,6 +8,7 @@ use crate::{
 use anyhow::{Context, Result, bail};
 use futures_util::StreamExt;
 use latte_work_protocol::{EventKind, Response, Session, Status};
+#[cfg(unix)]
 use nix::{
     errno::Errno,
     sys::signal::{Signal, killpg},
@@ -25,12 +26,13 @@ use std::{
 };
 use tokio::{
     io::{AsyncReadExt, AsyncWrite, AsyncWriteExt},
-    process::Child,
     sync::{mpsc, oneshot},
 };
 use tokio_util::codec::{FramedRead, LinesCodec};
 
 mod transport;
+#[cfg(all(test, windows))]
+mod windows_tests;
 use transport::Transport;
 
 pub type Database = Arc<Mutex<Store>>;
@@ -1040,18 +1042,20 @@ pub async fn archive(
 /// Returns whether an actor acknowledged closure.
 pub async fn close(database: &Database, runs: &Runs, id: &str, only_if_idle: bool) -> Result<bool> {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-    db(database, |s| {
-        s.session(id)?;
-        if let Some(reason) = s.unconfirmed_agent_close(id)? {
-            bail!(reason);
-        }
-        Ok(())
-    })?;
     let control = runs
         .lock()
         .map_err(|_| anyhow::anyhow!("执行状态锁异常"))?
         .get(id)
         .map(|r| r.control.clone());
+    db(database, |s| {
+        s.session(id)?;
+        if control.is_none()
+            && let Some(reason) = s.unconfirmed_agent_close(id)?
+        {
+            bail!(reason);
+        }
+        Ok(())
+    })?;
     let actor_closed = control.is_some();
     if let Some(control) = control {
         let (reply, receive) = oneshot::channel();
@@ -1515,9 +1519,45 @@ impl TurnState {
     }
 }
 pub(crate) struct Group {
-    pub(crate) child: Child,
+    #[cfg(unix)]
+    pub(crate) child: tokio::process::Child,
+    #[cfg(windows)]
+    pub(crate) child: latte_work_platform::process::ManagedChild,
+    #[cfg(unix)]
     pub(crate) pid: i32,
+    #[cfg(unix)]
+    _launch_directory: Option<tempfile::TempDir>,
 }
+impl Group {
+    pub(crate) fn spawn(
+        command: &mut impl latte_work_platform::process::SpawnCommand,
+    ) -> std::io::Result<Self> {
+        #[cfg(unix)]
+        {
+            let child = command
+                .command_mut()
+                .kill_on_drop(true)
+                .process_group(0)
+                .spawn()?;
+            let pid = child
+                .id()
+                .ok_or_else(|| std::io::Error::other("Agent PID missing"))?
+                as i32;
+            Ok(Self {
+                child,
+                pid,
+                _launch_directory: command.take_directory(),
+            })
+        }
+        #[cfg(windows)]
+        {
+            Ok(Self {
+                child: latte_work_platform::process::ManagedChild::spawn(command)?,
+            })
+        }
+    }
+}
+#[cfg(unix)]
 impl Drop for Group {
     fn drop(&mut self) {
         // A reaped child's numeric PGID is no longer a signalling authority.
@@ -1537,6 +1577,9 @@ struct Process {
     /// A failed journal write leaves this handle managed for an explicit retry.
     close_blocked: bool,
     close_started: bool,
+    /// Native shutdown evidence survives physical cleanup and explicit retries.
+    native_close_evidence: Option<bool>,
+    close_cleanup_complete: bool,
     adapter: Box<dyn agents::AgentAdapter>,
     binary: String,
     title_job: Option<tokio::task::JoinHandle<()>>,
@@ -1580,19 +1623,28 @@ struct PendingApprovalReply {
     deadline: tokio::time::Instant,
     allow: bool,
 }
+#[cfg(unix)]
+type SidebandStream = tokio::net::UnixStream;
+#[cfg(windows)]
+type SidebandStream = latte_work_platform::pipe::PrivateStream;
 struct AgentSideband {
     listener: agents::Sideband,
-    stream: Option<FramedRead<tokio::net::UnixStream, LinesCodec>>,
+    stream: Option<FramedRead<SidebandStream, LinesCodec>>,
 }
 
 impl AgentSideband {
     async fn read(&mut self) -> Result<String> {
         if self.stream.is_none() {
+            #[cfg(unix)]
             let (stream, _) = self.listener.listener.accept().await?;
-            self.stream = Some(FramedRead::new(
-                stream,
-                LinesCodec::new_with_max_length(1024 * 1024),
-            ));
+            #[cfg(windows)]
+            let (stream, prefix) = self.listener.listener.accept_with_prefix().await?;
+            let framed = FramedRead::new(stream, LinesCodec::new_with_max_length(1024 * 1024));
+            #[cfg(windows)]
+            let mut framed = framed;
+            #[cfg(windows)]
+            framed.read_buffer_mut().extend_from_slice(&[prefix]);
+            self.stream = Some(framed);
         }
         Ok(self
             .stream
@@ -1854,6 +1906,8 @@ impl Process {
         Ok(Self {
             close_blocked: false,
             close_started: false,
+            native_close_evidence: None,
+            close_cleanup_complete: false,
             adapter,
             binary: binary.into(),
             title_job: None,
@@ -1948,7 +2002,7 @@ impl Process {
                     database,
                     id,
                     &session.agent,
-                    prepared,
+                    *prepared,
                     self.adapter.frame_limit(),
                     &self.config,
                     self.active_request_id.as_deref(),
@@ -2370,6 +2424,9 @@ impl Process {
         }
     }
     fn begin_close(&mut self, database: &Database, id: &str) -> Result<()> {
+        if self.close_started {
+            return Ok(());
+        }
         let journal = db(database, |s| {
             if let Some(reason) = s.unconfirmed_agent_close(id)? {
                 bail!(reason);
@@ -2390,7 +2447,9 @@ impl Process {
         // Even a prepared/retired PerTurn actor can own detached auxiliary jobs.
         self.begin_close(database, id)?;
         let (group_confirmed, drain_confirmed) = self.close_transport(true, true).await;
-        finish_native_close(database, id, group_confirmed && drain_confirmed)
+        let result = finish_native_close(database, id, group_confirmed && drain_confirmed);
+        self.close_blocked = result.is_err();
+        result
     }
     async fn close_after_stop_or_failure(
         &mut self,
@@ -2423,7 +2482,9 @@ impl Process {
             self.transport = None;
             self.adapter.transport_closed();
         }
-        finish_native_close(database, id, confirmed)
+        let result = finish_native_close(database, id, confirmed);
+        self.close_blocked = result.is_err();
+        result
     }
     async fn close_transport(
         &mut self,
@@ -2459,7 +2520,9 @@ impl Process {
                 || self.turn_ever_started
                 || self.adapter.has_background_work());
         let requires_drain = require_native_drain && self.adapter.requires_close_drain();
-        let drain_confirmed = if requires_drain {
+        let drain_confirmed = if let Some(previous) = self.native_close_evidence {
+            previous
+        } else if requires_drain {
             matches!(
                 tokio::time::timeout(
                     Duration::from_secs(3),
@@ -2503,29 +2566,65 @@ impl Process {
         };
         let adapter = self.adapter.as_mut();
         let per_turn = adapter.transport_lifetime() == agents::TransportLifetime::PerTurn;
-        let confirmed = transport
+        let mut clean_exit = None;
+        let status_slot = &mut clean_exit;
+        let expect_status =
+            requires_drain && drain_confirmed && self.native_close_evidence.is_none();
+        let outcome = transport
             .terminate_with_auxiliary(
                 per_turn || !require_native_drain,
-                requires_drain && drain_confirmed,
-                move |status| adapter.close_exit_confirmed(status),
+                expect_status,
+                move |status| {
+                    let clean = adapter.close_exit_confirmed(status);
+                    *status_slot = Some(clean);
+                    clean
+                },
                 deadline,
                 auxiliary,
             )
             .await;
-        if confirmed {
-            self.transport = None;
-            self.adapter.transport_closed();
+        if requires_drain && self.native_close_evidence.is_none() {
+            self.native_close_evidence = Some(drain_confirmed && clean_exit.unwrap_or(false));
         }
-        (confirmed, drain_confirmed)
+        self.close_cleanup_complete = outcome.cleaned;
+        if outcome.cleaned {
+            self.transport = None;
+        }
+        (
+            outcome.confirmed(),
+            self.native_close_evidence.unwrap_or(drain_confirmed),
+        )
     }
 }
-async fn close_group(
+#[derive(Clone, Copy)]
+pub(super) struct CloseOutcome {
+    pub(super) cleaned: bool,
+    pub(super) native_exit: bool,
+}
+impl CloseOutcome {
+    pub(super) fn confirmed(self) -> bool {
+        self.cleaned && self.native_exit
+    }
+}
+/// Physical cleanup and native settlement are different facts. An auxiliary-only
+/// failure can be retried without manufacturing a missing native close receipt.
+pub(crate) async fn close_group(
+    group: &mut Group,
+    deadline: tokio::time::Instant,
+    auxiliary: impl std::future::Future<Output = bool>,
+) -> bool {
+    close_native_group(group, deadline, false, |_| true, auxiliary)
+        .await
+        .confirmed()
+}
+#[cfg(unix)]
+async fn close_native_group(
     group: &mut Group,
     deadline: tokio::time::Instant,
     expect_clean_exit: bool,
     exit_confirmed: impl FnOnce(std::process::ExitStatus) -> bool,
     auxiliary: impl std::future::Future<Output = bool>,
-) -> bool {
+) -> CloseOutcome {
     let pid = Pid::from_raw(group.pid);
     let owned = group.child.id().is_some();
     if owned && !expect_clean_exit {
@@ -2539,7 +2638,10 @@ async fn close_group(
     // Per-turn transports can already have reaped their native leader. Never
     // signal that numeric process group after an auxiliary await.
     if !owned {
-        return auxiliary_reaped && !expect_clean_exit;
+        return CloseOutcome {
+            cleaned: auxiliary_reaped,
+            native_exit: !expect_clean_exit,
+        };
     }
     let exit = tokio::time::timeout_at(
         deadline.min(tokio::time::Instant::now() + Duration::from_secs(2)),
@@ -2553,8 +2655,8 @@ async fn close_group(
         Err(Errno::EPERM) => observe_group_retirement(pid, deadline).await,
         Err(_) => false,
     };
-    let native_confirmed = match exit {
-        Ok(Ok(status)) => !expect_clean_exit || exit_confirmed(status),
+    let (reaped, native_exit) = match exit {
+        Ok(Ok(status)) => (true, !expect_clean_exit || exit_confirmed(status)),
         _ => {
             let reaped = matches!(
                 tokio::time::timeout_at(
@@ -2564,11 +2666,15 @@ async fn close_group(
                 .await,
                 Ok(Ok(_))
             );
-            reaped && !expect_clean_exit
+            (reaped, !expect_clean_exit)
         }
     };
-    native_confirmed && group_signaled && auxiliary_reaped
+    CloseOutcome {
+        cleaned: reaped && group_signaled && auxiliary_reaped,
+        native_exit,
+    }
 }
+#[cfg(unix)]
 pub(super) async fn observe_group_retirement(pid: Pid, deadline: tokio::time::Instant) -> bool {
     tokio::time::timeout_at(deadline, async {
         loop {
@@ -2583,6 +2689,34 @@ pub(super) async fn observe_group_retirement(pid: Pid, deadline: tokio::time::In
     })
     .await
     .unwrap_or(false)
+}
+#[cfg(windows)]
+async fn close_native_group(
+    group: &mut Group,
+    deadline: tokio::time::Instant,
+    expect_clean_exit: bool,
+    exit_confirmed: impl FnOnce(std::process::ExitStatus) -> bool,
+    auxiliary: impl std::future::Future<Output = bool>,
+) -> CloseOutcome {
+    // Reaping the root does not release its Job. Observe the unforced native
+    // status before terminating descendants; Job termination is not an ack.
+    let clean_exit = expect_clean_exit
+        && matches!(
+            tokio::time::timeout_at(
+                deadline.min(tokio::time::Instant::now() + Duration::from_secs(2)),
+                group.child.wait(),
+            ).await, Ok(Ok(status)) if exit_confirmed(status)
+        );
+    let closed = tokio::time::timeout_at(deadline, async {
+        let (native, auxiliary) = tokio::join!(group.child.close(Duration::ZERO), auxiliary);
+        native.is_ok() && auxiliary
+    })
+    .await
+    .unwrap_or(false);
+    CloseOutcome {
+        cleaned: closed,
+        native_exit: !expect_clean_exit || clean_exit,
+    }
 }
 fn finish_native_close(database: &Database, id: &str, confirmed: bool) -> Result<()> {
     if !confirmed {
@@ -2605,6 +2739,10 @@ async fn finish_turn(
         let after = crate::task_changes::Snapshot::capture_ephemeral_stored(
             std::path::Path::new(path),
             &db(database, |s| Ok(s.snapshot_dir.clone()))?,
+            &crate::managed_recovery::ManagedRecoveryExclusions::load(
+                database,
+                std::path::Path::new(path),
+            )?,
         )
         .await
         .unwrap_or_else(|e| crate::task_changes::Snapshot::unavailable(e.to_string()));
@@ -2759,10 +2897,8 @@ async fn accept_turn_with_peer_guard(
             ));
         }
         let closed = current.close_confirmed(database, &session.id).await;
-        if current.close_started {
-            *process = None;
-        }
         closed?;
+        *process = None;
     }
     let promote_close = process.is_none();
     let begin_res = if let Some((dl, liveness)) = peer_guard {
@@ -2837,6 +2973,10 @@ async fn accept_turn_with_peer_guard(
                 std::path::Path::new(path),
                 &snapshot_dir,
                 existing_baseline.as_ref(),
+                &crate::managed_recovery::ManagedRecoveryExclusions::load(
+                    database,
+                    std::path::Path::new(path),
+                )?,
             )
             .await
             .unwrap_or_else(|e| crate::task_changes::Snapshot::unavailable(e.to_string()));
@@ -2935,7 +3075,7 @@ async fn accept_turn_with_peer_guard(
     }
     Ok(true)
 }
-#[cfg(test)]
+#[cfg(all(test, unix))]
 #[allow(clippy::too_many_arguments)]
 async fn receive_turn(
     process: &mut Option<Process>,
@@ -3002,6 +3142,13 @@ async fn receive_turn_with_peer_guard(
         )
     })? {
         return Ok(Response::Accepted { duplicate: true });
+    }
+    if process.as_ref().is_some_and(|p| p.close_blocked) {
+        return Err(reject_turn(
+            admission,
+            &turn.request_id,
+            CLOSE_PENDING.into(),
+        ));
     }
     if session.agent == "cursor" {
         agents::cursor::validate_prompt(&turn.text)
@@ -3215,7 +3362,7 @@ async fn actor(
                 }
                 Some(Control::RenameTitle {title,reply}) => {
                     safe_to_close.store(false, Ordering::SeqCst);
-                    if let Some(p)=process.as_mut().filter(|p|p.state.ready) {
+                    if let Some(p)=process.as_mut().filter(|p|!p.close_blocked && p.state.ready) {
                         if p.rename_reply.is_some() {let _=reply.send(Err("标题修改结果待确认，请稍后重试".into()));Ok(())}
                         else {
                             let id=uuid::Uuid::new_v4().to_string();
@@ -3236,7 +3383,7 @@ async fn actor(
                     let result = async {
                         if process.is_none() {
                             let current = db(&database, |s| s.session(&session.id))?;
-                            let mut p = Process::launch(
+                            process = Some(Process::launch(
                                 &database,
                                 &binary,
                                 &current,
@@ -3245,10 +3392,10 @@ async fn actor(
                                 session_open.clone(),
                                 None,
                             )
-                            .await?;
+                            .await?);
+                            let p = process.as_mut().context("Agent process missing")?;
                             let actions = p.adapter.advance(Input::Open)?;
                             p.apply(actions, &database, &session.id).await?;
-                            process = Some(p);
                         }
                         Ok::<_, anyhow::Error>(())
                     }
@@ -3256,13 +3403,14 @@ async fn actor(
                     match result {
                         Ok(()) if process.as_ref().is_some_and(Process::host_prepared) => {
                             let _ = reply.send(Ok(()));
+                            Ok(())
                         }
-                        Ok(()) => opening.push(reply),
+                        Ok(()) => { opening.push(reply); Ok(()) },
                         Err(error) => {
                             let _ = reply.send(Err(error.to_string()));
+                            Err(error)
                         }
                     }
-                    Ok(())
                 }
                 Some(Control::Interrupt { reply }) => async {
                     let pause_result = if immediate.is_some() {
@@ -3637,7 +3785,7 @@ async fn actor(
                 }
                 Some(Control::Cancel { reply, only_if_idle }) => {
                     if !only_if_idle { forwarded.clear(); let _=db(&database,|d|d.uncertain_forwarded(&session.id)); }
-                    if only_if_idle && (immediate.is_some() || !forwarded.is_empty() || process.as_ref().is_some_and(|p| p.turn_active || p.interrupt_ack_pending || !p.state.pending.is_empty() || !p.adapter.can_reconfigure()) || db(&database,|d|Ok(!d.queue_state(&session.id)?.0 && !d.queued(&session.id)?.is_empty())).unwrap_or(true)) {
+                    if only_if_idle && (immediate.is_some() || !forwarded.is_empty() || process.as_ref().is_some_and(|p| p.close_blocked || p.turn_active || p.interrupt_ack_pending || !p.state.pending.is_empty() || !p.adapter.can_reconfigure()) || db(&database,|d|Ok(!d.queue_state(&session.id)?.0 && !d.queued(&session.id)?.is_empty())).unwrap_or(true)) {
                         if let Some(reply) = reply { let _ = reply.send(Err("会话有运行任务、审批或后台任务，请确认后关闭".into())); }
                         continue;
                     }
@@ -3650,9 +3798,23 @@ async fn actor(
                         .is_some_and(|p| p.turn_active && p.background_at_start);
                     let close_unconfirmed = if let Some(p) = process.as_mut() {
                         let result = p.close_confirmed(&database, &session.id).await;
-                        if let Err(error) = &result && !p.close_started {
+                        if let Err(error) = &result
+                            && (!p.close_started || !p.close_cleanup_complete)
+                        {
                             safe_to_close.store(false, Ordering::SeqCst);
-                            if let Some(reply) = reply { let _ = reply.send(Err(error.to_string())); }
+                            let _ = db(&database, |s| {
+                                if s.session(&session.id)?.status.active() {
+                                    s.state(
+                                        &session.id,
+                                        Status::Unknown,
+                                        Some(CLOSE_PENDING.into()),
+                                    )?;
+                                }
+                                Ok(())
+                            });
+                            if let Some(reply) = reply {
+                                let _ = reply.send(Err(error.to_string()));
+                            }
                             continue;
                         }
                         result.is_err()
@@ -3697,6 +3859,7 @@ async fn actor(
                     break;
                 }
                 Some(Control::AnswerQuestion { id, answers, reply }) => {
+                    if process.as_ref().is_some_and(|p| p.close_blocked) { let _ = reply.send(Err(CLOSE_PENDING.into())); continue; }
                     let validation = process.as_ref().and_then(|p| p.state.pending.get(&id)).and_then(|(_, _, questions)| questions.as_ref()).context("问题已过期或不属于当前执行").and_then(|questions| match &answers { Some(answers) => crate::questions::validate(questions, answers), None => Ok(()) });
                     if let Err(error) = validation {
                         let _ = reply.send(Err(error.to_string()));
@@ -3719,7 +3882,7 @@ async fn actor(
                 }
                 Some(Control::Approval { id, allow, reply }) => {
                     async {
-                        let Some(p) = process.as_mut().filter(|p| !p.stopping) else {
+                        let Some(p) = process.as_mut().filter(|p| !p.stopping && !p.close_blocked) else {
                             let _ = reply.send(Err("审批已过期或不属于当前执行".into()));
                             return Ok(());
                         };
@@ -4037,23 +4200,29 @@ async fn actor(
             {
                 let restore = async {
                     let current = db(&database, |s| s.session(&session.id))?;
-                    let mut p = Process::launch(
-                        &database,
-                        &binary,
-                        &current,
-                        &path,
-                        config,
-                        session_open.clone(),
-                        None,
-                    )
-                    .await?;
+                    process = Some(
+                        Process::launch(
+                            &database,
+                            &binary,
+                            &current,
+                            &path,
+                            config,
+                            session_open.clone(),
+                            None,
+                        )
+                        .await?,
+                    );
+                    let p = process.as_mut().context("Agent process missing")?;
                     let actions = p.adapter.advance(Input::Open)?;
                     p.apply(actions, &database, &session.id).await?;
-                    Ok::<_, anyhow::Error>(p)
+                    Ok::<_, anyhow::Error>(())
                 }
                 .await;
-                if let Ok(p) = restore {
-                    process = Some(p);
+                if restore.is_err()
+                    && let Some(p) = process.as_mut()
+                    && p.close_confirmed(&database, &session.id).await.is_ok()
+                {
+                    process = None;
                 }
             }
         }
@@ -4106,11 +4275,14 @@ async fn actor(
             for reply in opening.drain(..) {
                 let _ = reply.send(Err(CLOSE_PENDING.into()));
             }
+            if let Some(p) = process.as_mut() {
+                p.close_blocked = true;
+                safe_to_close.store(false, Ordering::SeqCst);
+                continue;
+            }
             if let Ok(mut map) = runs.lock() {
                 map.remove(&session.id);
             }
-            // Retain durable uncertainty; do not retry close or spawn a replacement.
-            process = None;
             break;
         }
         if process.as_ref().is_some_and(Process::host_prepared) {
@@ -4454,17 +4626,12 @@ pub async fn commands(
     let mut adapter = agents::create(agent)?;
     let start = adapter.advance(Input::DiscoverCommands)?;
     let mut prepared = adapter.command(binary, path, None, config)?;
-    let child = prepared
+    prepared
         .command
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .kill_on_drop(true)
-        .process_group(0)
-        .spawn()
-        .context("无法启动 Agent 读取命令列表")?;
-    let pid = child.id().context("Agent PID missing")? as i32;
-    let mut group = Group { child, pid };
+        .stderr(Stdio::null());
+    let mut group = Group::spawn(&mut prepared.command).context("无法启动 Agent 读取命令列表")?;
     let mut input = group.child.stdin.take().context("Agent stdin missing")?;
     let mut output = FramedRead::new(
         group.child.stdout.take().context("Agent stdout missing")?,
@@ -4494,8 +4661,15 @@ pub async fn commands(
         bail!("Agent 命令发现消息超出限制")
     })
     .await;
-    let _ = killpg(Pid::from_raw(pid), Signal::SIGKILL);
-    let _ = group.child.wait().await;
+    if !close_group(
+        &mut group,
+        tokio::time::Instant::now() + Duration::from_secs(4),
+        std::future::ready(true),
+    )
+    .await
+    {
+        bail!("Agent 命令探针清理未确认");
+    }
     let commands = result.context("读取 Agent 命令超时，请重试")??;
     let skill_paths = adapter.take_discovered_skill_paths();
     let fallback = commands.clone();
@@ -4511,10 +4685,10 @@ pub async fn commands(
     Ok((classified, skill_paths))
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod per_turn_tests;
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 #[path = "runtime_auxiliary_tests.rs"]
 mod auxiliary_tests;
 
@@ -4523,6 +4697,7 @@ mod tests {
     use super::*;
 
     #[tokio::test]
+    #[cfg(unix)]
     async fn auxiliary_close_barrier_runs_before_native_pid_is_reaped() {
         for (command, expect_clean_exit, allow_exit_one, expected) in [
             ("exec sleep 60", false, false, true),
@@ -4542,10 +4717,14 @@ mod tests {
                 .spawn()
                 .unwrap();
             let pid = i32::try_from(child.id().unwrap()).unwrap();
-            let mut group = Group { child, pid };
+            let mut group = Group {
+                child,
+                pid,
+                _launch_directory: None,
+            };
             let owned_during_barrier = Arc::new(AtomicBool::new(false));
             let observed = owned_during_barrier.clone();
-            let confirmed = close_group(
+            let confirmed = close_native_group(
                 &mut group,
                 tokio::time::Instant::now() + Duration::from_secs(5),
                 expect_clean_exit,
@@ -4558,7 +4737,8 @@ mod tests {
                     true
                 },
             )
-            .await;
+            .await
+            .confirmed();
             assert_eq!(confirmed, expected);
             assert!(
                 owned_during_barrier.load(Ordering::SeqCst),
@@ -4569,6 +4749,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg(unix)]
     async fn close_group_confirms_reparented_descendant_zombies_after_leader_exit() {
         use tokio::io::AsyncBufReadExt;
         for _ in 0..40 {
@@ -4585,10 +4766,14 @@ mod tests {
             let stdout = child.stdout.take().unwrap();
             let mut lines = tokio::io::BufReader::new(stdout).lines();
             assert_eq!(lines.next_line().await.unwrap().as_deref(), Some("init"));
-            let mut group = Group { child, pid };
+            let mut group = Group {
+                child,
+                pid,
+                _launch_directory: None,
+            };
             let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
             assert!(
-                close_group(
+                close_native_group(
                     &mut group,
                     deadline,
                     false,
@@ -4596,6 +4781,7 @@ mod tests {
                     std::future::ready(true),
                 )
                 .await
+                .confirmed()
             );
             assert!(observe_group_retirement(Pid::from_raw(pid), deadline).await);
         }
@@ -4827,6 +5013,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg(unix)]
     async fn failed_native_reap_blocks_every_replacement_spawn_until_reconciled() {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::open(&dir.path().join("state.sqlite")).unwrap();

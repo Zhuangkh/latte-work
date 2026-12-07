@@ -433,7 +433,7 @@ impl EphemeralSecretStore {
 #[derive(Clone, Default)]
 pub struct CallerLiveness {
     closed: Arc<AtomicBool>,
-    probe: Option<Arc<Mutex<Option<std::os::unix::net::UnixStream>>>>,
+    probe: Option<Arc<Mutex<Option<latte_work_platform::ipc::PeerProbe>>>>,
 }
 
 impl CallerLiveness {
@@ -441,14 +441,11 @@ impl CallerLiveness {
         Self::default()
     }
 
-    pub fn from_std_clone(stream: Option<std::os::unix::net::UnixStream>) -> Self {
-        if let Some(ref s) = stream {
-            let _ = s.set_nonblocking(true);
-        }
-        Self {
+    pub fn from_stream(stream: &latte_work_platform::ipc::Stream) -> std::io::Result<Self> {
+        Ok(Self {
             closed: Arc::new(AtomicBool::new(false)),
-            probe: stream.map(|s| Arc::new(Mutex::new(Some(s)))),
-        }
+            probe: Some(Arc::new(Mutex::new(Some(stream.peer_probe()?)))),
+        })
     }
 
     pub fn mark_closed_and_release(&self) {
@@ -473,7 +470,7 @@ impl CallerLiveness {
         let Some(ref mut stream) = *guard else {
             return self.closed.load(Ordering::SeqCst);
         };
-        match std::io::Write::write(stream, &[]) {
+        match stream.check() {
             Ok(_) => false,
             Err(err)
                 if matches!(
@@ -5193,6 +5190,7 @@ mod tests {
                 &session.id,
                 EventKind::TurnChanges {
                     changes: TurnChanges {
+                        undo_unavailable: None,
                         request_id: "req-1".into(),
                         summary: latte_work_protocol::ChangeSummary {
                             entries: vec![TaskChange {

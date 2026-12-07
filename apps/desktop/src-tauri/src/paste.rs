@@ -6,6 +6,8 @@ use std::{path::Path, sync::Arc};
 use tauri::State;
 use tokio::{io::AsyncReadExt, sync::Mutex};
 const MAX_FILE: u64 = 64 * 1024 * 1024;
+#[cfg(target_os = "windows")]
+mod windows_clipboard;
 
 #[tauri::command]
 pub fn clipboard_file_paths() -> Result<Vec<String>, String> {
@@ -37,7 +39,14 @@ pub fn clipboard_file_paths() -> Result<Vec<String>, String> {
         }
         Ok(paths)
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "windows")]
+    {
+        windows_clipboard::file_paths(
+            || clipboard_win::Clipboard::new_attempts(10),
+            clipboard_win::formats::FileList,
+        )
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
         Ok(Vec::new())
     }
@@ -224,9 +233,17 @@ pub async fn import_clipboard_file(
 #[tauri::command]
 pub fn copy_image(view: tauri::Webview, mime: String, data: Vec<u8>) -> Result<(), String> {
     crate::browser::check_caller(&view)?;
+    validate_image_size(&data)?;
+    #[cfg(windows)]
+    {
+        let owner = view.window().hwnd().map_err(|e| e.to_string())?;
+        windows_clipboard::copy_image(owner.0.cast(), &mime, &data)
+    }
+    #[cfg(not(windows))]
     copy_image_bytes(&mime, &data)
 }
 
+#[cfg(any(test, not(windows)))]
 fn pasteboard_image_type(mime: &str) -> Result<&'static str, String> {
     match mime.trim().to_ascii_lowercase().as_str() {
         "image/png" => Ok("public.png"),
@@ -242,13 +259,18 @@ fn pasteboard_image_type(mime: &str) -> Result<&'static str, String> {
     }
 }
 
-fn copy_image_bytes(mime: &str, data: &[u8]) -> Result<(), String> {
+fn validate_image_size(data: &[u8]) -> Result<(), String> {
     if data.is_empty() {
         return Err("图片内容为空，无法复制".into());
     }
     if data.len() > 32 * 1024 * 1024 {
         return Err("图片超过 32MB，不支持复制到剪贴板".into());
     }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+fn copy_image_bytes(mime: &str, data: &[u8]) -> Result<(), String> {
     let uti = pasteboard_image_type(mime)?;
     #[cfg(target_os = "macos")]
     {
@@ -263,7 +285,7 @@ fn copy_image_bytes(mime: &str, data: &[u8]) -> Result<(), String> {
         }
         Ok(())
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(any(target_os = "macos", windows)))]
     {
         let _ = uti;
         Err("当前系统暂不支持原生剪贴板图片复制".into())
@@ -283,6 +305,6 @@ mod tests {
         );
         assert!(pasteboard_image_type("image/svg+xml").is_err());
         assert!(pasteboard_image_type("text/plain").is_err());
-        assert!(copy_image_bytes("image/png", &[]).is_err());
+        assert!(validate_image_size(&[]).is_err());
     }
 }

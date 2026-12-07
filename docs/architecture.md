@@ -13,6 +13,24 @@ React UI → Tauri commands → latte-work-client
                                      └─ AgentAdapter → native CLI processes
 ```
 
+`latte-work-platform` provides OS directory lookup, file locks and private storage
+without dependencies on the protocol, configuration, Server or GUI. Platform-specific
+implementations are selected at module boundaries; product paths and retry policy
+remain with callers. Its Windows control-channel backend calls the project-owned
+`latte-work-windows-security` boundary (windows-sys only) for user-only DACLs,
+reparse checks and peer tokens. Unsafe is confined to that crate's private win32
+module; platform and all other callers retain forbid. A second reviewed boundary,
+`latte-work-windows-webview`, owns WebView2 find, capture, site information and scoped site-data calls (see
+[its SAFETY notes](../crates/latte-work-windows-webview/SAFETY.md)). The public
+`ipc::Endpoint`
+now owns transport identity and lock paths. Listener and accepted streams share
+the singleton lease, and connect/accept return only authenticated streams retaining
+their endpoint guard. See [the IPC contract](ipc.md). Ordinary Windows state uses
+parent ACLs; Host Provider/launch files and attachments use verified private leaves.
+Native path and snapshot rules are described below; build, packaging and validation
+commands live in [Development](../DEVELOPMENT.md). The two Windows SAFETY documents
+record the exact FFI ownership and bounds; callers do not gain unsafe allowances.
+
 `latte-work-protocol` contains only serde wire types and TypeScript type export.
 `latte-work-client` owns version handshakes, bounded frames, connection timeouts,
 and local/SSH transport. It knows no Claude message formats.
@@ -25,6 +43,13 @@ per turn. Executable discovery, launch configuration, wire encoding/decoding and
 protocol state remain implementation-owned. The internal transport contract covers
 line-framed stdio and explicit per-turn process retirement, not arbitrary transports.
 `apps/desktop` owns presentation, OS integration and saved host connections.
+Its pending-close journal uses `latte-work-platform` `PrivateDir`/`FileLock` for the
+validated private leaf, and `latte-work-client` launches stdio bridges with
+`CREATE_NO_WINDOW` on Windows. Browser page find/capture uses the reviewed
+`latte-work-windows-webview` boundary, and the SSH askpass helper shares the
+control-channel private pipe. Windows desktop support includes the local sidecar, platform integration, window
+chrome, SSH askpass, WebView2 browser tools, native PDF thumbnails and unsigned x64 per-user NSIS packaging.
+Windows 11 terminals use ConPTY; eligible local NTFS files support Undo.
 
 ## Adapter and Runtime boundary
 
@@ -66,13 +91,25 @@ replacement. An idle daemon drains, removes its socket and releases `server.lock
 before the bundled server starts. The coordinator verifies the replacement on the
 actual socket it forwards. All waits are bounded; no requests are replayed.
 Legacy servers without this handshake require a manual restart, never a forced
-kill. SSH `connect` does not perform automatic upgrades.
+kill. SSH does not perform automatic upgrades. Windows `connect-existing` reaches an independent same-user daemon and can trigger its installed per-user logon task. Unix `connect` retains on-demand startup.
+
+`serve`, `connect`, and `connect-local` call the same platform IPC API; the Unix
+backend preserves the established socket address and the Windows backend uses a
+user-only named pipe. `process::ManagedChild` supervises Agents/probes with Unix
+process groups or owned Windows Jobs; daemon launch and exit notification have
+separate APIs. Shutdown fences admission and checks cleanup before releasing IPC.
+See [process lifecycle](process-lifecycle.md). The Windows core passes native
+fixture E2E, including Windows 11 terminals and Undo. The user reports real local Claude, Windows SSH and installation/upgrade acceptance;
+fixture coverage and platform-specific limits remain distinct (see Development).
+Windows Service deployment is unsupported.
 
 There is no per-project or per-session daemon. Multiple sessions can have
 independent Claude processes. The explicit state-directory option creates an
 isolated instance for testing or a separate installation, not ordinary projects.
 
-Directory mode is 0700 and socket mode is 0600. There is no public TCP listener.
+Unix directory mode is 0700 and socket mode is 0600. Windows ordinary state inherits
+parent ACLs; control/private leaves have the stricter policies in [IPC](ipc.md) and
+[Provider storage](providers.md). There is no public TCP listener.
 SSH uses the user's OpenSSH configuration and host-key verification. The desktop
 can select a local identity file or provide a password through OpenSSH askpass;
 the latter remains in process memory for the current app run and is never saved
@@ -177,9 +214,9 @@ switching project does not move an existing session or persist an empty draft.
 The protocol supports project rename and reversible removal. Removal hides a registered
 project from the catalog without deleting its directory, sessions, or events;
 adding the same canonical directory restores its existing identity and history.
-Projects with running or waiting sessions cannot be removed. Pinning is a local
-desktop preference keyed by host and project ID. The desktop owns project context
-menus and suppresses the WebView's default menus; Finder reveal is local-only and
+Projects with running or waiting sessions cannot be removed. Pinning applies to
+sessions, as described below. The desktop owns project context menus and suppresses
+the WebView's default menus; Finder reveal is local-only and
 resolves a registered project ID through the server before opening its directory.
 
 The protocol supports host-owned model catalogs and a per-turn `send.model` selection.
@@ -203,8 +240,8 @@ by pin time, retaining the original project row and namespacing IDs by host.
 
 The desktop refreshes pinned sessions and the selected project's list every five
 seconds. Its local pin cache preserves shortcuts while a host is unavailable;
-mutations are acknowledged by the owning server. Read/unread is manual; opening
-an unread conversation marks it read. Archived records are accessible from the
+mutations are acknowledged by the owning server. Read acknowledgement follows
+[sidebar activity and unread state](#sidebar-activity-and-unread-state). Archived records are accessible from the
 project's archived-list toggle and remain read-only until restored. Markdown copy
 loads paginated history with size/time/page bounds and copies user/assistant text,
 without raw tool payloads; exceeding a bound reports an error rather than silently
@@ -230,8 +267,9 @@ execution Host only when no Provider is bound; the UI does not read host setting
 
 The protocol supports host-owned PTYs (`terminals`, `create_terminal`, `read_terminal`,
 `write_terminal`, `resize_terminal`, `close_terminal`). Local and SSH use the same
-requests. The server starts the host user's default login shell in a registered
-project directory; the desktop only renders UTF-8 bytes with xterm.js. A terminal
+requests. The server starts the host user's default login shell on Unix, and the selected ConPTY shell
+on Windows, in a registered project directory; the desktop only renders UTF-8 bytes
+with xterm.js. A terminal
 is a full user shell, not the read-only file preview or an agent approval channel.
 
 Creation uses a client UUID, is idempotent for that live terminal, and rejects
@@ -242,10 +280,14 @@ The output cursor counts bytes; xterm's streaming decoder handles split Unicode.
 
 Each host permits 16 open terminals (including exited tabs), each with a 1 MiB
 output ring and 64 KiB read batches. Overrun is explicit. Input frames are at most
-16 KiB, with bounded UI/server queues and a 2-second write deadline. Nonblocking
-PTY I/O threads are cancellable. Dimensions are limited to 2–500 columns and
-1–300 rows. Close hangs up the shell and kills its foreground job, with a bounded
-shell kill fallback. Deliberately detached processes have ordinary shell semantics.
+16 KiB, with bounded UI/server queues and a 2-second write deadline. Unix uses
+nonblocking PTY I/O; Windows isolates synchronous ConPTY I/O in a Job-owned helper.
+Dimensions are limited to 2–500 columns and 1–300 rows. Close retains the registry
+entry until cleanup is confirmed; failure remains retryable and vetoes Undo/upgrade.
+Owned-resource batches close concurrently. Unix hangs up the shell and kills its
+foreground job with a bounded kill fallback; deliberately detached Unix processes
+retain ordinary shell semantics. Windows closes the entire owned Job, including
+remaining descendants after the root exits. See the platform-specific terminal and Undo rules below.
 
 Sidebar state belongs only to the conversation ID. Local storage retains its
 ordered tabs, selection, file location, visibility, expansion and width. First
@@ -342,3 +384,126 @@ worktrees inside umbrella project directories.
 The optional right-pane browser (`apps/desktop`) uses an isolated WebKit surface
 with bounded site-data inspection/clearing and localhost favicon guards; it never
 acts as an Agent execution or permission-approval channel.
+## Native paths and Windows snapshots
+
+Host absolute paths remain native `Path`/`PathBuf` values. Protocol-relative paths
+are encoded from components with `/`; Unix backslashes remain filename characters.
+Paths that cannot be represented in a required UTF-8 protocol field fail explicitly.
+Git path metadata is decoded strictly; lossy display previews never become paths.
+Windows rejects drive-relative, UNC/device, ADS, reserved DOS and trailing-dot/space
+aliases, and checks reparse points before canonical containment. These rules also
+apply to attachment names; external references retain explicit reference authorization.
+Git status and review stay within the registered project, including nested projects.
+Git's `/dev/null` diff sentinel is distinct from a filesystem path; isolated global
+Git configuration uses an actual empty temporary file.
+
+Persisted root identity keeps Unix `[device,inode]` serialization unchanged and adds
+`windows_v1` with volume serial and all 128 file-ID bits. Platform identities cannot
+match across systems. `windows_files_v1` records file identity, owner/group/DACL and
+supported attributes instead of fabricating Unix modes. Content and metadata are
+read from the same opened object and checked for changes. Legacy Windows history
+remains readable, with an explicit `undo_unavailable` reason when restoration metadata
+is absent; current files cannot supply missing historical metadata. Legacy non-Git
+snapshots that did not assess Windows Undo eligibility remain explicitly unverifiable;
+this capability does not make every historical snapshot undoable.
+
+## Windows terminal backend
+
+The shared terminal registry owns project/UUID validation, queues, output cursors
+and create/close confirmation. Windows starts the same Server's internal `__terminal`
+helper suspended, assigns it to a non-inheritable kill-on-close Job, then resumes it.
+The helper creates the pseudoconsole and selected shell and exchanges bounded stdio frames without another
+listener. Blocking console I/O and close remain isolated in that disposable helper.
+
+An explicit `LATTE_WORK_SHELL` must name an existing absolute executable, such as Git Bash. Otherwise the Server resolves PowerShell 7, Windows PowerShell 5.1, then cmd. It uses absolute PATH entries and standard Windows installation directories, skipping the project working directory. PowerShell starts with `-NoLogo` and cmd with `/D`. The selected executable supplies the terminal title. Test-fixture builds alone may disable profiles. Shell cwd
+converts local verbatim-drive spelling for pwsh without changing file authorization.
+The helper clears its inherited ignore-Ctrl+C flag; Ctrl+C remains terminal input,
+and bytes lost while the shell interrupts are never replayed. Raw UTF-8/VT forwarding
+does not guarantee that every console program uses Unicode output encoding.
+
+Close bypasses the input queue and continues draining output. Success requires helper
+exit and an empty Job; blocked cleanup forces the Job closed. A close call waits at
+most four seconds. Failure keeps registry ownership and remains retryable; caller
+cancellation cannot establish closure. Disconnection retains the terminal, while
+daemon restart never recreates it or replays commands. Windows 10, other shells,
+user-profile variations, full-screen TUI/IME interaction and long-running concurrency
+need their own evidence rather than being inferred from fixture success.
+
+## Per-turn restoration and Windows Undo
+
+A request is persisted before its baseline is captured and native dispatch begins.
+Frozen before/after bytes drive historical turn diffs, independently of HEAD and later
+edits. Capture is bounded to 1,000 files, 512 KiB per file, 8 MiB total and 12 seconds;
+Windows permission metadata has separate 64 KiB/file and 8 MiB total limits.
+Incomplete collection and unfinished background children cannot become a complete
+undoable result. Attribution is temporal: independent writers may appear in changes.
+
+Undo requires the latest complete turn, no active host tasks/background work/open
+terminals, and exact stored after-image matches. Host admission blocks new writes;
+overlapping idle Agent runtimes close first. The owned admission guard stays with the
+blocking restore worker through preparation, publication and durable outcome, even
+if its caller disconnects. Git index and refs remain unchanged.
+
+Windows supports additions, modifications and deletions of eligible local NTFS regular
+files in Git and non-Git projects, including empty/binary/CRLF content. It restores
+saved before bytes, restorable owner/group/
+DACL protection/inheritance, and readonly/hidden/system/archive attributes. It refuses:
+
+- Missing/partial/legacy restoration metadata, metadata-only turns, non-latest turns,
+  or unfinished/background/terminal resources.
+- Network/mapped or non-NTFS volumes, reparse/junction/symlink paths, ADS, multiple hard
+  links, short-name aliases, `.git` aliases, missing parents and unsupported attributes
+  such as compression/encryption.
+- Changed after bytes, identity, ACL or attributes; occupied or readonly targets; or
+  before metadata that cannot be recreated with the current user's ordinary rights.
+
+No elevation, ownership takeover or temporary ACL widening is attempted. File IDs,
+timestamps, SACL auditing, empty directories and whole deleted directory trees are
+not restored. The Windows directory identity comparison recognizes casing aliases.
+
+Git recovery continues to use `<gitdir>/latte-work-undo/<attemptUUID>` and the existing
+`windows_undo_recovery_v1` intent. This does not classify every Git recovery root as
+private managed storage. Non-Git Undo lazily creates a separate private namespace
+at `<project>/.latte-work-undo`, with one child per attempt UUID. A v2 registration
+in the daemon's SQLite store and a flushed `owner.json` manifest (at most 64 KiB)
+must agree on kind/version, store UUID, project/namespace paths and native identities.
+Protected ACLs and retained directory handles are also verified. Registration commits
+before attempt creation and before-image staging; the non-Git durable intent uses
+`windows_undo_recovery_v2` and includes the managed registration.
+
+Only verified registered managed roots are excluded from live capture, file listings
+and workspace diffs, including Git force-tracked paths and both rename endpoints.
+Identity checks cover casing aliases and overlapping projects; merely naming an
+ordinary directory `.latte-work-undo` does not hide its contents. Frozen historical
+turn patches and Git commit/blob views keep their existing semantics.
+
+The registry and manifest prevent accidental collisions; they do not defend against
+a malicious same-user process. Existing namespace collisions, identity/manifest
+mismatches and recognizable orphaned stores fail closed. A lost or alternate daemon
+database cannot adopt an existing namespace. No automatic repair, adoption, deletion
+or garbage collection occurs. Attempt directories and displaced originals are kept
+after both success and failure.
+
+Restoration pins the root and parents, validates every after-image, and prepares all
+same-directory before-image files before touching targets. A staged file receives its
+recorded security and exact readback before content is written, then attributes/flush
+and metadata verification. Preparation failure removes only owned temporary files.
+Before restoration mutates any target, the worker durably records **Unknown**.
+It retains each validated source handle, moves the original into its same-volume
+recovery attempt through that handle, then publishes the verified before-image with
+no replacement. Undo of an added file leaves its original in recovery and verifies
+that the project path is absent. Undo of a deleted file also uses no-replace
+publication, so a newly occupied destination cannot be overwritten.
+Only complete restoration and readback records **Reverted**. Repeated successful Undo
+returns the saved outcome without overwriting later edits. Failure/restart stays
+Unknown, with no automatic retry or rollback. Preparation/publication each have a
+12-second budget checked at file boundaries, not a promise to interrupt kernel I/O.
+
+Retained source handles reject ordinary writers and deleters; independent external
+editors are not globally locked. An editor can occupy the destination after displacement,
+in which case publication fails without replacing that file and the displaced original
+remains in recovery. Multi-file Undo is nontransactional: failure may leave only some
+files restored. It does not recreate deleted directory trees. A killed worker may also
+leave `.latte-undo-*` staging files with the restored permissions; users must inspect
+these and the retained recovery attempt alongside the Unknown workspace. Restart
+neither cleans them automatically nor resumes the operation.

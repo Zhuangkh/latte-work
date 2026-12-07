@@ -8,18 +8,50 @@ interface ScopeEntry {
   dirs: string[];
 }
 
+function isWindowsDrivePath(path: string): boolean {
+  return /^[A-Za-z]:[\\/]/.test(path);
+}
+
+function isWindowsUncPath(path: string): boolean {
+  return /^\\\\[^\\]+\\[^\\]+/.test(path);
+}
+
+function isWindowsTerminalPath(path: string): boolean {
+  return isWindowsDrivePath(path) || isWindowsUncPath(path);
+}
+
+function stripWindowsVerbatim(path: string): string {
+  if (/^\\\\\?\\UNC\\/i.test(path)) {
+    return `\\\\${path.slice(8)}`;
+  }
+  if (path.startsWith("\\\\?\\")) {
+    return path.slice(4);
+  }
+  return path;
+}
+
 export function trimTrailingSlash(path: string): string {
-  return path.length > 1 ? path.replace(/\/+$/, "") : path;
+  const clean = stripWindowsVerbatim(path);
+  if (isWindowsDrivePath(clean)) {
+    const normalized = clean.replace(/\//g, "\\");
+    return normalized.length > 3 ? normalized.replace(/\\+$/, "") : normalized;
+  }
+  if (isWindowsUncPath(clean)) {
+    return clean.replace(/[\\/]+$/, "");
+  }
+  return clean.length > 1 ? clean.replace(/\/+$/, "") : clean;
 }
 
 export function normalizeTerminalPath(path: string | undefined): string | null {
   if (!path) return null;
-  const trimmed = path.trim();
-  if (
-    !trimmed.startsWith("/") ||
-    trimmed.length > 4096 ||
-    trimmed.includes("\0")
-  ) {
+  const trimmed = stripWindowsVerbatim(path.trim());
+  if (trimmed.length > 4096 || trimmed.includes("\0")) {
+    return null;
+  }
+  if (isWindowsTerminalPath(trimmed)) {
+    return trimTrailingSlash(trimmed);
+  }
+  if (!trimmed.startsWith("/")) {
     return null;
   }
   return trimTrailingSlash(trimmed);
@@ -27,8 +59,8 @@ export function normalizeTerminalPath(path: string | undefined): string | null {
 
 export function pathBasename(path: string): string {
   const clean = trimTrailingSlash(path);
-  if (clean === "/") return "/";
-  const idx = clean.lastIndexOf("/");
+  if (clean === "/" || /^[A-Za-z]:\\$/.test(clean)) return clean;
+  const idx = Math.max(clean.lastIndexOf("/"), clean.lastIndexOf("\\"));
   return idx >= 0 ? clean.slice(idx + 1) : clean;
 }
 
@@ -39,6 +71,17 @@ export function formatTerminalDirectorySubtitle(
   const cleanTarget = trimTrailingSlash(targetPath);
   if (!projectPath) return cleanTarget;
   const cleanRoot = trimTrailingSlash(projectPath);
+  if (isWindowsTerminalPath(cleanTarget) || isWindowsTerminalPath(cleanRoot)) {
+    if (cleanTarget.toLowerCase() === cleanRoot.toLowerCase()) {
+      return cleanTarget;
+    }
+    const prefix = cleanRoot.endsWith("\\") ? cleanRoot : `${cleanRoot}\\`;
+    if (cleanTarget.toLowerCase().startsWith(prefix.toLowerCase())) {
+      const rel = cleanTarget.slice(prefix.length).replace(/\\/g, "/");
+      return rel.length > 48 ? `…/${rel.slice(-45)}` : rel;
+    }
+    return cleanTarget;
+  }
   if (cleanTarget === cleanRoot) return cleanRoot;
   if (cleanTarget.startsWith(`${cleanRoot}/`)) {
     const rel = cleanTarget.slice(cleanRoot.length + 1);
@@ -49,10 +92,15 @@ export function formatTerminalDirectorySubtitle(
 
 /**
  * Clear any half-typed prompt characters via Ctrl+E + Ctrl+U and switch into
- * `targetPath` using POSIX single-quote escaping.
+ * `targetPath` using POSIX single-quote escaping (or PowerShell quoting on
+ * Windows paths).
  */
 export function shellCdCommand(targetPath: string): string {
   const clean = trimTrailingSlash(targetPath);
+  if (isWindowsTerminalPath(clean)) {
+    const escaped = clean.replace(/'/g, "''");
+    return `Set-Location -LiteralPath '${escaped}'\r`;
+  }
   const escaped = clean.replace(/'/g, "'\\''");
   return `\x05\x15cd -- '${escaped}'\r`;
 }

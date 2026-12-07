@@ -1,19 +1,21 @@
 import { useEffect, useRef, useState } from "react";
 import { ArrowLeft, ChevronRight, Folder, LoaderCircle } from "lucide-react";
 import { connect, message, request, type Host } from "./api";
-import type { Response } from "./protocol";
+import type { PathSyntax, Response } from "./protocol";
 import { Button, InputGroup, NoticeBanner, TextInput } from "./ui";
 
 export function RemoteFolderBrowser({
   host,
   initialPath,
+  onPathSyntax,
   cancel,
   select,
 }: {
   host: Host;
   initialPath: string;
+  onPathSyntax?: (syntax: PathSyntax | undefined) => void;
   cancel: () => void;
-  select: (path: string) => void;
+  select: (path: string, name?: string) => void;
 }) {
   const [listing, setListing] =
     useState<Extract<Response, { kind: "directories" }>>();
@@ -22,7 +24,7 @@ export function RemoteFolderBrowser({
   const [loading, setLoading] = useState(false);
   const generation = useRef(0);
 
-  async function browse(target: string | null) {
+  async function browse(target: string | null, name?: string) {
     const ticket = ++generation.current;
     setLoading(true);
     setError("");
@@ -39,7 +41,11 @@ export function RemoteFolderBrowser({
       if (ticket !== generation.current) return;
       if (response.kind !== "directories")
         throw new Error("此 Server 不支持文件夹浏览，请更新远程 Server");
-      setListing(response);
+      onPathSyntax?.(hello.path_syntax);
+      setListing({
+        ...response,
+        name: response.name ?? (response.path === target ? name : undefined),
+      });
       setPath(response.path);
     } catch (e) {
       if (ticket === generation.current) setError(message(e));
@@ -98,7 +104,7 @@ export function RemoteFolderBrowser({
               <button
                 type="button"
                 key={entry.path}
-                onClick={() => void browse(entry.path)}
+                onClick={() => void browse(entry.path, entry.name)}
               >
                 <Folder size={16} />
                 <span>{entry.name}</span>
@@ -125,7 +131,7 @@ export function RemoteFolderBrowser({
           variant="primary"
           size="md"
           disabled={loading || !listing || !!error || path !== listing.path}
-          onClick={() => listing && select(listing.path)}
+          onClick={() => listing && select(listing.path, listing.name)}
         >
           选择此文件夹
         </Button>

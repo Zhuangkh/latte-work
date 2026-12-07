@@ -2,13 +2,13 @@
 //! No passwords, prompts or Provider secrets.
 use crate::{Connections, Host};
 use latte_work_client::{Client, CloseReceipt};
+use latte_work_platform::{fs::PrivateDir, lock::FileLock};
 use latte_work_protocol::lifecycle::{RESOURCE_BATCH_LIMIT, Resource};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeSet, HashSet},
-    fs::{File, OpenOptions},
+    fs::{File, TryLockError},
     io::{Read, Write},
-    os::unix::fs::{OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
 };
 
@@ -40,55 +40,50 @@ const RECOVERY_PAGE_LIMIT: usize = 128;
 fn directory(app: &tauri::AppHandle) -> Result<PathBuf, String> {
     Ok(crate::app_config_dir(app)?.join("pending-resources"))
 }
-fn prepare_directory(directory: &Path) -> Result<(), String> {
-    if directory
-        .symlink_metadata()
-        .is_ok_and(|m| m.file_type().is_symlink())
+/// The validated private leaf stays pinned for as long as the lock is held.
+struct LockedDir {
+    _directory: PrivateDir,
+    _lock: FileLock,
+}
+fn prepare_directory(path: &Path) -> Result<PrivateDir, String> {
+    // The app config parent is ordinary state; only the leaf is strictly private.
+    // Windows PrivateDir creates the leaf alone, so create missing parents first.
+    if let Some(parent) = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
     {
-        return Err("关闭记录目录不能是符号链接".into());
+        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
-    std::fs::create_dir_all(directory).map_err(|e| e.to_string())?;
-    std::fs::set_permissions(directory, std::fs::Permissions::from_mode(0o700))
-        .map_err(|e| e.to_string())
+    let directory = PrivateDir::prepare(path).map_err(|e| e.to_string())?;
+    Ok(directory)
 }
-struct DirectoryLock(File);
-
-impl Drop for DirectoryLock {
-    fn drop(&mut self) {
-        // Release flock before closing the descriptor so transient file-table
-        // duplication during concurrent subprocess spawns cannot extend the
-        // lock past this guard's lifetime.
-        let _ = self.0.unlock();
-    }
-}
-
-fn lock(directory: &Path) -> Result<DirectoryLock, String> {
-    prepare_directory(directory)?;
-    let path = directory.join("pending.lock");
-    regular(&path)?;
-    let file = OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .read(true)
-        .write(true)
-        .mode(0o600)
-        .open(path)
-        .map_err(|e| e.to_string())?;
-    file.try_lock()
-        .map_err(|_| "关闭记录正在处理，请稍后重新连接".to_string())?;
-    Ok(DirectoryLock(file))
+fn lock(path: &Path) -> Result<LockedDir, String> {
+    let directory = prepare_directory(path)?;
+    let lock =
+        FileLock::try_acquire(&directory.path().join("pending.lock")).map_err(
+            |error| match error {
+                TryLockError::WouldBlock => "关闭记录正在处理，请稍后重新连接".to_string(),
+                TryLockError::Error(error) => error.to_string(),
+            },
+        )?;
+    Ok(LockedDir {
+        _directory: directory,
+        _lock: lock,
+    })
 }
 fn regular(path: &Path) -> Result<(), String> {
     match path.symlink_metadata() {
-        Ok(m) if m.is_file() => Ok(()),
+        Ok(m) if m.is_file() && !latte_work_platform::fs::is_link(&m) => Ok(()),
         Ok(_) => Err("关闭记录必须为普通文件".into()),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(e) => Err(e.to_string()),
     }
 }
-fn write(directory: &Path, intent: &Intent) -> Result<(), String> {
+fn write(path: &Path, intent: &Intent) -> Result<(), String> {
+    let directory = prepare_directory(path)?;
     let owner = uuid::Uuid::parse_str(&intent.owner_id).map_err(|e| e.to_string())?;
-    let path = directory.join(format!("{owner}.json"));
+    let name = format!("{owner}.json");
+    let path = directory.path().join(&name);
     regular(&path)?;
     if intent.hosts.is_empty() {
         match std::fs::remove_file(path) {
@@ -101,25 +96,28 @@ fn write(directory: &Path, intent: &Intent) -> Result<(), String> {
     if data.len() as u64 > LIMIT {
         return Err("关闭记录超过大小限制".into());
     }
-    let temp = directory.join(format!("{owner}.{}.tmp", uuid::Uuid::new_v4()));
+    let temp = directory
+        .tempfile(&format!("{owner}."), ".tmp")
+        .map_err(|e| e.to_string())?;
     let result = (|| -> std::io::Result<()> {
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&temp)?;
+        let mut file = temp.as_file();
         file.write_all(&data)?;
         file.sync_all()?;
-        std::fs::rename(&temp, &path)?;
-        File::open(directory)?.sync_all()
+        temp.persist(&path).map_err(|e| e.error)?;
+        #[cfg(unix)]
+        File::open(directory.path())?.sync_all()?;
+        Ok(())
     })();
-    if result.is_err() {
-        let _ = std::fs::remove_file(temp);
-    }
     result.map_err(|e| e.to_string())
 }
 fn read(path: &Path) -> Result<Intent, String> {
-    regular(path)?;
+    let parent = path.parent().ok_or("关闭记录缺少目录")?;
+    let directory = prepare_directory(parent)?;
+    let name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or("无效关闭记录文件名")?;
+    directory.protect_file(name).map_err(|e| e.to_string())?;
     let mut data = Vec::new();
     File::open(path)
         .map_err(|e| e.to_string())?
@@ -154,6 +152,7 @@ fn same_target(a: &Host, b: &Host) -> bool {
         && a.ssh == b.ssh
         && a.port == b.port
         && a.server_path == b.server_path
+        && a.platform == b.platform
         && a.identity_file == b.identity_file
         && a.auth == b.auth
 }
@@ -192,7 +191,7 @@ impl QuitJournal {
     async fn begin_in(directory: PathBuf, state: &Connections) -> Result<Self, String> {
         let initial = capture(state).await?;
         if !initial.hosts.is_empty() {
-            prepare_directory(&directory)?;
+            let _private = prepare_directory(&directory)?;
             let path = directory.join(format!("{}.json", initial.owner_id));
             regular(&path)?;
             if path.try_exists().map_err(|error| error.to_string())? {
@@ -543,8 +542,35 @@ async fn finish_adoption(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+    #[cfg(unix)]
+    use std::os::unix::fs::PermissionsExt;
+
+    pub(crate) fn fixture_binary(path: &Path) -> PathBuf {
+        #[cfg(unix)]
+        {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).unwrap();
+            path.to_owned()
+        }
+        #[cfg(windows)]
+        {
+            let script = path.with_extension("py");
+            // Fixture audit logs use the same byte spelling on both hosts.
+            let source = std::fs::read_to_string(path)
+                .unwrap()
+                .replace(".open('a')", ".open('a', newline='')");
+            std::fs::write(&script, source).unwrap();
+            std::fs::remove_file(path).unwrap();
+            let launcher = path.with_extension("cmd");
+            std::fs::write(
+                &launcher,
+                "@echo off\r\nset PYTHONUTF8=1\r\npython.exe -u \"%~dp0bridge.py\" %*\r\n",
+            )
+            .unwrap();
+            launcher
+        }
+    }
     fn host() -> Host {
         serde_json::from_value(serde_json::json!({"id":"local", "name":"本机", "ssh":null}))
             .unwrap()
@@ -596,7 +622,7 @@ for line in sys.stdin:
 "#,
         )
         .unwrap();
-        std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let binary = fixture_binary(&binary);
         let state = Connections::default();
         let owner = state.owner_id().to_owned();
         let mut recovery_client = Client::local(&binary, Some(&directory)).await.unwrap();
@@ -667,11 +693,18 @@ for line in sys.stdin:
         write(&directory, &intent).unwrap();
         let path = directory.join(format!("{}.json", intent.owner_id));
         assert_eq!(read(&path).unwrap().hosts[0].server_id, "old-server");
-        assert_eq!(path.metadata().unwrap().permissions().mode() & 0o777, 0o600);
-        assert_eq!(
-            directory.metadata().unwrap().permissions().mode() & 0o777,
-            0o700
-        );
+        #[cfg(unix)]
+        {
+            assert_eq!(path.metadata().unwrap().permissions().mode() & 0o777, 0o600);
+            assert_eq!(
+                directory.metadata().unwrap().permissions().mode() & 0o777,
+                0o700
+            );
+        }
+        PrivateDir::prepare(&directory)
+            .unwrap()
+            .protect_file(path.file_name().unwrap().to_str().unwrap())
+            .unwrap();
         assert!(!std::fs::read_to_string(&path).unwrap().contains("password"));
         let mut different = host();
         different.ssh = Some("other-target".into());
@@ -686,9 +719,12 @@ for line in sys.stdin:
         let outside = directory.join("outside");
         std::fs::write(&outside, "private").unwrap();
         let path = directory.join("alias.json");
-        std::os::unix::fs::symlink(&outside, &path).unwrap();
-        assert!(read(&path).is_err());
-        std::fs::remove_file(&path).unwrap();
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&outside, &path).unwrap();
+            assert!(read(&path).is_err());
+            std::fs::remove_file(&path).unwrap();
+        }
         std::fs::write(
             &path,
             serde_json::to_vec(&Intent {
@@ -704,7 +740,6 @@ for line in sys.stdin:
     }
     #[tokio::test]
     async fn reconnect_closes_local_resources_but_only_adopts_remote_resources() {
-        use std::os::unix::fs::PermissionsExt;
         for remote in [false, true] {
             let directory =
                 std::env::temp_dir().join(format!("lw-pending-{}", uuid::Uuid::new_v4()));
@@ -726,7 +761,7 @@ for line in sys.stdin:
     else: response={'kind':'error','code':'unexpected','message':'No Open or Send allowed'}
     print(json.dumps(response),flush=True)
 "#).unwrap();
-            std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o700)).unwrap();
+            let binary = fixture_binary(&binary);
             let mut host = host();
             if remote {
                 host.id = "remote".into();
@@ -795,7 +830,7 @@ for line in sys.stdin:
 "#,
         )
         .unwrap();
-        std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let binary = fixture_binary(&binary);
         let mut host = host();
         host.ssh = Some("ssh".into());
         let owner = uuid::Uuid::new_v4().to_string();
@@ -927,7 +962,7 @@ for line in sys.stdin:
     else: raise AssertionError('recovery must not Open or Send: '+str(r))
     print(json.dumps(out),flush=True)
 "#).unwrap();
-            std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o700)).unwrap();
+            let binary = fixture_binary(&binary);
             drop(guard);
             for target in ["app-b", "app-c"] {
                 let mut client = Client::local(&binary, Some(&directory)).await.unwrap();
@@ -1018,7 +1053,7 @@ for line in sys.stdin:
 "#,
         )
         .unwrap();
-        std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let binary = fixture_binary(&binary);
         drop(guard);
         let mut client = Client::local(&binary, Some(&directory)).await.unwrap();
         let mut cleanups = 0;
@@ -1128,7 +1163,7 @@ for line in sys.stdin:
     else: raise AssertionError('No Open/Send during recovery: '+str(r))
     print(json.dumps(out),flush=True)
 "#).unwrap();
-        std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let binary = fixture_binary(&binary);
         drop(guard);
         let mut client = Client::local(&binary, Some(&directory)).await.unwrap();
         let path = directory.join(format!("{owner}.json"));
@@ -1251,7 +1286,7 @@ for line in sys.stdin:
 "#,
         )
         .unwrap();
-        std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let binary = fixture_binary(&binary);
         drop(guard);
         let state = Connections::default();
         let owner = uuid::Uuid::from_u128(RECOVERY_PAGE_LIMIT as u128 + 1).to_string();
@@ -1334,14 +1369,12 @@ for line in sys.stdin:
     }
 
     #[test]
-    fn directory_lock_releases_flock_even_while_duplicated_descriptor_is_open() {
+    fn directory_lock_releases_when_guard_drops() {
         let directory = std::env::temp_dir().join(format!("lw-lock-dup-{}", uuid::Uuid::new_v4()));
         let guard = lock(&directory).unwrap();
-        let duplicated = guard.0.try_clone().unwrap();
         assert!(lock(&directory).is_err());
         drop(guard);
         let reacquired = lock(&directory).unwrap();
-        drop(duplicated);
         drop(reacquired);
         std::fs::remove_dir_all(directory).unwrap();
     }

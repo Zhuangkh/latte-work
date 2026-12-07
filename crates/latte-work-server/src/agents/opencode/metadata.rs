@@ -6,6 +6,7 @@ use super::{
 use crate::runtime::Group;
 use anyhow::{Context, Result, bail, ensure};
 use futures_util::StreamExt;
+use latte_work_platform::process::PreparedCommand;
 use latte_work_protocol::{
     AgentCommandKind, AgentEnvironment, AgentInfo, AgentPermissionMode, AgentSlashCommand, Effort,
     Response,
@@ -14,12 +15,20 @@ use serde_json::{Value, json};
 use std::{collections::BTreeMap, process::Stdio, time::Duration};
 use tokio::{
     io::AsyncWriteExt,
-    process::{ChildStdin, ChildStdout, Command},
+    process::{ChildStdin, ChildStdout},
 };
 use tokio_util::codec::{FramedRead, LinesCodec};
 
-pub(super) fn command(binary: &str, cwd: Option<&str>, environment: &AgentEnvironment) -> Command {
-    let mut command = crate::agent_environment::command(binary);
+pub(super) fn command(
+    binary: &str,
+    cwd: Option<&str>,
+    environment: &AgentEnvironment,
+) -> PreparedCommand {
+    let mut command = crate::agent_environment::configured_command(
+        binary,
+        cwd.map(std::path::Path::new),
+        environment,
+    );
     command.arg("acp").envs(&environment.0);
     if let Some(cwd) = cwd {
         command.current_dir(cwd);
@@ -206,17 +215,12 @@ struct Probe {
 }
 
 impl Probe {
-    fn spawn(mut command: tokio::process::Command) -> Result<Self> {
-        let child = command
+    fn spawn(mut command: PreparedCommand) -> Result<Self> {
+        command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .kill_on_drop(true)
-            .process_group(0)
-            .spawn()
-            .context("无法启动 OpenCode ACP 探针")?;
-        let pid = child.id().context("OpenCode ACP PID missing")? as i32;
-        let mut group = Group { child, pid };
+            .stderr(Stdio::null());
+        let mut group = Group::spawn(&mut command).context("无法启动 OpenCode ACP 探针")?;
         let input = group
             .child
             .stdin

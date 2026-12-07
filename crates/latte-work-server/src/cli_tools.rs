@@ -11,25 +11,22 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
     collections::HashMap,
-    ffi::OsString,
-    os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
     sync::{Mutex, OnceLock},
     time::Duration,
 };
-use tokio::{
-    io::AsyncWriteExt,
-    net::{UnixListener, UnixStream},
-    time::Instant,
-};
+use tokio::{io::AsyncWriteExt, time::Instant};
 use tokio_util::codec::{FramedRead, LinesCodec};
 use uuid::Uuid;
 
 pub const ENV_SOCKET: &str = "LATTE_CONTINUE_SOCKET";
 pub const ENV_TOKEN: &str = "LATTE_CONTINUE_TOKEN";
-const SOCKET_NAME: &str = "cli.sock";
+const ENDPOINT_DIR: &str = "cli";
 const BIN_DIR_NAME: &str = "bin";
+#[cfg(unix)]
 const CLI_BINARY_NAME: &str = "latte-continue";
+#[cfg(windows)]
+const CLI_BINARY_NAME: &str = "latte-continue.exe";
 
 static TOKENS: OnceLock<Mutex<HashMap<PathBuf, String>>> = OnceLock::new();
 
@@ -180,50 +177,46 @@ enum CliWireResponse {
     },
 }
 
-/// Provision `state_dir/bin/latte-continue` and bind the authenticated `state_dir/cli.sock`.
-pub fn provision_and_bind(state_dir: &Path) -> Result<(UnixListener, PathBuf)> {
+/// Provision the agent CLI and bind its private endpoint before issuing session tokens.
+pub async fn provision_and_bind(state_dir: &Path) -> Result<latte_work_platform::ipc::Listener> {
+    use latte_work_platform::{fs::PrivateDir, ipc::Endpoint};
     let canonical = state_dir.canonicalize()?;
-    let bin_dir = canonical.join(BIN_DIR_NAME);
-    if bin_dir
-        .symlink_metadata()
-        .is_ok_and(|m| m.file_type().is_symlink())
+    let private_bin = PrivateDir::prepare(&canonical.join(BIN_DIR_NAME))?;
+    let exe = std::env::current_exe()?;
+    let shim = private_bin.path().join(CLI_BINARY_NAME);
+    #[cfg(unix)]
+    if std::fs::read_link(&shim).ok().as_ref() != Some(&exe) {
+        let staging = tempfile::tempdir_in(private_bin.path())?;
+        let link = staging.path().join(CLI_BINARY_NAME);
+        std::os::unix::fs::symlink(&exe, &link)?;
+        std::fs::rename(link, &shim)?;
+    }
+    #[cfg(windows)]
     {
-        bail!("内部工具目录不能是符号链接");
-    }
-    std::fs::create_dir_all(&bin_dir)?;
-    std::fs::set_permissions(&bin_dir, std::fs::Permissions::from_mode(0o700))?;
-
-    let shim = bin_dir.join(CLI_BINARY_NAME);
-    if shim.symlink_metadata().is_ok() {
-        std::fs::remove_file(&shim)?;
-    }
-    let exe = std::env::current_exe().context("无法定位当前 Server 可执行文件")?;
-    std::os::unix::fs::symlink(&exe, &shim).context("无法创建内部 latte-continue 链接")?;
-
-    let socket_path = canonical.join(SOCKET_NAME);
-    if let Ok(meta) = socket_path.symlink_metadata() {
-        if !std::os::unix::fs::FileTypeExt::is_socket(&meta.file_type()) {
-            bail!("cli.sock 被非 socket 文件占用");
+        // Prefer a link to the current image. A private staged copy also supports
+        // installs on a different volume. Rename publishes only a complete image.
+        let staging = tempfile::tempdir_in(private_bin.path())?;
+        let staged = staging.path().join(CLI_BINARY_NAME);
+        if std::fs::hard_link(&exe, &staged).is_err() {
+            std::fs::copy(&exe, &staged)?;
         }
-        std::fs::remove_file(&socket_path)?;
+        std::fs::rename(staged, &shim)?;
     }
-    let listener = UnixListener::bind(&socket_path)?;
-    std::fs::set_permissions(&socket_path, std::fs::Permissions::from_mode(0o600))?;
-
+    let private_ipc = PrivateDir::prepare(&canonical.join(ENDPOINT_DIR))?;
+    let listener = Endpoint::prepare(private_ipc.path())?.bind().await?;
     let secret = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
     token_map()
         .lock()
         .map_err(|_| anyhow::anyhow!("内部 CLI 令牌锁异常"))?
         .insert(canonical, secret);
-    Ok((listener, socket_path))
+    Ok(listener)
 }
 
-pub fn cleanup_socket(state_dir: &Path) {
-    if let Ok(canonical) = state_dir.canonicalize() {
-        if let Ok(mut guard) = token_map().lock() {
-            guard.remove(&canonical);
-        }
-        let _ = std::fs::remove_file(canonical.join(SOCKET_NAME));
+pub fn cleanup_token(state_dir: &Path) {
+    if let Ok(canonical) = state_dir.canonicalize()
+        && let Ok(mut guard) = token_map().lock()
+    {
+        guard.remove(&canonical);
     }
 }
 
@@ -299,29 +292,36 @@ pub fn configure_agent_command(
     let existing_path = command
         .as_std()
         .get_envs()
-        .find(|(k, _)| *k == "PATH")
+        .find(|(k, _)| {
+            if cfg!(windows) {
+                k.eq_ignore_ascii_case("PATH")
+            } else {
+                *k == "PATH"
+            }
+        })
         .and_then(|(_, v)| v.map(ToOwned::to_owned))
         .or_else(|| crate::agent_environment::variable("PATH"))
         .or_else(|| std::env::var_os("PATH"));
-    let mut joined = OsString::from(&bin_dir);
-    if let Some(rest) = existing_path
-        && !rest.is_empty()
-    {
-        joined.push(":");
-        joined.push(rest);
-    }
+    let paths = existing_path
+        .as_deref()
+        .map(std::env::split_paths)
+        .into_iter()
+        .flatten();
+    let Ok(joined) = std::env::join_paths(std::iter::once(bin_dir).chain(paths)) else {
+        return;
+    };
     let session_token = if session_id.trim().is_empty() {
         secret
     } else {
         sign_session_token(&secret, session_id.trim())
     };
     command.env("PATH", joined);
-    command.env(ENV_SOCKET, canonical.join(SOCKET_NAME));
+    command.env(ENV_SOCKET, canonical.join(ENDPOINT_DIR));
     command.env(ENV_TOKEN, session_token);
 }
 
 pub(crate) async fn handle_cli_connection(
-    stream: UnixStream,
+    stream: latte_work_platform::ipc::Stream,
     state_dir: PathBuf,
     service: crate::Service,
 ) -> Result<()> {
@@ -331,11 +331,8 @@ pub(crate) async fn handle_cli_connection(
         .and_then(|guard| guard.get(&state_dir).cloned())
         .context("内部 CLI 令牌未就绪")?;
 
-    let std_stream = stream.into_std()?;
-    let caller_liveness =
-        peer_sessions::CallerLiveness::from_std_clone(std_stream.try_clone().ok());
+    let caller_liveness = peer_sessions::CallerLiveness::from_stream(&stream)?;
     let _release_liveness = peer_sessions::ReleaseCallerLiveness(caller_liveness.clone());
-    let stream = UnixStream::from_std(std_stream)?;
     let (reader, mut writer) = stream.into_split();
     let mut lines = FramedRead::new(reader, LinesCodec::new_with_max_length(128 * 1024));
     let Some(line) = tokio::time::timeout(Duration::from_secs(5), lines.next()).await? else {
@@ -1202,10 +1199,9 @@ pub async fn run_cli(args: Vec<String>) -> Result<()> {
     let token = std::env::var(ENV_TOKEN)
         .context("当前环境未注入 LATTE_CONTINUE_TOKEN；此工具仅供 Continue 会话内部调用（或当前主机已禁用 Continue Sessions 技能）")?;
 
-    let stream = tokio::time::timeout(Duration::from_secs(5), UnixStream::connect(&socket))
-        .await
-        .context("连接 Continue 内部会话服务超时")?
-        .context("无法连接 Continue 内部会话服务")?;
+    let stream = latte_work_platform::ipc::Endpoint::open(&socket)?
+        .connect(Duration::from_secs(5))
+        .await?;
     let (reader, mut writer) = stream.into_split();
     let mut req_bytes = serde_json::to_vec(&CliWireRequest { token, command })?;
     req_bytes.push(b'\n');
@@ -1572,6 +1568,62 @@ fn render_human(resp: CliWireResponse) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_cli_reprovisions_shim_and_detects_named_pipe_disconnect() {
+        use latte_work_platform::ipc::Endpoint;
+        use std::time::Duration;
+        let state = tempfile::tempdir().unwrap();
+        let root = state.path().canonicalize().unwrap();
+        let listener = provision_and_bind(&root).await.unwrap();
+        let shim = root.join(BIN_DIR_NAME).join("latte-continue.exe");
+        assert!(shim.is_file());
+        drop(listener);
+        std::fs::remove_file(&shim).unwrap();
+        std::fs::write(&shim, b"old shim").unwrap();
+        let listener = provision_and_bind(&root).await.unwrap();
+        assert_eq!(
+            shim.metadata().unwrap().len(),
+            std::env::current_exe().unwrap().metadata().unwrap().len()
+        );
+        let mut command = tokio::process::Command::new(&shim);
+        command.env("PATH", r"C:\Tools;D:\bin");
+        configure_agent_command(&mut command, &root, "session-test");
+        let vars: std::collections::HashMap<_, _> = command
+            .as_std()
+            .get_envs()
+            .map(|(k, v)| (k.to_string_lossy().to_uppercase(), v.unwrap()))
+            .collect();
+        let paths: Vec<_> = std::env::split_paths(vars["PATH"]).collect();
+        assert_eq!(
+            paths,
+            [root.join("bin"), r"C:\Tools".into(), r"D:\bin".into()]
+        );
+        assert_eq!(
+            verify_caller_token(
+                &token_map().lock().unwrap()[&root],
+                vars[ENV_TOKEN].to_str().unwrap()
+            ),
+            Some(Some("session-test".into()))
+        );
+        let endpoint = Endpoint::open(Path::new(vars[ENV_SOCKET])).unwrap();
+        let (peer, server) =
+            tokio::join!(endpoint.connect(Duration::from_secs(2)), listener.accept());
+        let peer = peer.unwrap();
+        let server = server.unwrap();
+        let liveness = peer_sessions::CallerLiveness::from_stream(&server).unwrap();
+        assert!(!liveness.is_disconnected());
+        drop(peer);
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !liveness.is_disconnected() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        cleanup_token(&root);
+    }
 
     #[test]
     fn cli_parser_supports_status_wait_send_event_and_watch_subcommands() {

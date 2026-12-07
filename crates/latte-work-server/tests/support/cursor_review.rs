@@ -10,10 +10,7 @@ fn install_cursor(path: &Path) {
 }
 
 async fn discovery_host(binary: &Path, incompatible: bool, explicit: bool) -> Host {
-    let directory = tempfile::Builder::new()
-        .prefix("lw-")
-        .tempdir_in("/tmp")
-        .unwrap();
+    let directory = private_state_directory("lw-");
     let home = directory.path().join("home");
     std::fs::create_dir(&home).unwrap();
     let python_bin = crate::isolated_python_bin(directory.path());
@@ -43,7 +40,15 @@ async fn discovery_host(binary: &Path, incompatible: bool, explicit: bool) -> Ho
         &["LATTE_WORK_CURSOR"][..]
     };
     let process = Host::spawn_with_removed_environment(directory.path(), &environment, removed);
-    let host = Host { directory, process };
+    let environment = environment
+        .iter()
+        .map(|(key, value)| ((*key).into(), (*value).to_owned()))
+        .collect();
+    let host = Host {
+        directory,
+        process,
+        environment,
+    };
     host.wait_ready().await;
     host
 }
@@ -567,10 +572,7 @@ async fn cursor_review_permission_denied_path_entry_does_not_hide_later_cli() {
     );
     let second = usable.path().join("cursor-agent");
     install_cursor(&second);
-    let directory = tempfile::Builder::new()
-        .prefix("lw-")
-        .tempdir_in("/tmp")
-        .unwrap();
+    let directory = private_state_directory("lw-");
     let home = directory.path().join("home");
     std::fs::create_dir(&home).unwrap();
     let python_bin = crate::isolated_python_bin(directory.path());
@@ -593,7 +595,15 @@ async fn cursor_review_permission_denied_path_entry_does_not_hide_later_cli() {
         &environment,
         &["LATTE_WORK_CURSOR"],
     );
-    let host = Host { directory, process };
+    let environment = environment
+        .iter()
+        .map(|(key, value)| ((*key).into(), (*value).to_owned()))
+        .collect();
+    let host = Host {
+        directory,
+        process,
+        environment,
+    };
     host.wait_ready().await;
     let mut client = host.client().await;
     assert!(

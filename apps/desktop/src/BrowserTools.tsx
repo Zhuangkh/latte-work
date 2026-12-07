@@ -1,3 +1,4 @@
+import { shortcutLabel } from "./shortcutLabel";
 import {
   useCallback,
   useEffect,
@@ -51,6 +52,27 @@ const labels: Record<string, string> = {
   failed: "失败",
   interrupted: "已中断",
 };
+function browserShortcutFromKey(event: KeyboardEvent): string | null {
+  if (!event.ctrlKey || event.metaKey || event.altKey) return null;
+  const key = event.key.toLowerCase();
+  if (key === "f" && !event.shiftKey) return "find";
+  if (key === "p" && !event.shiftKey) return "print";
+  if (key === "y" && !event.shiftKey) return "history";
+  if (key === "=" || key === "+") return "zoom-in";
+  if (key === "-" || key === "_") return "zoom-out";
+  if (key === "0" && !event.shiftKey) return "zoom-reset";
+  return null;
+}
+
+function isEditableTarget(target: EventTarget | null): boolean {
+  if (!(target instanceof HTMLElement)) return false;
+  return Boolean(
+    target.closest(
+      "input, textarea, select, [contenteditable=''], [contenteditable='true']",
+    ),
+  );
+}
+
 export function BrowserTools({
   id,
   workspaceId,
@@ -77,6 +99,10 @@ export function BrowserTools({
   const [find, setFind] = useState(false);
   const [query, setQuery] = useState("");
   const [found, setFound] = useState<boolean | null>(null);
+  const findOpen = useRef(false);
+  const findRevision = useRef(0);
+  const findUsed = useRef(false);
+  const findReset = useRef<Promise<unknown>>(Promise.resolve());
   const [zoom, setZoom] = useState(1);
   const zoomRef = useRef(1);
   const [busy, setBusy] = useState(false);
@@ -91,6 +117,33 @@ export function BrowserTools({
     (error: unknown) => reportError(message(error)),
     [reportError],
   );
+  const resetFind = useCallback(() => {
+    findRevision.current += 1;
+    setFound(null);
+    if (!findUsed.current) return;
+    findUsed.current = false;
+    // Reset bypasses the pane queue so it can cancel an in-flight native Start.
+    findReset.current = invoke("browser_find", {
+      id,
+      query: "",
+      backwards: false,
+    }).catch(report);
+  }, [id, report]);
+  function closeFind() {
+    findOpen.current = false;
+    setFind(false);
+    resetFind();
+    trigger.current?.focus();
+  }
+  useEffect(() => {
+    return () => {
+      findOpen.current = false;
+      resetFind();
+    };
+  }, [resetFind]);
+  useEffect(() => {
+    resetFind();
+  }, [url, active, ready, resetFind]);
   const visits = useBrowserHistory(report);
   const state = useRef({ active, ready, url, panel });
   state.current = { active, ready, url, panel };
@@ -115,9 +168,6 @@ export function BrowserTools({
       setPanel(null);
     }
   }, [active]);
-  useEffect(() => {
-    setFound(null);
-  }, [url, query]);
   useEffect(() => {
     if (find && active) search.current?.focus();
   }, [find, active]);
@@ -146,18 +196,53 @@ export function BrowserTools({
       listen<string>("browser-download-error", ({ payload }) => {
         if (!disposed && state.current.active) reportError(payload);
       }),
+      listen<{ id: string; error: string }>(
+        "browser-find-error",
+        ({ payload }) => {
+          if (!disposed && state.current.active && payload.id === id)
+            reportError(payload.error);
+        },
+      ),
     ];
+    const onKeyDown = (event: KeyboardEvent) => {
+      const action = browserShortcutFromKey(event);
+      if (!action) return;
+      if (isEditableTarget(event.target)) {
+        if (action === "find" && event.target === search.current) {
+          event.preventDefault();
+          search.current?.select();
+        }
+        return;
+      }
+      const box = trigger.current?.getBoundingClientRect();
+      if (
+        !disposed &&
+        state.current.active &&
+        state.current.ready &&
+        box &&
+        box.width > 0 &&
+        box.height > 0 &&
+        !document.querySelector(
+          '[role="dialog"], [role="menu"], [role="listbox"]',
+        )
+      ) {
+        event.preventDefault();
+        run.current(action);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
     void invoke<Download[]>("browser_downloads").then((items) => {
       if (!disposed) setDownloads(items);
     }, report);
     return () => {
       disposed = true;
+      window.removeEventListener("keydown", onKeyDown);
       listeners.forEach(
         (pending) =>
           void pending.then((unlisten) => unlisten()).catch(() => {}),
       );
     };
-  }, [report, reportError]);
+  }, [id, report, reportError]);
   async function perform(work: () => Promise<unknown>, success?: string) {
     if (busyRef.current) return;
     busyRef.current = true;
@@ -184,20 +269,39 @@ export function BrowserTools({
     });
   }
   async function findNext(backwards: boolean) {
-    if (!query.trim()) return;
+    if (!query.trim() || !findOpen.current || busyRef.current) return;
     const current = query;
-    await perform(async () => {
-      const result = await invoke<boolean>("browser_find", {
-        id,
-        query: current,
-        backwards,
+    const revision = findRevision.current;
+    findUsed.current = true;
+    busyRef.current = true;
+    setBusy(true);
+    const isCurrent = () =>
+      findOpen.current && findRevision.current === revision;
+    try {
+      const result = await enqueue(async () => {
+        await findReset.current;
+        if (!isCurrent()) return null;
+        return invoke<boolean>("browser_find", {
+          id,
+          query: current,
+          backwards,
+        });
       });
-      setFound(result);
-    });
+      if (isCurrent() && typeof result === "boolean") {
+        setFound(result);
+        reportError("");
+      }
+    } catch (error) {
+      if (isCurrent()) report(error);
+    } finally {
+      busyRef.current = false;
+      setBusy(false);
+    }
   }
   function choose(action: string) {
     closeMenu();
     if (action === "find") {
+      findOpen.current = true;
       setFind(true);
       search.current?.focus();
     } else if (
@@ -296,12 +400,17 @@ export function BrowserTools({
               value={query}
               maxLength={512}
               placeholder="在页面中查找"
-              onChange={(event) => setQuery(event.target.value)}
+              onChange={(event) => {
+                const value = event.target.value;
+                findRevision.current += 1;
+                setQuery(value);
+                setFound(null);
+                if (!value) resetFind();
+              }}
               onKeyDown={(event) => {
                 if (event.key === "Escape") {
                   event.preventDefault();
-                  setFind(false);
-                  trigger.current?.focus();
+                  closeFind();
                 } else if (event.key === "Enter" && event.shiftKey) {
                   event.preventDefault();
                   void findNext(true);
@@ -327,14 +436,7 @@ export function BrowserTools({
             >
               <ChevronDown size={15} />
             </IconButton>
-            <IconButton
-              size="xs"
-              label="关闭查找"
-              onClick={() => {
-                setFind(false);
-                trigger.current?.focus();
-              }}
-            >
+            <IconButton size="xs" label="关闭查找" onClick={closeFind}>
               <X size={15} />
             </IconButton>
           </form>,
@@ -644,14 +746,14 @@ function BrowserMenu({
         disabled={!hasPage || busy}
         onClick={() => choose("find")}
       >
-        在页面中查找 <small>⌘ F</small>
+        在页面中查找 <small>{shortcutLabel("⌘ F")}</small>
       </button>
       <button
         role="menuitem"
         disabled={!hasPage || busy}
         onClick={() => choose("print")}
       >
-        打印／另存 PDF… <small>⌘ P</small>
+        打印／另存 PDF… <small>{shortcutLabel("⌘ P")}</small>
       </button>
       <div role="separator" />
       <div className="browser-zoom">

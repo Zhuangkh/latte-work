@@ -1991,6 +1991,11 @@ fn parse_codex_config_toml(input: &str, home: Option<&Path>) -> ParsedConfigLaye
 
 #[cfg(test)]
 mod tests {
+    fn toml_path(path: &std::path::Path) -> String {
+        let quoted = serde_json::to_string(&path.to_string_lossy()).unwrap();
+        quoted[1..quoted.len() - 1].to_owned()
+    }
+
     use super::*;
     use std::collections::BTreeMap;
 
@@ -2041,7 +2046,7 @@ mod tests {
             codex_home.join("config.toml"),
             format!(
                 "# Disabled by Codex CLI\n[[skills.config]]\npath = \"{}\"\nenabled = false\n",
-                proj_codex_md.display()
+                toml_path(&proj_codex_md)
             ),
         )
         .unwrap();
@@ -2140,7 +2145,7 @@ mod tests {
             home.join(".codex/config.toml"),
             format!(
                 "[[skills.config]]\npath = \"{}\"\nenabled = false\n",
-                proj_agents_md.display()
+                toml_path(&proj_agents_md)
             ),
         )
         .unwrap();
@@ -3054,7 +3059,7 @@ mod tests {
             repo.join(".codex/config.toml"),
             format!(
                 "[projects.\"{}\"]\ntrust_level = \"trusted\"\n[plugins.\"doc-tools@local-mp\"]\nenabled = true\n",
-                canon_repo.display()
+                toml_path(&canon_repo)
             ),
         )
         .unwrap();
@@ -3077,7 +3082,7 @@ mod tests {
             codex_home.join("config.toml"),
             format!(
                 "[plugins.\"doc-tools@local-mp\"]\nenabled = false\n[projects.\"{}\"]\ntrust_level = \"trusted\"\n",
-                canon_repo.display()
+                toml_path(&canon_repo)
             ),
         )
         .unwrap();
@@ -3113,7 +3118,7 @@ mod tests {
             codex_home.join("config.toml"),
             format!(
                 "[plugins.\"doc-tools@local-mp\"]\nenabled = true\n[projects.\"{}\"]\ntrust_level = \"trusted\"\n",
-                canon_repo.display()
+                toml_path(&canon_repo)
             ),
         )
         .unwrap();
@@ -3135,7 +3140,7 @@ mod tests {
             codex_home.join("config.toml"),
             format!(
                 "[plugins.\"doc-tools@local-mp\"]\nenabled = true\n[projects.\"{}\"]\ntrust_level = \"untrusted\"\n",
-                canon_repo.display()
+                toml_path(&canon_repo)
             ),
         )
         .unwrap();
@@ -3323,7 +3328,7 @@ mod tests {
             codex_home.join("config.toml"),
             format!(
                 "[plugins.\"doc-tools@review-local\"]\nenabled = false\n[projects.\"{}\"]\ntrust_level = \"trusted\"\n",
-                canon_repo.display()
+                toml_path(&canon_repo)
             ),
         )
         .unwrap();

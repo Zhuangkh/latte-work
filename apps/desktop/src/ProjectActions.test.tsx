@@ -183,7 +183,10 @@ it("confirms and closes a running side chat along with main conversations", asyn
 });
 
 it("edits a local project's name and source folder, supports clearing/re-adding the folder, and routes bottom-left remove back to edit on cancel", async () => {
-  mocks.chooseProjectFolder.mockResolvedValue("/Users/dev/new-repo");
+  mocks.chooseProjectFolder.mockResolvedValue({
+    path: "/Users/dev/new-repo",
+    name: "new-repo",
+  });
   const p = {
     ...props(),
     project: {

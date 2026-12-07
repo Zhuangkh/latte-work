@@ -4,6 +4,8 @@ import {
   clearTerminalDirectoryHistory,
   formatTerminalDirectorySubtitle,
   MAX_TERMINAL_RECENT_DIRS,
+  normalizeTerminalPath,
+  pathBasename,
   readTerminalRecentDirectories,
   recordTerminalDirectory,
   shellCdCommand,
@@ -62,5 +64,24 @@ describe("terminalDirectoryHistory", () => {
         "/work/evaluation/benchmarks/game-policy-bench",
       ),
     ).toBe("benchmarks/game-policy-bench");
+  });
+
+  it("normalizes, records, and formats Windows drive and verbatim paths", () => {
+    const root = "C:\\Users\\dev\\project";
+    const sub = "C:\\Users\\dev\\project\\packages\\app\\";
+    expect(normalizeTerminalPath("\\\\?\\C:\\Users\\dev\\project\\")).toBe(
+      root,
+    );
+    expect(normalizeTerminalPath("C:\\")).toBe("C:\\");
+    expect(pathBasename("C:\\")).toBe("C:\\");
+    expect(pathBasename(sub)).toBe("app");
+    expect(formatTerminalDirectorySubtitle(root, sub)).toBe("packages/app");
+    expect(recordTerminalDirectory("local", "win-proj", sub)).toBe(true);
+    expect(readTerminalRecentDirectories("local", "win-proj", [root])).toEqual([
+      "C:\\Users\\dev\\project\\packages\\app",
+    ]);
+    expect(shellCdCommand("C:\\Work\\dir 'a'\\")).toBe(
+      "Set-Location -LiteralPath 'C:\\Work\\dir ''a'''\r",
+    );
   });
 });

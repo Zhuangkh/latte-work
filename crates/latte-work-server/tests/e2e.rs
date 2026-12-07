@@ -1,4 +1,5 @@
 //! Final-binary tests: real daemon, real socket/bridge, deterministic native processes.
+#![cfg(unix)]
 #[path = "support/codex.rs"]
 mod codex_e2e;
 #[path = "support/cursor.rs"]
@@ -26,6 +27,7 @@ mod titles_e2e;
 #[path = "support/traex.rs"]
 mod traex_e2e;
 use latte_work_client::Client;
+use latte_work_platform::ipc::{self, Endpoint};
 use latte_work_protocol::{EventKind, Request, Response, Status, VERSION};
 use nix::{
     sys::signal::{Signal, kill},
@@ -39,23 +41,40 @@ use std::{
 struct Host {
     directory: tempfile::TempDir,
     process: Child,
+    environment: Vec<(std::ffi::OsString, std::ffi::OsString)>,
+}
+fn private_state_directory(prefix: &str) -> tempfile::TempDir {
+    use std::os::unix::fs::PermissionsExt;
+    let directory = tempfile::Builder::new()
+        .prefix(prefix)
+        .permissions(std::fs::Permissions::from_mode(0o700))
+        .tempdir_in("/tmp")
+        .unwrap();
+    Endpoint::open(directory.path())
+        .expect("fixture state directory must be private before startup");
+    directory
 }
 impl Host {
     async fn start() -> Self {
         Self::start_with_environment(&[]).await
     }
     async fn start_with_environment(env: &[(&str, &std::ffi::OsStr)]) -> Self {
-        let directory = tempfile::Builder::new()
-            .prefix("lw-")
-            .tempdir_in("/tmp")
-            .unwrap();
+        let directory = private_state_directory("lw-");
         fixture_bridge::prepare(
             directory.path(),
             env,
             Path::new(env!("CARGO_BIN_EXE_latte-continue-server")),
         );
         let process = Self::spawn(directory.path(), env);
-        let host = Self { directory, process };
+        let environment = env
+            .iter()
+            .map(|(key, value)| ((*key).into(), (*value).to_owned()))
+            .collect();
+        let host = Self {
+            directory,
+            process,
+            environment,
+        };
         host.wait_ready().await;
         host
     }
@@ -117,11 +136,30 @@ impl Host {
             .unwrap()
     }
     async fn wait_ready(&self) {
-        let deadline = Instant::now() + Duration::from_secs(10);
-        while !self.directory.path().join("control.sock").exists() {
-            assert!(Instant::now() < deadline, "server readiness timeout");
+        wait_ready(self.directory.path(), Duration::from_secs(10)).await;
+    }
+    async fn wait_for_successful_exit(&mut self) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if let Some(status) = self.process.try_wait().unwrap() {
+                assert!(status.success(), "upgrade daemon exit: {status}");
+                return;
+            }
+            assert!(Instant::now() < deadline, "upgrade daemon did not exit");
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
+    }
+    async fn restart_after_upgrade(&mut self) {
+        self.wait_for_successful_exit().await;
+        self.process = Self::spawn(
+            self.directory.path(),
+            &self
+                .environment
+                .iter()
+                .map(|(key, value)| (key.to_str().unwrap(), value.as_os_str()))
+                .collect::<Vec<_>>(),
+        );
+        wait_ready(self.directory.path(), Duration::from_secs(10)).await;
     }
     async fn client(&self) -> Client {
         let bridge = fixture_bridge::prepare(
@@ -145,6 +183,55 @@ impl Drop for Host {
         let _ = self.process.wait();
     }
 }
+/// Readiness requires a protocol response, not merely an OS listener created before probes finish.
+async fn wait_ready(path: &Path, timeout: Duration) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    tokio::time::timeout(timeout, async {
+        loop {
+            let attempt = async {
+                let endpoint = Endpoint::open(path)?;
+                let mut stream = endpoint.connect(Duration::from_secs(1)).await?;
+                stream
+                    .write_all(
+                        format!("{{\"method\":\"hello\",\"version\":{VERSION}}}\n").as_bytes(),
+                    )
+                    .await?;
+                let mut bytes = Vec::new();
+                loop {
+                    let byte = stream.read_u8().await?;
+                    if byte == b'\n' {
+                        break;
+                    }
+                    assert!(bytes.len() < 64 * 1024, "readiness response too large");
+                    bytes.push(byte);
+                }
+                let response: Response = serde_json::from_slice(&bytes).unwrap();
+                assert!(
+                    matches!(
+                        response,
+                        Response::Hello {
+                            version: VERSION,
+                            ..
+                        }
+                    ),
+                    "{response:?}"
+                );
+                Ok::<(), std::io::Error>(())
+            }
+            .await;
+            match attempt {
+                Ok(()) => break,
+                Err(error) if ipc::daemon_absent(&error) => {
+                    tokio::time::sleep(Duration::from_millis(20)).await
+                }
+                Err(error) => panic!("readiness failed: {error}"),
+            }
+        }
+    })
+    .await
+    .expect("server readiness timeout");
+}
+
 async fn ask(c: &mut Client, r: Request) -> Response {
     c.request(r).await.unwrap()
 }
@@ -824,10 +911,7 @@ async fn provider_catalog_local_binding_and_remote_sync_use_host_protocol() {
     let state = serde_json::to_string(&remote.directory.path().to_string_lossy()).unwrap();
     std::fs::write(&ssh,format!("#!/usr/bin/env python3\nimport os,sys\nif 'offline-fixture' in sys.argv: sys.exit(1)\nos.execv({bin},[{bin},'connect','--state-dir',{state}])\n")).unwrap();
     std::fs::set_permissions(&ssh, std::fs::Permissions::from_mode(0o755)).unwrap();
-    let directory = tempfile::Builder::new()
-        .prefix("lw-")
-        .tempdir_in("/tmp")
-        .unwrap();
+    let directory = private_state_directory("lw-");
     let process = Command::new(env!("CARGO_BIN_EXE_latte-continue-server"))
         .args(["serve", "--state-dir"])
         .arg(directory.path())
@@ -847,12 +931,12 @@ async fn provider_catalog_local_binding_and_remote_sync_use_host_protocol() {
         .stderr(Stdio::null())
         .spawn()
         .unwrap();
-    let local = Host { directory, process };
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while !local.directory.path().join("control.sock").exists() {
-        assert!(Instant::now() < deadline);
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
+    let local = Host {
+        directory,
+        process,
+        environment: Vec::new(),
+    };
+    wait_ready(local.directory.path(), Duration::from_secs(10)).await;
     let mut c = local.client().await;
     let draft = ProviderDraft {
         models_1m: Default::default(),
@@ -2480,18 +2564,20 @@ async fn terminal_project(client: &mut Client, path: &Path) -> String {
     }
 }
 async fn terminal_write(client: &mut Client, id: &str, data: &[u8]) {
-    assert!(matches!(
-        ask(
-            client,
-            Request::WriteTerminal {
-                terminal_id: id.into(),
-                data: data.to_vec(),
-                only_if_idle: None,
-            }
-        )
-        .await,
-        Response::Ok
-    ));
+    let response = ask(
+        client,
+        Request::WriteTerminal {
+            terminal_id: id.into(),
+            data: data.to_vec(),
+            only_if_idle: None,
+        },
+    )
+    .await;
+    assert!(
+        matches!(response, Response::Ok),
+        "WriteTerminal ({} bytes): {response:?}",
+        data.len()
+    );
 }
 async fn terminal_until(client: &mut Client, id: &str, cursor: &mut f64, needle: &str) -> String {
     let deadline = Instant::now() + Duration::from_secs(10);
@@ -2529,6 +2615,95 @@ async fn terminal_until(client: &mut Client, id: &str, cursor: &mut f64, needle:
         );
         tokio::time::sleep(Duration::from_millis(30)).await;
     }
+}
+#[tokio::test]
+async fn terminal_drains_output_while_a_large_input_waits_for_the_slave() {
+    let host = Host::start().await;
+    let mut client = host.client().await;
+    let project = tempfile::tempdir().unwrap();
+    let project_id = terminal_project(&mut client, project.path()).await;
+    let id = uuid::Uuid::new_v4().to_string();
+    let script = project.path().join("duplex.py");
+    std::fs::write(
+        &script,
+        r#"import os, signal, sys, termios, tty
+signal.alarm(10)
+original = termios.tcgetattr(0)
+try:
+    tty.setraw(0)
+    os.write(1, b'RAW_READY\n')
+    assert os.read(0, 1) == b'G'
+    sys.stdout.buffer.write(b'v' * (4 * 1024 * 1024))
+    sys.stdout.buffer.flush()
+    remaining = 16383
+    while remaining:
+        data = os.read(0, remaining)
+        assert data
+        remaining -= len(data)
+    os.write(1, b'\r\nDUPLEX_OK\r\n')
+finally:
+    termios.tcsetattr(0, termios.TCSANOW, original)
+"#,
+    )
+    .unwrap();
+    assert!(matches!(
+        ask(
+            &mut client,
+            Request::CreateTerminal {
+                repo_path: None,
+                session_id: None,
+                project_id,
+                terminal_id: id.clone(),
+                cols: 80,
+                rows: 24,
+                cwd: None,
+            }
+        )
+        .await,
+        Response::Terminal { .. }
+    ));
+    terminal_write(
+        &mut client,
+        &id,
+        format!("python3 '{}'\n", script.display()).as_bytes(),
+    )
+    .await;
+    let mut cursor = 0.0;
+    terminal_until(&mut client, &id, &mut cursor, "RAW_READY").await;
+    let mut input = vec![b'x'; 16 * 1024];
+    input[0] = b'G';
+    terminal_write(&mut client, &id, &input).await;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut tail = Vec::new();
+    loop {
+        let Response::TerminalOutput { data, next, .. } = ask(
+            &mut client,
+            Request::ReadTerminal {
+                terminal_id: id.clone(),
+                after: cursor,
+            },
+        )
+        .await
+        else {
+            panic!("terminal output failed")
+        };
+        assert!(next >= cursor);
+        cursor = next;
+        tail.extend(data);
+        if tail
+            .windows(b"DUPLEX_OK".len())
+            .any(|part| part == b"DUPLEX_OK")
+        {
+            break;
+        }
+        tail.drain(..tail.len().saturating_sub(128));
+        assert!(Instant::now() < deadline, "duplex transfer stalled");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(matches!(
+        ask(&mut client, Request::CloseTerminal { terminal_id: id }).await,
+        Response::Ok
+    ));
 }
 #[tokio::test]
 async fn terminal_pty_cwd_resize_unicode_reconnect_interrupt_and_exit() {
@@ -2898,11 +3073,7 @@ async fn terminal_daemon_shutdown_cleans_up_and_restart_never_replays() {
         .stderr(Stdio::null())
         .spawn()
         .unwrap();
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while !host.directory.path().join("control.sock").exists() {
-        assert!(Instant::now() < deadline);
-        tokio::time::sleep(Duration::from_millis(30)).await;
-    }
+    wait_ready(host.directory.path(), Duration::from_secs(5)).await;
     let mut client = host.client().await;
     assert!(
         matches!(ask(&mut client,Request::Terminals {project_id}).await,Response::Terminals {terminals} if terminals.is_empty())
@@ -2961,7 +3132,9 @@ async fn completed_turn_is_unread_until_acknowledged_across_clients() {
 async fn lifecycle(path: &Path, request: serde_json::Value) -> serde_json::Value {
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
     tokio::time::timeout(Duration::from_secs(5), async {
-        let mut stream = tokio::net::UnixStream::connect(path.join("control.sock"))
+        let mut stream = Endpoint::open(path)
+            .unwrap()
+            .connect(Duration::from_secs(3))
             .await
             .unwrap();
         stream
@@ -2974,6 +3147,136 @@ async fn lifecycle(path: &Path, request: serde_json::Value) -> serde_json::Value
     })
     .await
     .unwrap()
+}
+
+async fn upgrade_poll_all(
+    client: &mut Client,
+    id: &str,
+) -> (Status, Vec<latte_work_protocol::Event>) {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let mut after = 0.0;
+        let mut all = Vec::new();
+        for _ in 0..100 {
+            let Response::Events {
+                session,
+                events,
+                has_more,
+                ..
+            } = ask(
+                client,
+                Request::Poll {
+                    session_id: id.into(),
+                    after,
+                },
+            )
+            .await
+            else {
+                panic!("upgrade reconciliation must return events")
+            };
+            for event in &events {
+                assert!(event.seq > after, "Poll cursor did not advance");
+                after = event.seq;
+            }
+            assert!(
+                !has_more || !events.is_empty(),
+                "empty unfinished Poll page"
+            );
+            all.extend(events);
+            if !has_more {
+                return (session.status, all);
+            }
+        }
+        panic!("upgrade reconciliation exceeded 100 Poll pages")
+    })
+    .await
+    .expect("upgrade reconciliation Poll timeout")
+}
+
+fn upgrade_execution_files(host: &Host, project: &Path) -> Vec<Option<Vec<u8>>> {
+    use std::io::Read;
+    const MAX_EVIDENCE_BYTES: u64 = 1024 * 1024;
+    let name: String = project
+        .canonicalize()
+        .unwrap()
+        .to_string_lossy()
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+        .collect();
+    [
+        project.join("fixture-agent-pid"),
+        project.join("approved.txt"),
+        host.directory
+            .path()
+            .join("claude-config/projects")
+            .join(name)
+            .join("11111111-1111-4111-8111-111111111111.jsonl"),
+    ]
+    .iter()
+    .map(|path| match std::fs::File::open(path) {
+        Ok(file) => {
+            let metadata = file.metadata().unwrap();
+            assert!(
+                metadata.len() <= MAX_EVIDENCE_BYTES,
+                "fixture evidence too large"
+            );
+            let mut bytes = Vec::new();
+            file.take(MAX_EVIDENCE_BYTES + 1)
+                .read_to_end(&mut bytes)
+                .unwrap();
+            assert!(
+                bytes.len() as u64 <= MAX_EVIDENCE_BYTES,
+                "fixture evidence too large"
+            );
+            Some(bytes)
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => panic!("fixture evidence {}: {error}", path.display()),
+    })
+    .collect()
+}
+
+fn assert_upgrade_closed_transport(client: &Client, error: &anyhow::Error) {
+    let eof = error.to_string() == "Host 连接已关闭"
+        && error.root_cause().to_string() == "Host 连接已关闭";
+    let invalidated = error.to_string() == "连接已失效，请重新连接；任务不会自动重发";
+    let broken_pipe = error.chain().any(|cause| {
+        cause
+            .downcast_ref::<std::io::Error>()
+            .is_some_and(|error| error.kind() == std::io::ErrorKind::BrokenPipe)
+    });
+    assert!(
+        eof || invalidated || broken_pipe,
+        "unexpected Send error: {error:#}"
+    );
+    assert!(client.is_broken(), "closed transport must be invalidated");
+}
+
+async fn reconcile_unadmitted_upgrade_send(
+    host: &mut Host,
+    id: &str,
+    old_server_id: &str,
+    request_id: &str,
+    baseline: &(Status, Vec<latte_work_protocol::Event>),
+) {
+    host.restart_after_upgrade().await;
+    let mut client = host.client().await;
+    assert!(matches!(
+        ask(&mut client, Request::Hello { version: VERSION }).await,
+        Response::Hello { version: VERSION, server_id, .. } if server_id != old_server_id
+    ));
+    // Reconcile only through reads. Never replay Send or open an agent to resolve EOF.
+    let (status, events) = upgrade_poll_all(&mut client, id).await;
+    assert_eq!(status, baseline.0);
+    assert_ne!(status, Status::Unknown);
+    assert!(!events.iter().any(|event| matches!(
+        &event.event,
+        EventKind::User { request_id: recorded, .. } if recorded == request_id
+    )));
+    // Exact history equality also rules out new approval, tool and output events.
+    assert_eq!(
+        serde_json::to_value(events).unwrap(),
+        serde_json::to_value(&baseline.1).unwrap()
+    );
 }
 
 #[tokio::test]
@@ -3034,15 +3337,36 @@ async fn upgrade_refuses_tasks_and_terminals_then_drains_existing_clients() {
     terminal_write(&mut client, &terminal_id, b"printf 'upgrade:%s\\n' alive\n").await;
     terminal_until(&mut client, &terminal_id, &mut 0.0, "upgrade:alive").await;
     ask(&mut client, Request::CloseTerminal { terminal_id }).await;
-    assert_eq!(lifecycle(dir, prepare).await["kind"], "upgrade_ready");
-    assert!(
-        matches!(send(&mut client, &id, "must-not-start", "hello").await, Response::Error { code, .. } if code == "server_upgrading")
-    );
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while host.process.try_wait().unwrap().is_none() {
-        assert!(Instant::now() < deadline);
-        tokio::time::sleep(Duration::from_millis(20)).await;
+    let baseline = upgrade_poll_all(&mut client, &id).await;
+    assert_eq!(baseline.0, Status::Stopped);
+    let files = upgrade_execution_files(&host, project.path());
+    let prepared = lifecycle(dir, prepare).await;
+    assert_eq!(prepared["kind"], "upgrade_ready", "{prepared}");
+    let sent = client
+        .request(Request::Send {
+            permission_mode: None,
+            provider: None,
+            session_id: id.clone(),
+            request_id: "must-not-start".into(),
+            text: "hello".into(),
+            model: None,
+            effort: None,
+        })
+        .await;
+    match sent {
+        Ok(Response::Error { code, .. }) => assert_eq!(code, "server_upgrading"),
+        Err(error) => assert_upgrade_closed_transport(&client, &error),
+        other => panic!("post-upgrade Send: {other:?}"),
     }
+    reconcile_unadmitted_upgrade_send(
+        &mut host,
+        &id,
+        status["server_id"].as_str().unwrap(),
+        "must-not-start",
+        &baseline,
+    )
+    .await;
+    assert_eq!(upgrade_execution_files(&host, project.path()), files);
 }
 
 #[tokio::test]
@@ -3084,10 +3408,7 @@ async fn upgrade_prepare_dropped_client_socket_still_exits_daemon_instead_of_wed
 async fn upgrade_local_coordinator_replaces_idle_build_once_for_concurrent_clients() {
     use serde_json::json;
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-    let directory = tempfile::Builder::new()
-        .prefix("lw-upgrade-")
-        .tempdir_in("/tmp")
-        .unwrap();
+    let directory = private_state_directory("lw-upgrade-");
     let dir = directory.path().to_path_buf();
     // A deterministic old-daemon fixture holds the same real singleton lock.
     let guard = std::fs::OpenOptions::new()
@@ -3167,8 +3488,17 @@ async fn upgrade_local_coordinator_replaces_idle_build_once_for_concurrent_clien
     .await;
     drop((a, b));
     assert_eq!(stop["kind"], "upgrade_ready");
+    let endpoint = Endpoint::open(&dir).unwrap();
     let deadline = Instant::now() + Duration::from_secs(5);
-    while dir.join("control.sock").exists() {
+    loop {
+        match endpoint.try_lock_server() {
+            Ok(guard) => {
+                drop(guard);
+                break;
+            }
+            Err(std::fs::TryLockError::WouldBlock) => {}
+            Err(error) => panic!("server lock failed: {error}"),
+        }
         assert!(Instant::now() < deadline);
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
@@ -3184,10 +3514,7 @@ async fn upgrade_local_coordinator_replaces_idle_build_once_for_concurrent_clien
 #[tokio::test]
 async fn upgrade_legacy_daemon_returns_actionable_error_without_stopping_it() {
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-    let directory = tempfile::Builder::new()
-        .prefix("lw-legacy-")
-        .tempdir_in("/tmp")
-        .unwrap();
+    let directory = private_state_directory("lw-legacy-");
     let listener = tokio::net::UnixListener::bind(directory.path().join("control.sock")).unwrap();
     let old = tokio::spawn(async move {
         let (stream, _) = listener.accept().await.unwrap();
@@ -3215,9 +3542,10 @@ async fn upgrade_legacy_daemon_returns_actionable_error_without_stopping_it() {
     assert!(error.contains("旧版本机后台"), "{error}");
     assert!(error.contains("仅重启桌面应用不会停止后台"));
     let listener = old.await.unwrap();
-    assert!(directory.path().join("control.sock").exists());
     assert!(
-        tokio::net::UnixStream::connect(directory.path().join("control.sock"))
+        Endpoint::open(directory.path())
+            .unwrap()
+            .connect(Duration::from_secs(1))
             .await
             .is_ok()
     );
@@ -3229,10 +3557,7 @@ async fn upgrade_busy_daemon_defers_replacement_and_still_requires_compatible_he
     use serde_json::json;
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
     for compatible in [true, false] {
-        let directory = tempfile::Builder::new()
-            .prefix("lw-defer-")
-            .tempdir_in("/tmp")
-            .unwrap();
+        let directory = private_state_directory("lw-defer-");
         let listener =
             tokio::net::UnixListener::bind(directory.path().join("control.sock")).unwrap();
         let old = tokio::spawn(async move {
@@ -3431,12 +3756,13 @@ async fn busy_server_with_one_pending_close_releases_other_owned_processes() {
     let current = Path::new(env!("CARGO_BIN_EXE_latte-continue-server"));
     let baseline = std::env::var_os("LATTE_WORK_TEST_LEGACY_SERVER").map(PathBuf::from);
     let binary = baseline.as_deref().unwrap_or(current);
-    let directory = tempfile::Builder::new()
-        .prefix("lw-")
-        .tempdir_in("/tmp")
-        .unwrap();
+    let directory = private_state_directory("lw-");
     let process = Host::spawn_binary(binary, directory.path(), &[], &[]);
-    let host = Host { directory, process };
+    let host = Host {
+        directory,
+        process,
+        environment: Vec::new(),
+    };
     host.wait_ready().await;
     let mut app = Client::local_cleanup(current, Some(host.directory.path()))
         .await
@@ -14076,4 +14402,50 @@ async fn bridge_exits_promptly_when_server_closes_socket_while_stdin_stays_open(
         !err.to_string().contains("超时"),
         "expected immediate disconnect error, got timeout: {err:#}"
     );
+}
+
+#[tokio::test]
+async fn upgrade_closed_client_reconciles_an_unadmitted_request_without_replay() {
+    use serde_json::json;
+    let mut host = Host::start().await;
+    let mut client = host.client().await;
+    let project = tempfile::tempdir().unwrap();
+    let id = session(&mut client, project.path()).await;
+    let baseline = upgrade_poll_all(&mut client, &id).await;
+    assert_eq!(baseline.0, Status::Ready);
+    let files = upgrade_execution_files(&host, project.path());
+    assert!(files.iter().all(Option::is_none));
+    let old_server_id = client.server_id().to_owned();
+    assert_eq!(
+        lifecycle(
+            host.directory.path(),
+            json!({"method":"prepare_upgrade", "server_id":old_server_id})
+        )
+        .await["kind"],
+        "upgrade_ready"
+    );
+    host.wait_for_successful_exit().await;
+    // This ID has never been sent. A closed old client cannot admit it to a daemon.
+    let error = client
+        .request(Request::Send {
+            permission_mode: None,
+            provider: None,
+            session_id: id.clone(),
+            request_id: "upgrade-after-exit".into(),
+            text: "approve".into(),
+            model: None,
+            effort: None,
+        })
+        .await
+        .expect_err("the old daemon has successfully exited");
+    assert_upgrade_closed_transport(&client, &error);
+    reconcile_unadmitted_upgrade_send(
+        &mut host,
+        &id,
+        &old_server_id,
+        "upgrade-after-exit",
+        &baseline,
+    )
+    .await;
+    assert_eq!(upgrade_execution_files(&host, project.path()), files);
 }

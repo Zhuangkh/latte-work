@@ -1964,14 +1964,20 @@ impl AgentAdapter for OpenCode {
         self.effort = config.effort;
         self.managed_provider = config.provider.is_some();
         let mut command = metadata::command(binary, Some(cwd), &config.environment);
+        #[cfg(unix)]
         let directory = tempfile::Builder::new()
             .prefix("lw-oc-")
             .tempdir_in("/tmp")?;
+        #[cfg(windows)]
+        let directory = tempfile::Builder::new().prefix("lw-oc-").tempdir()?;
         std::fs::write(
             directory.path().join("index.mjs"),
             include_str!("opencode/index.mjs"),
         )?;
+        #[cfg(unix)]
         let listener = tokio::net::UnixListener::bind(directory.path().join("events"))?;
+        #[cfg(windows)]
+        let listener = latte_work_platform::pipe::PrivatePipe::bind("opencode-events")?;
         let sideband = super::Sideband {
             listener,
             _directory: directory,

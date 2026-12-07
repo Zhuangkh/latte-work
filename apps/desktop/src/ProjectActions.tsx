@@ -9,6 +9,7 @@ import {
   Server,
   X,
 } from "lucide-react";
+import { projectFolderName } from "./projectFolderName";
 import { chooseProjectFolder, message, revealProject } from "./api";
 import { isHiddenOrInert } from "./Modal";
 import {
@@ -83,18 +84,19 @@ export function ProjectActions({
 
   const disabled = busy || picking;
   const trimmedPath = path.trim();
-  const folderName = trimmedPath
-    ? (trimmedPath.split("/").filter(Boolean).at(-1) ?? "/")
-    : "";
+  const syntax =
+    state.hostPathSyntax?.(project.hostId) ??
+    (/^[a-z]:[\\/]/i.test(trimmedPath) ? "windows" : "posix");
+  const folderName = projectFolderName(trimmedPath, syntax) ?? trimmedPath;
   const remoteHost =
     project.hostId === "local"
       ? undefined
       : state.hosts?.find((h) => h.id === project.hostId);
 
-  function applySelectedFolder(selected: string) {
+  function applySelectedFolder(selected: string, nativeName?: string) {
     setPath(selected);
     if (!name.trim())
-      setName(selected.split("/").filter(Boolean).at(-1) ?? "项目");
+      setName(nativeName ?? projectFolderName(selected, syntax) ?? "项目");
     if (remoteBrowser) editFocusTarget.current = "folder";
     setRemoteBrowser(false);
     setError("");
@@ -113,7 +115,8 @@ export function ProjectActions({
     setPicking(true);
     try {
       const selected = await chooseProjectFolder();
-      if (mounted.current && selected) applySelectedFolder(selected);
+      if (mounted.current && selected)
+        applySelectedFolder(selected.path, selected.name);
     } catch (cause) {
       if (mounted.current) setError(message(cause));
     } finally {

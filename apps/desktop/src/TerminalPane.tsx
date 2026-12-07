@@ -7,12 +7,84 @@ import "@xterm/xterm/css/xterm.css";
 import { APPEARANCE_EVENT } from "./appearance";
 import { request, message } from "./api";
 import { decodeWireBytes } from "./binary";
+import { copyText } from "./clipboard";
 import type { TerminalInfo } from "./protocol";
 import { useStatusIssues } from "./statusNotices";
 
 export interface TerminalPaneHandle {
   sendInput: (text: string) => boolean;
   focus: () => void;
+}
+
+export function handleTerminalKeyEvent(
+  e: Pick<
+    KeyboardEvent,
+    | "type"
+    | "key"
+    | "metaKey"
+    | "ctrlKey"
+    | "shiftKey"
+    | "altKey"
+    | "preventDefault"
+  >,
+  term: Pick<
+    Terminal,
+    "hasSelection" | "getSelection" | "clearSelection" | "paste"
+  >,
+  {
+    platform = navigator.platform,
+    copy = copyText,
+    readClipboard = () =>
+      navigator.clipboard?.readText?.() ?? Promise.resolve(""),
+  }: {
+    platform?: string;
+    copy?: (text: string) => Promise<void>;
+    readClipboard?: () => Promise<string>;
+  } = {},
+): boolean {
+  const key = e.key.toLowerCase();
+  if (e.metaKey && !e.ctrlKey && !e.altKey && ["c", "v", "a"].includes(key)) {
+    return false;
+  }
+  if (!/^Win/i.test(platform) || !e.ctrlKey || e.metaKey || e.altKey) {
+    return true;
+  }
+  if (key === "c") {
+    if (e.shiftKey) {
+      if (e.type === "keydown") {
+        e.preventDefault();
+        const selected = term.getSelection();
+        if (selected) void copy(selected).catch(() => {});
+      }
+      return false;
+    }
+    if (term.hasSelection()) {
+      if (e.type === "keydown") {
+        e.preventDefault();
+        const selected = term.getSelection();
+        term.clearSelection();
+        if (selected) void copy(selected).catch(() => {});
+      }
+      return false;
+    }
+    return true;
+  }
+  if (key === "v") {
+    if (e.shiftKey) {
+      if (e.type === "keydown") {
+        e.preventDefault();
+        void readClipboard()
+          .then((text) => {
+            if (text) term.paste(text);
+          })
+          .catch(() => {});
+      }
+      return false;
+    }
+    // Let WebView2 fire its native paste event into xterm's textarea.
+    return false;
+  }
+  return true;
 }
 
 export function TerminalPane({
@@ -179,10 +251,9 @@ export function TerminalPane({
       term.onBinary(
         (data) => void input(Uint8Array.from(data, (c) => c.charCodeAt(0))),
       );
-      // Let the WebView handle native copy/paste rather than interpreting Cmd as shell input.
-      term.attachCustomKeyEventHandler(
-        (e) => !(e.metaKey && ["c", "v", "a"].includes(e.key.toLowerCase())),
-      );
+      // Let native copy/paste work on macOS (Cmd) and Windows (Ctrl/Ctrl+Shift)
+      // while preserving Ctrl+C interrupt when nothing is selected.
+      term.attachCustomKeyEventHandler((e) => handleTerminalKeyEvent(e, term));
       cursor.current = 0;
       setReady(true);
     }

@@ -110,6 +110,7 @@ interface Props {
   session?: Session;
   conversationKey?: string;
   hostId: string;
+  supportsUndo?: boolean;
   settingsOpen: boolean;
   events: Event[];
   historyLoading?: boolean;
@@ -171,6 +172,7 @@ export function Conversation({
   session,
   conversationKey,
   hostId,
+  supportsUndo = true,
   settingsOpen,
   events,
   historyLoading = false,
@@ -1195,6 +1197,7 @@ export function Conversation({
                                 workspaceId={conversationKey}
                                 openBlockingSideChat={openBlockingSideChat}
                                 canUndo={
+                                  supportsUndo &&
                                   connected &&
                                   !!session &&
                                   !["running", "waiting"].includes(

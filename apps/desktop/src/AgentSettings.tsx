@@ -235,7 +235,8 @@ export function AgentSettings({
         const saved = await saveAgentEnvironment(
           host.id,
           agent.id,
-          parseEnvironment(environmentText),
+          parseEnvironment(environmentText, host.platform === "windows"),
+          host.platform,
         );
         if (current === generation.current) {
           const formatted = formatEnvironment(saved);
@@ -301,7 +302,7 @@ export function AgentSettings({
       formatEnvironment(environments[editingAgent.id] || {});
     let environmentError = "";
     try {
-      parseEnvironment(environmentText);
+      parseEnvironment(environmentText, host.platform === "windows");
     } catch (e) {
       environmentError = message(e);
     }

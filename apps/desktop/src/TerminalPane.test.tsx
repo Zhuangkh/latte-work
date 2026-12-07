@@ -3,7 +3,7 @@ import { act, cleanup, fireEvent, screen } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { APPEARANCE_EVENT } from "./appearance";
 import { renderWithStatus as render } from "./test/renderWithStatus";
-import { TerminalPane } from "./TerminalPane";
+import { TerminalPane, handleTerminalKeyEvent } from "./TerminalPane";
 import type { Request, Response, TerminalInfo } from "./protocol";
 const mocks = vi.hoisted(() => ({
   request: vi.fn(),
@@ -413,4 +413,109 @@ it("pauses xterm cursor blinking while hidden and resumes when shown without dis
   view.rerender(<TerminalPane {...props} active />);
   await act(async () => {});
   expect(mocks.options.cursorBlink).toBe(true);
+});
+
+it("handles macOS Cmd and Windows Ctrl/Ctrl+Shift copy/paste without breaking Ctrl+C interrupt", async () => {
+  const makeEvent = (
+    overrides: Partial<{
+      type: string;
+      key: string;
+      metaKey: boolean;
+      ctrlKey: boolean;
+      shiftKey: boolean;
+      altKey: boolean;
+    }>,
+  ) => ({
+    type: "keydown",
+    key: "",
+    metaKey: false,
+    ctrlKey: false,
+    shiftKey: false,
+    altKey: false,
+    preventDefault: vi.fn(),
+    ...overrides,
+  });
+  const makeTerm = (selection = "") => {
+    let current = selection;
+    return {
+      hasSelection: () => current.length > 0,
+      getSelection: () => current,
+      clearSelection: vi.fn(() => {
+        current = "";
+      }),
+      paste: vi.fn(),
+    };
+  };
+
+  const copy = vi.fn(async () => {});
+  const macTerm = makeTerm("selected");
+  expect(
+    handleTerminalKeyEvent(makeEvent({ key: "c", metaKey: true }), macTerm, {
+      platform: "MacIntel",
+      copy,
+    }),
+  ).toBe(false);
+  expect(
+    handleTerminalKeyEvent(makeEvent({ key: "c", ctrlKey: true }), macTerm, {
+      platform: "MacIntel",
+      copy,
+    }),
+  ).toBe(true);
+  expect(copy).not.toHaveBeenCalled();
+
+  const selectedTerm = makeTerm("hello");
+  const copyEvent = makeEvent({ key: "c", ctrlKey: true });
+  expect(
+    handleTerminalKeyEvent(copyEvent, selectedTerm, {
+      platform: "Win32",
+      copy,
+    }),
+  ).toBe(false);
+  expect(copyEvent.preventDefault).toHaveBeenCalled();
+  expect(copy).toHaveBeenCalledWith("hello");
+  expect(selectedTerm.clearSelection).toHaveBeenCalled();
+
+  const emptyTerm = makeTerm("");
+  expect(
+    handleTerminalKeyEvent(makeEvent({ key: "c", ctrlKey: true }), emptyTerm, {
+      platform: "Win32",
+      copy,
+    }),
+  ).toBe(true);
+
+  const shiftCopy = makeEvent({ key: "C", ctrlKey: true, shiftKey: true });
+  expect(
+    handleTerminalKeyEvent(shiftCopy, makeTerm("output"), {
+      platform: "Win32",
+      copy,
+    }),
+  ).toBe(false);
+  expect(copy).toHaveBeenCalledWith("output");
+
+  expect(
+    handleTerminalKeyEvent(makeEvent({ key: "v", ctrlKey: true }), emptyTerm, {
+      platform: "Win32",
+      copy,
+    }),
+  ).toBe(false);
+
+  const readClipboard = vi.fn(async () => "pasted text");
+  const pasteTerm = makeTerm("");
+  expect(
+    handleTerminalKeyEvent(
+      makeEvent({ key: "V", ctrlKey: true, shiftKey: true }),
+      pasteTerm,
+      { platform: "Win32", copy, readClipboard },
+    ),
+  ).toBe(false);
+  await Promise.resolve();
+  expect(pasteTerm.paste).toHaveBeenCalledWith("pasted text");
+
+  expect(
+    handleTerminalKeyEvent(
+      makeEvent({ key: "c", ctrlKey: true, altKey: true }),
+      makeTerm("altgr"),
+      { platform: "Win32", copy },
+    ),
+  ).toBe(true);
 });

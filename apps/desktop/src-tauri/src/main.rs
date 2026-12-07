@@ -1,10 +1,12 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+mod askpass;
 mod browser;
 mod browser_downloads;
 mod browser_native;
 mod lifecycle;
 mod paste;
 mod pending_close;
+mod project_folder;
 mod providers;
 mod request_channels;
 mod source_preview;
@@ -14,7 +16,6 @@ use serde::{Deserialize, Serialize};
 use std::{
     collections::{HashMap, HashSet},
     io::Read,
-    os::unix::fs::PermissionsExt,
     path::PathBuf,
     sync::{
         Arc,
@@ -23,12 +24,8 @@ use std::{
 };
 use tauri::{Emitter, Manager, State};
 use tauri_plugin_dialog::DialogExt;
-use tokio::{
-    io::AsyncWriteExt,
-    net::UnixListener,
-    sync::{Mutex, RwLock},
-    task::JoinHandle,
-};
+use tauri_plugin_opener::OpenerExt;
+use tokio::sync::{Mutex, RwLock};
 #[derive(Default)]
 struct Connections {
     clients: Mutex<HashMap<String, Arc<Mutex<Client>>>>,
@@ -50,6 +47,15 @@ struct Connections {
     close_ack: Mutex<Option<lifecycle::CloseAck>>,
 }
 impl Connections {
+    // Both window close and application exit can arrive while cleanup awaits the frontend.
+    fn request_quit(&self, prevent: impl FnOnce(), start_cleanup: impl FnOnce()) {
+        if !self.exit_ready.load(Ordering::SeqCst) {
+            prevent();
+            if !self.quitting.swap(true, Ordering::SeqCst) {
+                start_cleanup();
+            }
+        }
+    }
     fn owner_id(&self) -> &str {
         self.owner.get_or_init(|| uuid::Uuid::new_v4().to_string())
     }
@@ -64,55 +70,52 @@ impl CachedPassword {
         (self.ssh == ssh && self.port == port).then_some(self.value.as_str())
     }
 }
-struct Askpass {
-    directory: PathBuf,
-    socket: PathBuf,
-    task: JoinHandle<()>,
+#[cfg(unix)]
+fn askpass_helper(path: PathBuf) -> Result<(), String> {
+    use std::io::Write;
+    let stream = std::os::unix::net::UnixStream::connect(path)
+        .map_err(|_| "askpass socket unavailable".to_string())?;
+    let mut password = Vec::new();
+    stream
+        .take(4097)
+        .read_to_end(&mut password)
+        .map_err(|_| "askpass read failed".to_string())?;
+    if password.len() > 4096 {
+        return Err("askpass response too long".into());
+    }
+    std::io::stdout()
+        .write_all(&password)
+        .map_err(|_| "askpass write failed".to_string())
 }
-impl Askpass {
-    fn start(password: String) -> Result<Self, String> {
-        if password.is_empty() || password.len() > 4096 || password.contains('\0') {
-            return Err("SSH 密码长度无效".into());
+
+#[cfg(windows)]
+fn askpass_helper(path: PathBuf) -> Result<(), String> {
+    use std::io::Write;
+    let name = path
+        .to_str()
+        .ok_or_else(|| "askpass pipe path is not UTF-8".to_string())?;
+    let mut stream = latte_work_platform::pipe::connect_file_once(name)
+        .map_err(|_| "askpass pipe unavailable".to_string())?;
+    let mut password = Vec::new();
+    let mut byte = [0u8; 1];
+    loop {
+        match stream.read(&mut byte) {
+            Ok(0) => break,
+            Ok(_) if byte[0] == 0 => break,
+            Ok(_) => {
+                password.push(byte[0]);
+                if password.len() > 4096 {
+                    return Err("askpass response too long".into());
+                }
+            }
+            Err(_) => return Err("askpass read failed".into()),
         }
-        let stamp = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_err(|e| e.to_string())?
-            .as_nanos();
-        let directory =
-            std::env::temp_dir().join(format!("lw-a-{:x}-{stamp:x}", std::process::id()));
-        std::fs::create_dir(&directory).map_err(|e| e.to_string())?;
-        let socket = directory.join("socket");
-        let listener = (|| -> std::io::Result<UnixListener> {
-            std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o700))?;
-            UnixListener::bind(&socket)
-        })();
-        let listener = match listener {
-            Ok(value) => value,
-            Err(error) => {
-                let _ = std::fs::remove_file(&socket);
-                let _ = std::fs::remove_dir(&directory);
-                return Err(error.to_string());
-            }
-        };
-        let task = tokio::spawn(async move {
-            while let Ok((mut stream, _)) = listener.accept().await {
-                let _ = stream.write_all(password.as_bytes()).await;
-            }
-        });
-        Ok(Self {
-            directory,
-            socket,
-            task,
-        })
     }
+    std::io::stdout()
+        .write_all(&password)
+        .map_err(|_| "askpass write failed".to_string())
 }
-impl Drop for Askpass {
-    fn drop(&mut self) {
-        self.task.abort();
-        let _ = std::fs::remove_file(&self.socket);
-        let _ = std::fs::remove_dir(&self.directory);
-    }
-}
+
 #[derive(Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum SshAuthMode {
@@ -127,6 +130,8 @@ struct Host {
     name: String,
     ssh: Option<String>,
     server_path: Option<String>,
+    #[serde(default, alias = "remote_platform")]
+    platform: latte_work_client::SshPlatform,
     #[serde(default)]
     auth: SshAuthMode,
     #[serde(default)]
@@ -389,25 +394,28 @@ async fn open_host_client(
         };
         let identity = host.identity_file.as_deref().map(PathBuf::from);
         let askpass = std::env::current_exe().map_err(|e| e.to_string())?;
-        let challenge = secret
-            .as_ref()
-            .map(|value| Askpass::start(value.clone()))
-            .transpose()?;
+        let mut challenge = None;
         let auth = match host.auth {
             SshAuthMode::None => SshAuthentication::OpenSsh,
             SshAuthMode::IdentityFile => {
                 SshAuthentication::IdentityFile(identity.as_deref().ok_or("请选择身份文件")?)
             }
-            SshAuthMode::Password => SshAuthentication::Password {
-                askpass: &askpass,
-                socket: &challenge.as_ref().ok_or("请输入 SSH 密码")?.socket,
-            },
+            SshAuthMode::Password => {
+                challenge = Some(askpass::Askpass::start(
+                    secret.clone().ok_or("请输入 SSH 密码")?,
+                )?);
+                SshAuthentication::Password {
+                    askpass: &askpass,
+                    socket: challenge.as_ref().expect("askpass challenge").target(),
+                }
+            }
         };
-        let result = Client::ssh_with_auth(
+        let result = Client::ssh_with_platform(
             ssh,
             host.server_path.as_deref().unwrap_or(""),
             host.port,
             auth,
+            host.platform,
         )
         .await;
         drop(challenge);
@@ -456,18 +464,32 @@ async fn reconnect_for_cleanup(
     .map_err(|_| format!("{host_id} 重连超时"))?
 }
 fn local_binary(app: &tauri::AppHandle) -> Result<PathBuf, String> {
+    if cfg!(debug_assertions)
+        && let Ok(path) = std::env::var("LATTE_WORK_SERVER")
+    {
+        return Ok(PathBuf::from(path));
+    }
+    let name = format!("latte-continue-server{}", std::env::consts::EXE_SUFFIX);
     let mut binary = std::env::current_exe()
         .map_err(|e| e.to_string())?
-        .with_file_name("latte-continue-server");
+        .with_file_name(&name);
     if !binary.is_file() {
         let resource = app.path().resource_dir().map_err(|e| e.to_string())?;
-        binary = resource.join("latte-continue-server");
+        binary = resource.join(&name);
     }
-    if cfg!(debug_assertions)
-        && let Ok(path) =
-            std::env::var("CONTINUE_SERVER").or_else(|_| std::env::var("LATTE_WORK_SERVER"))
-    {
-        binary = PathBuf::from(path);
+    if !binary.is_file() && cfg!(debug_assertions) {
+        // `cargo run` does not run Tauri's sidecar copy; fall back to the
+        // prepared external-binaries directory so dev builds stay usable.
+        let bundled = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("binaries")
+            .join(format!(
+                "latte-continue-server-{}{}",
+                env!("TAURI_ENV_TARGET_TRIPLE"),
+                std::env::consts::EXE_SUFFIX
+            ));
+        if bundled.is_file() {
+            binary = bundled;
+        }
     }
     Ok(binary)
 }
@@ -1678,23 +1700,12 @@ async fn disconnect_host(state: State<'_, Connections>, host_id: String) -> Resu
     Ok(())
 }
 pub(crate) fn ensure_private_dir(path: &std::path::Path, label: &str) -> Result<(), String> {
-    if path
-        .symlink_metadata()
-        .is_ok_and(|m| m.file_type().is_symlink())
-    {
-        return Err(format!("{label}不能是符号链接"));
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
-    std::fs::create_dir_all(path).map_err(|e| e.to_string())?;
-    if path
-        .symlink_metadata()
-        .map_err(|e| e.to_string())?
-        .file_type()
-        .is_symlink()
-    {
-        return Err(format!("{label}不能是符号链接"));
-    }
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))
-        .map_err(|e| e.to_string())
+    latte_work_platform::fs::PrivateDir::prepare(path)
+        .map(|_| ())
+        .map_err(|error| format!("{label}: {error}"))
 }
 pub(crate) fn storage_root(app: &tauri::AppHandle) -> Result<PathBuf, String> {
     let root = app
@@ -1841,15 +1852,16 @@ async fn save_hosts(app: tauri::AppHandle, hosts: Vec<Host>) -> Result<Vec<Strin
         .await?;
     }
     let path = host_file(&app)?;
-    let temp = path.with_extension("tmp");
-    std::fs::write(
-        &temp,
-        serde_json::to_vec_pretty(&hosts).map_err(|e| e.to_string())?,
+    let directory = latte_work_platform::fs::PrivateDir::prepare(
+        path.parent().ok_or("Invalid host configuration path")?,
     )
     .map_err(|e| e.to_string())?;
-    std::fs::set_permissions(&temp, std::fs::Permissions::from_mode(0o600))
+    let mut temp = directory
+        .tempfile(".hosts-", ".tmp")
         .map_err(|e| e.to_string())?;
-    std::fs::rename(temp, path).map_err(|e| e.to_string())?;
+    serde_json::to_writer_pretty(temp.as_file_mut(), &hosts).map_err(|e| e.to_string())?;
+    temp.as_file().sync_all().map_err(|e| e.to_string())?;
+    temp.persist(path).map_err(|e| e.to_string())?;
     Ok(changed)
 }
 #[tauri::command]
@@ -1881,7 +1893,9 @@ async fn choose_reference_path(
     receive.await.map_err(|e| e.to_string())?
 }
 #[tauri::command]
-async fn choose_project_folder(app: tauri::AppHandle) -> Result<Option<String>, String> {
+async fn choose_project_folder(
+    app: tauri::AppHandle,
+) -> Result<Option<project_folder::ProjectFolder>, String> {
     let (send, receive) = tokio::sync::oneshot::channel();
     app.dialog()
         .file()
@@ -1890,8 +1904,8 @@ async fn choose_project_folder(app: tauri::AppHandle) -> Result<Option<String>, 
             let result = folder
                 .map(|p| {
                     p.into_path()
-                        .map(|p| p.to_string_lossy().into_owned())
                         .map_err(|e| e.to_string())
+                        .and_then(project_folder::ProjectFolder::try_from)
                 })
                 .transpose();
             let _ = send.send(result);
@@ -1918,12 +1932,13 @@ async fn choose_identity_file(app: tauri::AppHandle) -> Result<Option<String>, S
 }
 #[tauri::command]
 async fn reveal_project(
+    app: tauri::AppHandle,
     state: State<'_, Connections>,
     host_id: String,
     project_id: String,
 ) -> Result<(), String> {
     if host_id != "local" {
-        return Err("仅本机项目可在 Finder 中显示".into());
+        return Err("仅本机项目可在文件管理器中显示".into());
     }
     let client = state
         .clients
@@ -1951,19 +1966,13 @@ async fn reveal_project(
     if !path.is_dir() {
         return Err("项目目录不存在".into());
     }
-    if !cfg!(target_os = "macos") {
-        return Err("此平台暂不支持 Finder".into());
-    }
-    let status = tokio::process::Command::new("/usr/bin/open")
-        .arg("-R")
-        .arg(path)
-        .status()
-        .await
-        .map_err(|e| e.to_string())?;
-    if !status.success() {
-        return Err("无法在 Finder 中显示项目".into());
-    }
-    Ok(())
+    app.opener()
+        .reveal_item_in_dir(&path)
+        .map_err(|e| format!("无法在文件管理器中显示项目：{e}"))
+}
+#[tauri::command]
+fn desktop_platform() -> &'static str {
+    std::env::consts::OS
 }
 /// Expand `~/` and require a bounded absolute path before any file-manager call.
 fn resolve_reveal_path(raw: &str, home: &std::path::Path) -> Result<PathBuf, String> {
@@ -1993,29 +2002,16 @@ fn resolve_reveal_path(raw: &str, home: &std::path::Path) -> Result<PathBuf, Str
     }
     Ok(expanded)
 }
-/// Reveal one local absolute path in Finder, never executing it.
-/// Reveal-only semantics have no `xdg-open` equivalent that shows instead of
-/// opens, so non-macOS platforms decline like `reveal_project`.
+/// Reveal one validated local absolute path through the platform file manager.
 #[tauri::command]
-async fn reveal_path(path: String) -> Result<(), String> {
+async fn reveal_path(app: tauri::AppHandle, path: String) -> Result<(), String> {
     let path = local_target(&path)?;
-    #[cfg(not(target_os = "macos"))]
-    {
-        let _ = &path;
-        return Err("此平台暂不支持在文件管理器中显示".into());
-    }
-    #[cfg(target_os = "macos")]
-    {
-        let mut command = tokio::process::Command::new("/usr/bin/open");
-        command.arg("-R").arg(&path);
-        run_bounded(command, "无法在访达中显示该路径").await
-    }
+    app.opener()
+        .reveal_item_in_dir(&path)
+        .map_err(|error| error.to_string())
 }
 fn reveal_home() -> Result<PathBuf, String> {
-    std::env::var_os("HOME")
-        .map(PathBuf::from)
-        .filter(|home| home.is_absolute())
-        .ok_or("无法确定主目录".into())
+    latte_work_platform::dirs::home_dir().map_err(|error| error.to_string())
 }
 fn local_target(raw: &str) -> Result<PathBuf, String> {
     let path = resolve_reveal_path(raw, &reveal_home()?)?;
@@ -2038,16 +2034,29 @@ fn guard_save_destination(
     source: &std::path::Path,
     destination: &std::path::Path,
 ) -> Result<(), String> {
+    #[cfg(unix)]
     use std::os::unix::fs::MetadataExt;
+    #[cfg(unix)]
     let same = match (source.metadata(), destination.metadata()) {
         (Ok(s), Ok(d)) => (s.dev(), s.ino()) == (d.dev(), d.ino()),
         _ => false,
+    };
+    #[cfg(windows)]
+    let same = if destination.exists() {
+        let source = std::fs::File::open(source).map_err(|error| error.to_string())?;
+        let destination = std::fs::File::open(destination).map_err(|error| error.to_string())?;
+        latte_work_platform::fs::file_identity(&source).map_err(|error| error.to_string())?
+            == latte_work_platform::fs::file_identity(&destination)
+                .map_err(|error| error.to_string())?
+    } else {
+        false
     };
     if same {
         return Err("保存目标与源文件相同，已保留原文件".into());
     }
     Ok(())
 }
+#[cfg(not(windows))]
 async fn run_bounded(mut command: tokio::process::Command, failure: &str) -> Result<(), String> {
     let status = tokio::time::timeout(
         std::time::Duration::from_secs(10),
@@ -2063,38 +2072,137 @@ async fn run_bounded(mut command: tokio::process::Command, failure: &str) -> Res
 }
 /// Open the explicitly selected local path with its platform default handler.
 #[tauri::command]
-async fn open_path(path: String) -> Result<(), String> {
+async fn open_path(app: tauri::AppHandle, path: String) -> Result<(), String> {
     let path = resolve_open_target(&path)?;
+    #[cfg(windows)]
+    return app
+        .opener()
+        .open_path(path.to_str().ok_or("Path is not UTF-8")?, None::<&str>)
+        .map_err(|error| error.to_string());
+    #[cfg(not(windows))]
+    let _ = app;
     #[cfg(target_os = "macos")]
     let command = {
         let mut command = tokio::process::Command::new("/usr/bin/open");
         command.arg(&path);
         command
     };
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(all(not(target_os = "macos"), not(windows)))]
     let command = {
         let mut command = tokio::process::Command::new("xdg-open");
         command.arg(&path);
         command
     };
+    #[cfg(not(windows))]
     run_bounded(command, "无法打开该文件").await
+}
+#[cfg(windows)]
+fn strip_windows_verbatim_prefix(path: &std::path::Path) -> PathBuf {
+    let raw = path.to_string_lossy();
+    if let Some(unc) = raw.strip_prefix(r"\\?\UNC\") {
+        PathBuf::from(format!(r"\\{unc}"))
+    } else if let Some(rest) = raw.strip_prefix(r"\\?\") {
+        PathBuf::from(rest)
+    } else {
+        path.to_path_buf()
+    }
+}
+#[cfg(windows)]
+fn windows_vscode_url(path: &std::path::Path) -> Result<tauri::Url, String> {
+    let clean = strip_windows_verbatim_prefix(path);
+    let normalized = clean.to_string_lossy().replace('\\', "/");
+    let mut url = tauri::Url::parse("vscode://file/").map_err(|error| error.to_string())?;
+    {
+        let mut segments = url
+            .path_segments_mut()
+            .map_err(|_| "无法构造 VS Code 链接".to_string())?;
+        segments.clear();
+        for segment in normalized.split('/').filter(|part| !part.is_empty()) {
+            segments.push(segment);
+        }
+    }
+    Ok(url)
+}
+#[cfg(windows)]
+fn find_windows_vscode_in(
+    path_env: Option<&std::ffi::OsStr>,
+    standard_roots: &[PathBuf],
+) -> Option<PathBuf> {
+    if let Some(paths) = path_env {
+        for dir in std::env::split_paths(paths) {
+            if dir.as_os_str().is_empty() {
+                continue;
+            }
+            let direct = dir.join("Code.exe");
+            if direct.is_file() {
+                return Some(direct);
+            }
+            if dir.join("code.cmd").is_file()
+                && let Some(parent) = dir.parent()
+            {
+                let sibling = parent.join("Code.exe");
+                if sibling.is_file() {
+                    return Some(sibling);
+                }
+            }
+        }
+    }
+    standard_roots
+        .iter()
+        .map(|root| root.join("Microsoft VS Code").join("Code.exe"))
+        .find(|candidate| candidate.is_file())
+}
+#[cfg(windows)]
+fn find_windows_vscode() -> Option<PathBuf> {
+    let mut roots = Vec::new();
+    if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+        roots.push(PathBuf::from(local).join("Programs"));
+    }
+    for var in ["ProgramFiles", "ProgramFiles(x86)"] {
+        if let Some(dir) = std::env::var_os(var) {
+            roots.push(PathBuf::from(dir));
+        }
+    }
+    find_windows_vscode_in(std::env::var_os("PATH").as_deref(), &roots)
 }
 /// Open one local path in VS Code when it is installed.
 #[tauri::command]
-async fn open_in_vscode(path: String) -> Result<(), String> {
+async fn open_in_vscode(app: tauri::AppHandle, path: String) -> Result<(), String> {
     let path = local_target(&path)?;
+    #[cfg(windows)]
+    {
+        let clean = strip_windows_verbatim_prefix(&path);
+        if let Some(exe) = find_windows_vscode()
+            && std::process::Command::new(&exe)
+                .arg(&clean)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .is_ok()
+        {
+            return Ok(());
+        }
+        let url = windows_vscode_url(&clean)?;
+        app.opener()
+            .open_url(url.as_str(), None::<&str>)
+            .map_err(|_| "未找到 VS Code，请安装后重试".to_string())
+    }
+    #[cfg(not(windows))]
+    let _ = app;
     #[cfg(target_os = "macos")]
     let command = {
         let mut command = tokio::process::Command::new("/usr/bin/open");
         command.arg("-a").arg("Visual Studio Code").arg(&path);
         command
     };
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(all(not(target_os = "macos"), not(windows)))]
     let command = {
         let mut command = tokio::process::Command::new("code");
         command.arg(&path);
         command
     };
+    #[cfg(not(windows))]
     run_bounded(command, "未找到 VS Code，请安装后重试").await
 }
 /// Copy one local file to a user-chosen destination through a save dialog.
@@ -2169,7 +2277,9 @@ async fn read_local_text(path: String) -> Result<String, String> {
 #[cfg(test)]
 mod reveal_path_tests {
     use super::resolve_reveal_path;
+    #[cfg(unix)]
     use std::path::PathBuf;
+    #[cfg(unix)]
     #[test]
     fn expands_home_and_keeps_absolute_paths() {
         let home = std::path::Path::new("/Users/dev");
@@ -2181,6 +2291,32 @@ mod reveal_path_tests {
             resolve_reveal_path(" /tmp/x/y.bin ", home).unwrap(),
             PathBuf::from("/tmp/x/y.bin")
         );
+    }
+    #[cfg(windows)]
+    #[test]
+    fn windows_local_paths_and_save_identity_preserve_native_semantics() {
+        let home = std::path::Path::new(r"C:\Users\fixture");
+        assert_eq!(
+            resolve_reveal_path("~/Downloads/test.txt", home).unwrap(),
+            home.join("Downloads/test.txt")
+        );
+        for path in [r"C:\project\file.txt", r"\\?\C:\project\file.txt"] {
+            assert_eq!(
+                resolve_reveal_path(path, home).unwrap(),
+                std::path::PathBuf::from(path)
+            );
+        }
+        let directory = std::env::temp_dir().join(format!("lw-save-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&directory).unwrap();
+        let source = directory.join("source.txt");
+        let alias = directory.join("alias.txt");
+        std::fs::write(&source, b"original").unwrap();
+        std::fs::hard_link(&source, &alias).unwrap();
+        assert!(super::guard_save_destination(&source, &source).is_err());
+        assert!(super::guard_save_destination(&source, &alias).is_err());
+        assert!(super::guard_save_destination(&source, &directory.join("new.txt")).is_ok());
+        assert_eq!(std::fs::read(&source).unwrap(), b"original");
+        std::fs::remove_dir_all(directory).unwrap();
     }
     #[test]
     fn rejects_relative_tilde_and_hostile_paths() {
@@ -2198,6 +2334,7 @@ mod reveal_path_tests {
             assert!(resolve_reveal_path(raw, home).is_err(), "{raw} 被放行");
         }
     }
+    #[cfg(unix)]
     #[test]
     fn resolves_open_targets_without_file_type_restrictions() {
         use std::os::unix::fs::{PermissionsExt, symlink};
@@ -2237,6 +2374,7 @@ mod reveal_path_tests {
         }
         std::fs::remove_dir_all(dir).unwrap();
     }
+    #[cfg(unix)]
     #[test]
     fn saves_refuse_the_source_identity() {
         use std::os::unix::fs::PermissionsExt;
@@ -2289,6 +2427,7 @@ mod reveal_path_tests {
             auth: SshAuthMode::None,
             identity_file: None,
             port: None,
+            platform: Default::default(),
         };
         let previous = vec![host("alpha", "dev@alpha"), host("beta", "dev@beta")];
         let next = vec![
@@ -2499,27 +2638,16 @@ fn handle_web_content_process_terminated(webview: &tauri::Webview) {
 fn main() {
     if std::env::var("LATTE_WORK_SSH_ASKPASS").as_deref() == Ok("1") {
         let result = std::env::var_os("LATTE_WORK_SSH_ASKPASS_SOCKET")
-            .ok_or("missing askpass socket")
-            .and_then(|path| {
-                let stream = std::os::unix::net::UnixStream::connect(PathBuf::from(path))
-                    .map_err(|_| "askpass socket unavailable")?;
-                let mut password = Vec::new();
-                stream
-                    .take(4097)
-                    .read_to_end(&mut password)
-                    .map_err(|_| "askpass read failed")?;
-                if password.len() > 4096 {
-                    return Err("askpass response too long");
-                }
-                use std::io::Write;
-                std::io::stdout()
-                    .write_all(&password)
-                    .map_err(|_| "askpass write failed")
-            });
+            .ok_or_else(|| "missing askpass socket".to_string())
+            .and_then(|path| askpass_helper(PathBuf::from(path)));
+        if let Err(error) = &result {
+            eprintln!("latte-work-desktop askpass: {error}");
+        }
         std::process::exit(if result.is_ok() { 0 } else { 1 });
     }
     let builder = tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_opener::init())
         .manage(Connections::default())
         .manage(FrontendLogLimiter::default())
         .manage(browser::Tools::default())
@@ -2605,7 +2733,17 @@ fn main() {
                     api.prevent_close();
                 }
             }
-            #[cfg(not(target_os = "macos"))]
+            #[cfg(windows)]
+            if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                let state = window.state::<Connections>();
+                if window.label() == "main" {
+                    state.request_quit(
+                        || api.prevent_close(),
+                        || lifecycle::quit(window.app_handle().clone()),
+                    );
+                }
+            }
+            #[cfg(not(any(windows, target_os = "macos")))]
             let _ = (window, event);
         })
         .invoke_handler(tauri::generate_handler![
@@ -2652,19 +2790,15 @@ fn main() {
             open_in_vscode,
             save_local_file_as,
             save_file_as,
-            read_local_text
+            read_local_text,
+            desktop_platform
         ])
         .build(tauri::generate_context!())
         .expect("failed to build Continue desktop")
         .run(|app, event| {
             if let tauri::RunEvent::ExitRequested { api, .. } = &event {
                 let state = app.state::<Connections>();
-                if !state.exit_ready.load(Ordering::SeqCst) {
-                    api.prevent_exit();
-                    if !state.quitting.swap(true, Ordering::SeqCst) {
-                        lifecycle::quit(app.clone());
-                    }
-                }
+                state.request_quit(|| api.prevent_exit(), || lifecycle::quit(app.clone()));
             }
             #[cfg(target_os = "macos")]
             if let tauri::RunEvent::Reopen { .. } = event
@@ -2682,8 +2816,19 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tokio::io::AsyncReadExt;
 
+    #[test]
+    fn close_then_exit_preserves_the_window_until_one_cleanup_finishes() {
+        let state = Connections::default();
+        let mut prevented = 0;
+        let mut started = 0;
+        for _ in 0..2 {
+            state.request_quit(|| prevented += 1, || started += 1);
+        }
+        state.exit_ready.store(true, Ordering::SeqCst);
+        state.request_quit(|| prevented += 1, || started += 1);
+        assert_eq!((prevented, started), (2, 1));
+    }
     #[tokio::test]
     async fn archived_family_is_removed_from_quit_tracking_without_touching_other_hosts() {
         use latte_work_protocol::lifecycle::Resource;
@@ -2726,6 +2871,7 @@ mod tests {
         ));
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn project_update_forgets_closed_sessions_and_terminals_only_for_target_host() {
         use latte_work_protocol::lifecycle::Resource;
@@ -2785,6 +2931,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg(unix)]
     async fn archive_snapshot_reads_all_child_pages_without_opening_or_sending() {
         use std::os::unix::fs::PermissionsExt;
         let directory =
@@ -2883,12 +3030,16 @@ for line in sys.stdin:
         )
         .unwrap();
         assert!(matches!(host.auth, SshAuthMode::None));
+        assert_eq!(host.platform, latte_work_client::SshPlatform::Unix);
         let json = serde_json::to_string(&Host {
             auth: SshAuthMode::Password,
+            platform: latte_work_client::SshPlatform::Windows,
             ..host
         })
         .unwrap();
         assert!(json.contains("\"auth\":\"password\""));
+        let restored: Host = serde_json::from_str(&json).unwrap();
+        assert_eq!(restored.platform, latte_work_client::SshPlatform::Windows);
         assert!(!json.contains("password\":\"secret"));
     }
 
@@ -2907,28 +3058,10 @@ for line in sys.stdin:
         assert_eq!(saved.for_target("user@old-host", Some(22)), None);
     }
 
-    #[tokio::test]
-    async fn askpass_uses_private_socket_and_removes_it_after_use() {
-        let challenge = Askpass::start("test-password".to_owned()).unwrap();
-        assert_eq!(
-            std::fs::metadata(&challenge.directory)
-                .unwrap()
-                .permissions()
-                .mode()
-                & 0o777,
-            0o700
-        );
-        let socket = challenge.socket.clone();
-        let mut stream = tokio::net::UnixStream::connect(&socket).await.unwrap();
-        let mut secret = String::new();
-        stream.read_to_string(&mut secret).await.unwrap();
-        assert_eq!(secret, "test-password");
-        drop(challenge);
-        assert!(!socket.exists());
-    }
-
+    #[cfg(unix)]
     #[test]
     fn ensure_private_dir_creates_private_latte_continue_subdirs_and_rejects_symlinks() {
+        use std::os::unix::fs::PermissionsExt;
         let home = std::env::temp_dir().join(format!(
             "continue-storage-test-{}-{}",
             std::process::id(),
@@ -2987,6 +3120,35 @@ for line in sys.stdin:
                 1,
                 std::time::Duration::from_millis(WEB_CONTENT_RECOVERY_BACKOFFS_MS[0])
             ))
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_vscode_resolution_and_url_encoding_handle_verbatim_and_special_chars() {
+        let url =
+            windows_vscode_url(std::path::Path::new(r"\\?\C:\Users\test\my#repo\a b%.rs")).unwrap();
+        assert_eq!(
+            url.as_str(),
+            "vscode://file/C:/Users/test/my%23repo/a%20b%25.rs"
+        );
+
+        let root = tempfile::tempdir().unwrap();
+        let install = root.path().join("Microsoft VS Code");
+        let bin = install.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let exe = install.join("Code.exe");
+        std::fs::write(&exe, b"").unwrap();
+        std::fs::write(bin.join("code.cmd"), b"").unwrap();
+
+        let from_bin = std::env::join_paths([&bin]).unwrap();
+        assert_eq!(
+            find_windows_vscode_in(Some(&from_bin), &[]),
+            Some(exe.clone())
+        );
+        assert_eq!(
+            find_windows_vscode_in(None, &[root.path().to_path_buf()]),
+            Some(exe)
         );
     }
 }

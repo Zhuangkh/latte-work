@@ -1,4 +1,4 @@
-//! A single host daemon; `connect` is a disposable local/SSH byte bridge.
+// A single host daemon; `connect` is a disposable local/SSH byte bridge.
 mod admission;
 mod agent_environment;
 mod agent_workdir;
@@ -7,7 +7,9 @@ mod attachments;
 mod cli_tools;
 mod files;
 mod git_review;
+mod host_paths;
 mod image_preview;
+mod managed_recovery;
 mod message_queue;
 mod peer_sessions;
 mod predictions;
@@ -25,24 +27,24 @@ mod store;
 mod task_changes;
 mod terminal;
 mod upgrade;
+#[cfg(windows)]
+mod windows_daemon;
 use anyhow::{Context, Result, bail};
 use futures_util::StreamExt;
+use latte_work_platform::{
+    fs::prepare_state_dir,
+    ipc::{self, Endpoint, Stream},
+    process::{self, Shutdown},
+};
 use latte_work_protocol::{AgentInfo, MAX_FRAME, Request, Response, VERSION};
 use runtime::{Control, Database, Runs, db};
 use std::{
     collections::HashMap,
-    fs::{File, OpenOptions},
-    os::unix::fs::{FileTypeExt, PermissionsExt},
     path::{Path, PathBuf},
-    process::Stdio,
     sync::{Arc, Mutex},
     time::Duration,
 };
-use tokio::{
-    io::AsyncWriteExt,
-    net::{UnixListener, UnixStream},
-    sync::oneshot,
-};
+use tokio::{io::AsyncWriteExt, sync::oneshot};
 use tokio_util::codec::{FramedRead, LinesCodec};
 
 use agents::CommandSkillCache;
@@ -60,10 +62,28 @@ struct ProbeCache {
     >,
 }
 
+#[cfg(unix)]
 fn binary_stamp(binary: &str) -> BinaryStamp {
     use std::os::unix::fs::MetadataExt;
     match std::fs::metadata(binary) {
         Ok(meta) => (meta.ino(), meta.mtime(), meta.mtime_nsec(), meta.len()),
+        Err(_) => (0, 0, 0, 0),
+    }
+}
+
+#[cfg(windows)]
+fn binary_stamp(binary: &str) -> BinaryStamp {
+    use std::os::windows::fs::MetadataExt;
+    match std::fs::metadata(binary) {
+        Ok(meta) => {
+            let (secs, nanos) = meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| (d.as_secs() as i64, d.subsec_nanos() as i64))
+                .unwrap_or((0, 0));
+            (meta.creation_time(), secs, nanos, meta.file_size())
+        }
         Err(_) => (0, 0, 0, 0),
     }
 }
@@ -227,80 +247,103 @@ impl Service {
         Ok(binary)
     }
 }
-fn main() {
-    let bin_name = std::env::args_os()
-        .next()
-        .and_then(|p| {
-            PathBuf::from(p)
-                .file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-        })
-        .unwrap_or_else(|| "latte-continue-server".into());
-    let runtime = match tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()
+fn main() -> std::process::ExitCode {
+    if std::env::args_os()
+        .nth(1)
+        .is_some_and(|arg| arg == "__terminal")
     {
-        Ok(rt) => rt,
+        return match terminal::helper() {
+            Ok(()) => std::process::ExitCode::SUCCESS,
+            Err(error) => {
+                eprintln!("terminal helper: {error:#}");
+                std::process::ExitCode::FAILURE
+            }
+        };
+    }
+    let bridge = std::env::args_os().nth(1).is_some_and(|command| {
+        command == "connect" || command == "connect-local" || command == "connect-existing"
+    });
+    let runtime = if bridge {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+    } else {
+        tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+    };
+    let runtime = match runtime {
+        Ok(runtime) => runtime,
         Err(error) => {
-            eprintln!("{bin_name}: {error:#}");
-            std::process::exit(1);
+            eprintln!("latte-continue-server: {error}");
+            return std::process::ExitCode::FAILURE;
         }
     };
-    let args: Vec<_> = std::env::args().skip(1).collect();
-    let is_bridge = bin_name != "latte-continue"
-        && matches!(
-            args.first().map(String::as_str),
-            Some("connect" | "connect-local")
-        );
-    let result = runtime.block_on(entry(&bin_name, &args));
-    if let Err(error) = result {
-        eprintln!("{bin_name}: {error:#}");
-        if is_bridge {
-            runtime.shutdown_background();
-        }
-        std::process::exit(1);
-    }
-    // `connect` / `connect-local` read via `tokio::io::stdin()`, whose blocking reader thread
-    // waits indefinitely until stdin closes. Detach the runtime once `forward` returns and stdout
-    // is flushed so server disconnects close stdout immediately instead of hanging in Runtime::drop.
-    if is_bridge {
+    let result = runtime.block_on(entry());
+    if bridge {
+        // `connect` / `connect-local` / `connect-existing` read via `tokio::io::stdin()`,
+        // whose blocking reader thread waits indefinitely until stdin closes. Detach the
+        // runtime once `forward` returns and stdout is flushed so disconnects close stdout immediately.
         let _ = std::io::Write::flush(&mut std::io::stdout());
         runtime.shutdown_background();
+    } else {
+        // The daemon retains normal runtime shutdown after its owned cleanup.
+        drop(runtime);
+    }
+    if let Err(error) = result {
+        eprintln!("latte-continue-server: {error:#}");
+        std::process::ExitCode::FAILURE
+    } else {
+        std::process::ExitCode::SUCCESS
     }
 }
-fn default_state_dir(home: Option<std::ffi::OsString>) -> Result<PathBuf> {
-    let root = PathBuf::from(home.context("HOME missing")?).join(".latte/continue");
-    if root.exists() && root.symlink_metadata()?.file_type().is_symlink() {
-        bail!("状态根目录不能是符号链接");
-    }
-    std::fs::create_dir_all(&root)?;
-    std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700))?;
-    Ok(root.join("data"))
-}
-async fn entry(bin_name: &str, args: &[String]) -> Result<()> {
-    if bin_name == "latte-continue" {
-        return cli_tools::run_cli(args.to_vec()).await;
-    }
-    if args.first().map(String::as_str) == Some("internal-cli") {
-        return cli_tools::run_cli(args.iter().skip(1).cloned().collect()).await;
+async fn entry() -> Result<()> {
+    let args: Vec<_> = std::env::args_os().skip(1).collect();
+    let cli = std::env::args_os()
+        .next()
+        .map(PathBuf::from)
+        .is_some_and(|path| {
+            path.file_stem()
+                .is_some_and(|stem| stem == "latte-continue")
+        });
+    let explicit = args.first().is_some_and(|arg| arg == "internal-cli");
+    if cli || explicit {
+        let args = args
+            .into_iter()
+            .skip(usize::from(explicit && !cli))
+            .map(|arg| {
+                arg.into_string()
+                    .map_err(|_| anyhow::anyhow!("Invalid CLI argument"))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        return cli_tools::run_cli(args).await;
     }
     if args.is_empty() || args[0] == "--help" {
         println!(
-            "latte-continue-server 0.1.0\nUsage: latte-continue-server <serve|connect|connect-local> [--state-dir PATH]\nOne daemon per host user; connect starts it if absent.\nLATTE_WORK_CLAUDE / LATTE_WORK_TRAEX / LATTE_WORK_CODEX: CLI path overrides (default auto-detected claude / traex / codex)."
+            "latte-continue-server 0.1.0\nUsage: latte-continue-server <serve|connect|connect-local|connect-existing> [--state-dir PATH]\nWindows: daemon <install|uninstall|start|stop|status> [--state-dir PATH]. Windows connect-existing can start a registered user task.\nLATTE_WORK_CLAUDE / LATTE_WORK_TRAEX / LATTE_WORK_CODEX: CLI path overrides (default auto-detected claude / traex / codex)."
         );
         return Ok(());
+    }
+    if args[0] == "daemon" {
+        #[cfg(windows)]
+        return windows_daemon::run(&args[1..]).await;
+        #[cfg(not(windows))]
+        bail!(
+            "User Task Scheduler management is available on Windows. Use serve or connect on this platform."
+        );
     }
     let dir = if args.len() == 3 && args[1] == "--state-dir" {
         PathBuf::from(&args[2])
     } else if args.len() == 1 {
-        default_state_dir(std::env::var_os("HOME"))?
+        host_paths::default_state_dir().context("无法确定状态目录")?
     } else {
         bail!("无效参数；使用 --help 查看用法");
     };
     let dir = prepare_dir(&dir)?;
-    match args[0].as_str() {
+    let endpoint = Endpoint::prepare(&dir)?;
+    match args[0].to_str().context("命令名称不是 UTF-8")? {
         "serve" => {
-            if let Err(error) = serve(&dir).await {
+            if let Err(error) = serve(&endpoint).await {
                 latte_work_log::write_bootstrap_error(&dir, &format!("{error:#}"));
                 tracing::error!(
                     target: "latte_work_server::bootstrap",
@@ -311,8 +354,30 @@ async fn entry(bin_name: &str, args: &[String]) -> Result<()> {
             }
             Ok(())
         }
-        "connect" => bridge(&dir).await,
-        "connect-local" => match upgrade::connect_local(&dir).await {
+        "connect" => bridge(&endpoint).await,
+        "connect-existing" => match existing_remote(&endpoint).await {
+            Ok(stream) => forward(stream).await,
+            Err(error) => {
+                let response = Response::Error {
+                    code: "server_unavailable".into(),
+                    #[cfg(windows)]
+                    message: format!(
+                        "无法连接 Server；请在远端用户会话运行 latte-continue-server.exe daemon install，然后运行 latte-continue-server.exe daemon start：{error:#}"
+                    ),
+                    #[cfg(not(windows))]
+                    message: format!(
+                        "无法连接 Server；请在远端同一用户会话运行 latte-continue-server serve：{error:#}"
+                    ),
+                };
+                let mut bytes = serde_json::to_vec(&response)?;
+                bytes.push(b'\n');
+                let mut output = tokio::io::stdout();
+                output.write_all(&bytes).await?;
+                output.flush().await?;
+                Ok(())
+            }
+        },
+        "connect-local" => match upgrade::connect_local(&endpoint).await {
             Ok(stream) => forward(stream).await,
             Err(error) => {
                 latte_work_log::write_bootstrap_error(
@@ -325,82 +390,79 @@ async fn entry(bin_name: &str, args: &[String]) -> Result<()> {
                 };
                 let mut bytes = serde_json::to_vec(&response)?;
                 bytes.push(b'\n');
-                tokio::io::stdout().write_all(&bytes).await?;
+                let mut output = tokio::io::stdout();
+                output.write_all(&bytes).await?;
+                output.flush().await?;
                 Ok(())
             }
         },
         _ => bail!("未知命令"),
     }
 }
-fn prepare_dir(dir: &Path) -> Result<PathBuf> {
-    if dir.exists() && dir.symlink_metadata()?.file_type().is_symlink() {
-        bail!("状态目录不能是符号链接");
+async fn existing_remote(endpoint: &Endpoint) -> Result<Stream> {
+    #[cfg(windows)]
+    {
+        windows_daemon::connect_remote(endpoint).await
     }
-    std::fs::create_dir_all(dir)?;
-    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
-    Ok(dir.canonicalize()?)
+    #[cfg(not(windows))]
+    {
+        Ok(endpoint.connect(Duration::from_secs(3)).await?)
+    }
 }
-fn lock(dir: &Path) -> Result<File> {
-    let file = OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .read(true)
-        .write(true)
-        .open(dir.join("server.lock"))?;
-    file.try_lock().context("此 Host 的 Server 已运行")?;
-    Ok(file)
+fn prepare_dir(dir: &Path) -> Result<PathBuf> {
+    Ok(prepare_state_dir(dir)?)
 }
-async fn bridge(dir: &Path) -> Result<()> {
-    forward(connect_socket(dir).await?).await
+async fn bridge(endpoint: &Endpoint) -> Result<()> {
+    forward(connect_server(endpoint).await?).await
 }
-async fn connect_socket(dir: &Path) -> Result<UnixStream> {
-    let socket = dir.join("control.sock");
-    let stream = match UnixStream::connect(&socket).await {
-        Ok(s) => s,
-        Err(_) => {
-            let mut command = std::process::Command::new(std::env::current_exe()?);
-            use std::os::unix::process::CommandExt;
-            command
-                .arg("serve")
-                .arg("--state-dir")
-                .arg(dir)
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .process_group(0);
-            let mut daemon = command.spawn().context("无法启动 Host Server")?;
-            let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
-            loop {
-                if let Ok(s) = UnixStream::connect(&socket).await {
-                    break s;
-                }
-                if tokio::time::Instant::now() > deadline {
-                    bail!("无法连接 Server；请运行 latte-continue-server serve 查看诊断");
-                }
-                // A concurrent bridge may win the singleton lock; still wait for its socket.
-                let _ = daemon.try_wait();
-                tokio::time::sleep(Duration::from_millis(50)).await;
-            }
+async fn connect_server(endpoint: &Endpoint) -> Result<Stream> {
+    match endpoint.connect(Duration::from_secs(3)).await {
+        Ok(stream) => return Ok(stream),
+        Err(error) if ipc::daemon_absent(&error) => {}
+        Err(error) => return Err(error).context("无法验证或连接 Host Server"),
+    }
+    let mut command = tokio::process::Command::new(std::env::current_exe()?);
+    command
+        .arg("serve")
+        .arg("--state-dir")
+        .arg(endpoint.state_dir());
+    let mut daemon = process::spawn_daemon(&mut command).context("无法启动 Host Server")?;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+    loop {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            bail!("无法连接 Server；请运行 latte-work-server serve 查看诊断");
         }
-    };
-    Ok(stream)
+        match endpoint
+            .connect(remaining.min(Duration::from_secs(3)))
+            .await
+        {
+            Ok(stream) => return Ok(stream),
+            Err(error)
+                if ipc::daemon_absent(&error) || error.kind() == std::io::ErrorKind::TimedOut => {}
+            Err(error) => return Err(error).context("无法验证或连接 Host Server"),
+        }
+        // A concurrent bridge may win the singleton lock; wait for its endpoint.
+        let _ = daemon.try_wait();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
 }
-async fn forward(stream: UnixStream) -> Result<()> {
+async fn forward(stream: Stream) -> Result<()> {
     let (mut reader, mut writer) = stream.into_split();
     let mut input = tokio::io::stdin();
     let mut output = tokio::io::stdout();
-    tokio::select! {result=tokio::io::copy(&mut input,&mut writer)=>{result?;},result=tokio::io::copy(&mut reader,&mut output)=>{result?;}}
-    let _ = output.flush().await;
+    let result = tokio::select! {
+        result = tokio::io::copy(&mut input, &mut writer) => result,
+        result = tokio::io::copy(&mut reader, &mut output) => result,
+    };
+    // Close both IPC halves before the binary bounds its stdio runtime lifetime.
+    drop(reader);
+    drop(writer);
+    drop(input);
+    result?;
+    let _ = tokio::time::timeout(Duration::from_secs(1), output.flush()).await;
     Ok(())
 }
-fn socket_identity(path: &Path) -> Option<(u64, u64)> {
-    use std::os::unix::fs::MetadataExt;
-    let meta = std::fs::symlink_metadata(path).ok()?;
-    meta.file_type()
-        .is_socket()
-        .then_some((meta.dev(), meta.ino()))
-}
-
 fn orphan_check_interval() -> Duration {
     std::env::var("LATTE_WORK_ORPHAN_CHECK_MS")
         .ok()
@@ -463,20 +525,19 @@ struct PrebufferedFrame {
     frame_guard: InFlightFrameGuard,
 }
 
-async fn serve(dir: &Path) -> Result<()> {
-    let _lock = lock(dir)?;
+async fn serve(endpoint: &Endpoint) -> Result<()> {
+    let mut shutdown = Shutdown::new().context("无法注册 Host 退出通知")?;
+    // Binding owns the singleton lease and validates transport before recovery/probes.
+    let listener = endpoint
+        .bind()
+        .await
+        .context("无法绑定 Host Server 控制通道")?;
+    let dir = endpoint.state_dir();
     let mirror_stderr = std::io::IsTerminal::is_terminal(&std::io::stderr())
         || std::env::var("LATTE_WORK_LOG_STDERR").as_deref() == Ok("1");
     let mut log_cfg = latte_work_log::LogConfig::new(dir.join("logs"), "server.log");
     log_cfg.mirror_stderr = mirror_stderr;
     let _ = latte_work_log::init_global(log_cfg, "latte-continue-server");
-    let socket = dir.join("control.sock");
-    if let Ok(metadata) = socket.symlink_metadata() {
-        if !metadata.file_type().is_socket() {
-            bail!("control.sock 被非 socket 文件占用");
-        }
-        std::fs::remove_file(&socket)?;
-    }
     let gc_cutoff = std::time::SystemTime::now()
         .checked_sub(Duration::from_secs(2))
         .unwrap_or(std::time::UNIX_EPOCH);
@@ -506,17 +567,13 @@ async fn serve(dir: &Path) -> Result<()> {
         server_id: uuid::Uuid::new_v4().to_string(),
         peer_hub: peer_sessions::PeerHub::default(),
     };
-    let (cli_listener, cli_socket) = cli_tools::provision_and_bind(dir)?;
-    let bound_cli_socket = socket_identity(&cli_socket);
+    let cli_listener = cli_tools::provision_and_bind(dir).await?;
     let canonical_dir = dir.canonicalize()?;
     if db(&service.database, peer_sessions::has_any_watchers).unwrap_or(false) {
         service.peer_hub.activate_watchers();
     }
     let watcher_task = tokio::spawn(cli_tools::run_watcher_loop(service.clone()));
     snapshot_storage::begin_startup_gc_window();
-    let listener = UnixListener::bind(&socket)?;
-    std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o600))?;
-    let bound_socket = socket_identity(&socket);
     {
         let agents_warmup = service.agents.clone();
         tokio::spawn(async move {
@@ -535,6 +592,7 @@ async fn serve(dir: &Path) -> Result<()> {
             }
         });
     }
+    let mut clients = tokio::task::JoinSet::new();
     let active_connections = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let active_connections_done = Arc::new(tokio::sync::Notify::new());
     let control_connections = Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -543,17 +601,14 @@ async fn serve(dir: &Path) -> Result<()> {
     tracing::info!(
         target: "latte_work_server",
         server_id = %service.server_id,
-        socket = %socket.display(),
+        endpoint = %endpoint.address(),
         "Continue server listening"
     );
-    if mirror_stderr {
-        eprintln!(
-            "Continue server {} listening at {}",
-            service.server_id,
-            socket.display()
-        );
-    }
-    let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+    eprintln!(
+        "Continue server {} listening at {}",
+        service.server_id,
+        endpoint.address()
+    );
     let check_period = orphan_check_interval();
     let mut orphan_check =
         tokio::time::interval_at(tokio::time::Instant::now() + check_period, check_period);
@@ -562,7 +617,7 @@ async fn serve(dir: &Path) -> Result<()> {
     loop {
         tokio::select! {
             result=listener.accept()=>{
-                let (stream,_)=result?;
+                let stream = match result { Ok(stream) => stream, Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => continue, Err(e) => return Err(e.into()) };
                 let service=service.clone();
                 active_connections.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 control_connections.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -575,7 +630,7 @@ async fn serve(dir: &Path) -> Result<()> {
                     done: control_connections_done.clone(),
                 };
                 let frames = in_flight_frames.clone();
-                tokio::spawn(async move {
+                clients.spawn(async move {
                     let _guard = guard;
                     let _control_guard = control_guard;
                     if let Err(e) = connection_tracked(stream, service, frames).await {
@@ -587,7 +642,7 @@ async fn serve(dir: &Path) -> Result<()> {
                 });
             },
             cli_res=cli_listener.accept()=>{
-                let (stream, _) = cli_res?;
+                let stream = match cli_res { Ok(stream) => stream, Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => continue, Err(e) => return Err(e.into()) };
                 let dir_clone = canonical_dir.clone();
                 let srv_clone = service.clone();
                 active_connections.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -595,14 +650,13 @@ async fn serve(dir: &Path) -> Result<()> {
                     count: active_connections.clone(),
                     done: active_connections_done.clone(),
                 };
-                tokio::spawn(async move {
+                clients.spawn(async move {
                     let _guard = guard;
                     let _ = cli_tools::handle_cli_connection(stream, dir_clone, srv_clone).await;
                 });
             },
             _=orphan_check.tick()=>{
-                if bound_socket.is_some()
-                    && socket_identity(&socket) != bound_socket
+                if !listener.is_current()
                     && active_connections.load(std::sync::atomic::Ordering::SeqCst) == 0
                     && service.runs.lock().is_ok_and(|runs| {
                         runs.values()
@@ -619,13 +673,23 @@ async fn serve(dir: &Path) -> Result<()> {
                     break;
                 }
             },
-            _=tokio::signal::ctrl_c()=>break,
-            _=terminate.recv()=>break,
+            _=clients.join_next(), if !clients.is_empty()=>{},
+            _=shutdown.recv()=>break,
             _=service.lifecycle.shutdown.notified()=>{
                 upgrade_shutdown = true;
                 break;
             },
         }
+    }
+    // Fence requests on existing connections as well as new accepts. If an
+    // in-flight dispatch will not yield, cancel its connection before fencing.
+    if let Ok(mut admission) =
+        tokio::time::timeout(Duration::from_secs(2), service.lifecycle.draining.write()).await
+    {
+        *admission = true;
+    } else {
+        clients.shutdown().await;
+        *service.lifecycle.draining.write().await = true;
     }
     watcher_task.abort();
     drain_service(&service, &active_connections, &active_connections_done).await?;
@@ -649,12 +713,8 @@ async fn serve(dir: &Path) -> Result<()> {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
     }
-    if bound_cli_socket.is_some() && socket_identity(&cli_socket) == bound_cli_socket {
-        cli_tools::cleanup_socket(dir);
-    }
-    if bound_socket.is_some() && socket_identity(&socket) == bound_socket {
-        let _ = std::fs::remove_file(socket);
-    }
+    clients.shutdown().await;
+    cli_tools::cleanup_token(dir);
     Ok(())
 }
 async fn drain_service(
@@ -674,6 +734,7 @@ async fn drain_service(
             "terminal shutdown remains unconfirmed: {error:#}"
         );
     }
+    let mut failures = Vec::new();
     let controls: Vec<_> = match service.runs.lock() {
         Ok(runs) => runs.values().map(|run| run.control.clone()).collect(),
         Err(error) => {
@@ -682,6 +743,7 @@ async fn drain_service(
                 server_id = %service.server_id,
                 "agent shutdown inventory unavailable: {error}"
             );
+            failures.push(format!("Agent shutdown inventory unavailable: {error}"));
             Vec::new()
         }
     };
@@ -709,6 +771,7 @@ async fn drain_service(
                 server_id = %service.server_id,
                 "agent shutdown remains unconfirmed: {error:#}"
             );
+            failures.push(format!("Agent shutdown remains unconfirmed: {error}"));
         }
     }
     // An observation deadline cannot destroy a resource owner. Keep the runtime
@@ -761,6 +824,12 @@ async fn drain_service(
             }
             let _ = tokio::time::timeout(remaining, notified).await;
         }
+    }
+    if let Err(error) = terminal::close_all(&service.terminals).await {
+        failures.push(format!("Terminal shutdown remains unconfirmed: {error}"));
+    }
+    if !failures.is_empty() {
+        bail!(failures.join("; "));
     }
     Ok(())
 }
@@ -1342,6 +1411,9 @@ async fn execute_decoded_request(
                         multiplexed_rpc: true,
                         long_poll: true,
                         event_stream: true,
+                        path_syntax: Some(host_paths::PATH_SYNTAX),
+                        terminal: terminal::SUPPORTED,
+                        undo: task_changes::UNDO_SUPPORTED,
                     }
                 } else {
                     tracing::error!(
@@ -1523,7 +1595,7 @@ async fn execute_decoded_request(
 }
 
 #[cfg(test)]
-async fn connection(stream: UnixStream, service: Service) -> Result<()> {
+async fn connection(stream: Stream, service: Service) -> Result<()> {
     connection_tracked(
         stream,
         service,
@@ -1532,15 +1604,12 @@ async fn connection(stream: UnixStream, service: Service) -> Result<()> {
     .await
 }
 async fn connection_tracked(
-    stream: UnixStream,
+    stream: Stream,
     service: Service,
     in_flight_frames: Arc<std::sync::atomic::AtomicUsize>,
 ) -> Result<()> {
-    let std_stream = stream.into_std()?;
-    let caller_liveness =
-        peer_sessions::CallerLiveness::from_std_clone(std_stream.try_clone().ok());
+    let caller_liveness = peer_sessions::CallerLiveness::from_stream(&stream)?;
     let _release_liveness = peer_sessions::ReleaseCallerLiveness(caller_liveness.clone());
-    let stream = UnixStream::from_std(std_stream)?;
     let (reader, mut writer) = stream.into_split();
     let mut lines = FramedRead::new(reader, LinesCodec::new_with_max_length(MAX_FRAME));
     let ready = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -2658,7 +2727,7 @@ async fn dispatch_reserved_at(
             | Request::UpdateProject { .. }
     );
     let _exclusive_guard = if exclusive {
-        Some(s.file_admission.write().await)
+        Some(s.file_admission.clone().write_owned().await)
     } else {
         None
     };
@@ -2723,8 +2792,8 @@ async fn dispatch_reserved_at(
         claims,
         ctx,
         admission,
-        closed_resource,
-        closing_claim,
+        (closed_resource, closing_claim),
+        _exclusive_guard,
     )
     .await;
     if let Some(resource) = admitted_resource {
@@ -2739,9 +2808,10 @@ async fn dispatch_admitted(
     claims: &Mutex<upgrade::ConnectionClaims>,
     ctx: DispatchFrameContext<'_>,
     admission: Option<admission::Guard>,
-    mut closed_resource: Option<upgrade::Resource>,
-    closing_claim: Option<uuid::Uuid>,
+    close_tracking: (Option<upgrade::Resource>, Option<uuid::Uuid>),
+    _exclusive_guard: Option<tokio::sync::OwnedRwLockWriteGuard<()>>,
 ) -> Result<Response> {
+    let (mut closed_resource, closing_claim) = close_tracking;
     let DispatchFrameContext {
         allow_queue,
         received_at,
@@ -2925,7 +2995,10 @@ async fn dispatch_admitted(
             provider,
             environment,
         } => {
-            latte_work_config::validate_agent_environment(&environment)?;
+            latte_work_config::validate_agent_environment_for(
+                &environment,
+                crate::host_paths::PATH_SYNTAX,
+            )?;
             let project = match project_id {
                 Some(id) => Some(s.read_pool.read(move |d| d.project(&id)).await?),
                 None => None,
@@ -3020,21 +3093,16 @@ async fn dispatch_admitted(
                     )
                     .await
                 };
-            let terminals = s.terminals.clone();
-            tokio::task::spawn_blocking(move || {
-                terminals
-                    .lock()
-                    .map_err(|_| anyhow::anyhow!("终端锁异常"))?
-                    .create(
-                        project_id,
-                        Path::new(&project.path),
-                        preferred_cwd.as_deref(),
-                        terminal_id,
-                        cols,
-                        rows,
-                    )
-            })
-            .await??
+            terminal::create(
+                &s.terminals,
+                project_id,
+                Path::new(&project.path),
+                preferred_cwd.as_deref(),
+                terminal_id,
+                cols,
+                rows,
+            )
+            .await?
         }
         Request::TerminalWorkdir {
             project_id,
@@ -3042,11 +3110,11 @@ async fn dispatch_admitted(
             repo_path,
         } => {
             let project = db(&s.database, |d| d.project(&project_id))?;
-            let project_cwd = tokio::fs::canonicalize(&project.path)
-                .await
-                .unwrap_or_else(|_| PathBuf::from(&project.path))
-                .to_string_lossy()
-                .into_owned();
+            let project_cwd = terminal::display_path(
+                &tokio::fs::canonicalize(&project.path)
+                    .await
+                    .unwrap_or_else(|_| PathBuf::from(&project.path)),
+            );
             let agent_cwd = agent_workdir::resolve_terminal_cwd(
                 s,
                 &project,
@@ -3054,7 +3122,7 @@ async fn dispatch_admitted(
                 repo_path.as_deref(),
             )
             .await
-            .map(|p| p.to_string_lossy().into_owned())
+            .map(|p| terminal::display_path(&p))
             .filter(|resolved| resolved != &project_cwd);
             Response::TerminalWorkdir {
                 project_cwd,
@@ -3077,16 +3145,10 @@ async fn dispatch_admitted(
             terminal_id,
             cols,
             rows,
-        } => s
-            .terminals
-            .lock()
-            .map_err(|_| anyhow::anyhow!("终端锁异常"))?
-            .resize(&terminal_id, cols, rows)?,
-        Request::CloseTerminal { terminal_id } => s
-            .terminals
-            .lock()
-            .map_err(|_| anyhow::anyhow!("终端锁异常"))?
-            .close(&terminal_id),
+        } => terminal::resize(&s.terminals, &terminal_id, cols, rows).await?,
+        Request::CloseTerminal { terminal_id } => {
+            terminal::close(&s.terminals, &terminal_id).await?
+        }
         Request::Projects => Response::Projects {
             projects: s.read_pool.read(|d| d.projects()).await?,
         },
@@ -4548,9 +4610,15 @@ async fn dispatch_admitted(
         }
         Request::Files { project_id, path } => {
             let p = s.read_pool.read(move |d| d.project(&project_id)).await?;
-            let entries =
-                tokio::task::spawn_blocking(move || files::list(Path::new(&p.path), &path))
-                    .await??;
+            let exclusions = managed_recovery::ManagedRecoveryExclusions::load_live(
+                &s.database,
+                Path::new(&p.path),
+            )
+            .await?;
+            let entries = tokio::task::spawn_blocking(move || {
+                files::list_excluding(Path::new(&p.path), &path, &exclusions)
+            })
+            .await??;
             Response::Files { entries }
         }
         Request::BeginAttachment { name, size } => Response::AttachmentUpload {
@@ -4771,9 +4839,19 @@ async fn dispatch_admitted(
                         "此任务没有记录文件基线，请查看工作区改动".into(),
                     )
                 });
-                baseline.summary(Path::new(&p.path)).await?
+                let exclusions = managed_recovery::ManagedRecoveryExclusions::load_live(
+                    &s.database,
+                    Path::new(&p.path),
+                )
+                .await?;
+                baseline.summary(Path::new(&p.path), &exclusions).await?
             } else {
-                task_changes::workspace_summary(Path::new(&p.path)).await?
+                let exclusions = managed_recovery::ManagedRecoveryExclusions::load_live(
+                    &s.database,
+                    Path::new(&p.path),
+                )
+                .await?;
+                task_changes::workspace_summary(Path::new(&p.path), &exclusions).await?
             };
             let mut page = task_changes::summary_page(
                 &summary,
@@ -4858,23 +4936,38 @@ async fn dispatch_admitted(
                 let session = db(&s.database, |d| d.session(&id))?;
                 let other = db(&s.database, |d| d.project(&session.project_id))?;
                 let other = Path::new(&other.path);
-                if root.starts_with(other) || other.starts_with(root) {
+                if latte_work_platform::paths::overlap(root, other)? {
                     runtime::close(&s.database, &s.runs, &session.id, true).await?;
                 }
             }
             turn = turn.check_undo(root.to_owned(), false).await?;
             db(&s.database, |d| d.check_no_unconfirmed_closes())?;
-            turn.changes.undo = TurnUndoStatus::Unknown;
-            db(&s.database, |d| d.update_turn(&session_id, &turn))?;
-            turn = turn
-                .check_undo(root.to_owned(), true)
-                .await
-                .context("撤销未能全部完成，状态待核对；请检查工作区，系统不会自动重试")?;
-            turn.changes.undo = TurnUndoStatus::Reverted;
-            db(&s.database, |d| d.update_turn(&session_id, &turn))?;
-            Response::TurnChanges {
-                changes: turn.changes,
-            }
+            #[cfg(windows)]
+            let git_dir = task_changes::windows_undo_git_dir(root).await?;
+            let root = root.to_owned();
+            let database = s.database.clone();
+            // The blocking worker owns admission and prepared guards through all
+            // mutations and the durable result, even if this connection is cancelled.
+            let changes = tokio::task::spawn_blocking(move || {
+                let _admission = _exclusive_guard;
+                let prepared = turn.prepare_undo_blocking(
+                    &root,
+                    &database,
+                    #[cfg(windows)]
+                    git_dir.as_deref(),
+                )?;
+                prepared.record_intent(&mut turn)?;
+                turn.changes.undo = TurnUndoStatus::Unknown;
+                db(&database, |d| d.update_turn(&session_id, &turn))?;
+                let _restored = prepared
+                    .restore()
+                    .context("撤销未能全部完成，状态待核对；请检查工作区，系统不会自动重试")?;
+                turn.changes.undo = TurnUndoStatus::Reverted;
+                db(&database, |d| d.update_turn(&session_id, &turn))?;
+                Ok::<_, anyhow::Error>(turn.changes)
+            })
+            .await??;
+            Response::TurnChanges { changes }
         }
         Request::LastTurnChanges {
             session_id,
@@ -4930,7 +5023,14 @@ async fn dispatch_admitted(
                     Ok((project, baseline))
                 })
                 .await?;
-            let (text, truncated) = baseline.patch(Path::new(&project.path), &path).await?;
+            let exclusions = managed_recovery::ManagedRecoveryExclusions::load_live(
+                &s.database,
+                Path::new(&project.path),
+            )
+            .await?;
+            let (text, truncated) = baseline
+                .patch(Path::new(&project.path), &path, &exclusions)
+                .await?;
             Response::Content { text, truncated }
         }
         Request::PreviewChange {
@@ -4994,6 +5094,21 @@ async fn dispatch_admitted(
                             repo_path.as_deref(),
                         )
                         .await?;
+                        let exclusions = if matches!(
+                            scope,
+                            latte_work_protocol::GitReviewScope::Branch
+                                | latte_work_protocol::GitReviewScope::Commit
+                        ) {
+                            None
+                        } else {
+                            Some(
+                                managed_recovery::ManagedRecoveryExclusions::load_live(
+                                    &s.database,
+                                    &repo_root,
+                                )
+                                .await?,
+                            )
+                        };
                         git_review::image_chunk(
                             &repo_root,
                             scope,
@@ -5002,6 +5117,7 @@ async fn dispatch_admitted(
                             &path,
                             before,
                             offset,
+                            exclusions.as_ref(),
                         )
                         .await
                     }
@@ -5022,6 +5138,7 @@ async fn dispatch_admitted(
                 bail!("来源路径无效");
             }
             let requested = if Path::new(&path).is_absolute() {
+                latte_work_platform::paths::absolute(Path::new(&path))?;
                 std::path::PathBuf::from(&path)
             } else {
                 files::resolve(Path::new(&p.path), &path)?
@@ -5103,12 +5220,24 @@ async fn dispatch_admitted(
         }
         Request::ReadFile { project_id, path } => {
             let p = s.read_pool.read(move |d| d.project(&project_id)).await?;
+            let exclusions = managed_recovery::ManagedRecoveryExclusions::load_live(
+                &s.database,
+                Path::new(&p.path),
+            )
+            .await?;
+            exclusions.require_visible(Path::new(&p.path), &path)?;
             let (text, truncated) = files::read(Path::new(&p.path), &path).await?;
             Response::Content { text, truncated }
         }
         Request::Changes { project_id } => {
             let p = s.read_pool.read(move |d| d.project(&project_id)).await?;
-            let (entries, truncated) = files::changes(Path::new(&p.path)).await?;
+            let exclusions = managed_recovery::ManagedRecoveryExclusions::load_live(
+                &s.database,
+                Path::new(&p.path),
+            )
+            .await?;
+            let (entries, truncated) =
+                files::changes_excluding(Path::new(&p.path), &exclusions).await?;
             Response::Changes { entries, truncated }
         }
         Request::GitRepositories { project_id } => {
@@ -5157,7 +5286,25 @@ async fn dispatch_admitted(
             let p = s.read_pool.read(move |d| d.project(&project_id)).await?;
             let repo_root =
                 git_review::resolve_repository(Path::new(&p.path), repo_path.as_deref()).await?;
-            let mut review = git_review::review(&repo_root, scope, base.as_deref()).await?;
+            let exclusions = if matches!(
+                scope,
+                latte_work_protocol::GitReviewScope::Branch
+                    | latte_work_protocol::GitReviewScope::Commit
+            ) {
+                None
+            } else {
+                Some(
+                    managed_recovery::ManagedRecoveryExclusions::load_live(&s.database, &repo_root)
+                        .await?,
+                )
+            };
+            let mut review = git_review::review_excluding(
+                &repo_root,
+                scope,
+                base.as_deref(),
+                exclusions.as_ref(),
+            )
+            .await?;
             if ack_rev.is_some() && review.rev.is_some() && ack_rev == review.rev {
                 review.entries.clear();
                 review.unchanged = Some(true);
@@ -5176,13 +5323,26 @@ async fn dispatch_admitted(
             let p = s.read_pool.read(move |d| d.project(&project_id)).await?;
             let repo_root =
                 git_review::resolve_repository(Path::new(&p.path), repo_path.as_deref()).await?;
-            let (text, truncated) = git_review::diff(
+            let exclusions = if matches!(
+                scope,
+                latte_work_protocol::GitReviewScope::Branch
+                    | latte_work_protocol::GitReviewScope::Commit
+            ) {
+                None
+            } else {
+                Some(
+                    managed_recovery::ManagedRecoveryExclusions::load_live(&s.database, &repo_root)
+                        .await?,
+                )
+            };
+            let (text, truncated) = git_review::diff_excluding(
                 &repo_root,
                 scope,
                 base.as_deref(),
                 head.as_deref(),
                 &path,
                 full_context,
+                exclusions.as_ref(),
             )
             .await?;
             Response::Content { text, truncated }
@@ -5193,12 +5353,27 @@ async fn dispatch_admitted(
             section,
         } => {
             let p = s.read_pool.read(move |d| d.project(&project_id)).await?;
-            let (text, truncated) = files::change_diff(Path::new(&p.path), &path, section).await?;
+            let (text, truncated) = files::change_diff_excluding(
+                Path::new(&p.path),
+                &managed_recovery::ManagedRecoveryExclusions::load_live(
+                    &s.database,
+                    Path::new(&p.path),
+                )
+                .await?,
+                &path,
+                section,
+            )
+            .await?;
             Response::Content { text, truncated }
         }
         Request::Diff { project_id } => {
             let p = s.read_pool.read(move |d| d.project(&project_id)).await?;
-            let (text, truncated) = files::diff(Path::new(&p.path)).await?;
+            let exclusions = managed_recovery::ManagedRecoveryExclusions::load_live(
+                &s.database,
+                Path::new(&p.path),
+            )
+            .await?;
+            let (text, truncated) = files::diff_excluding(Path::new(&p.path), &exclusions).await?;
             Response::Content { text, truncated }
         }
     };
@@ -5252,6 +5427,35 @@ async fn dispatch_admitted(
 }
 
 #[cfg(test)]
+fn test_fixture_binary(_directory: &Path, name: &str) -> String {
+    let fixture = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures")
+        .join(name);
+    #[cfg(unix)]
+    {
+        fixture.to_string_lossy().into_owned()
+    }
+    #[cfg(windows)]
+    {
+        let python = which::which("python.exe").expect("native fixture tests require Python 3");
+        let directory = _directory.join("fixture-bin");
+        std::fs::create_dir_all(&directory).unwrap();
+        let launcher = directory.join("agent.ps1");
+        let quote = |path: &Path| format!("'{}'", path.to_string_lossy().replace('\'', "''"));
+        std::fs::write(
+            &launcher,
+            format!(
+                "$env:PYTHONUTF8='1'\n& {} -u {} @args\nexit $LASTEXITCODE\n",
+                quote(&python),
+                quote(&fixture)
+            ),
+        )
+        .unwrap();
+        launcher.to_string_lossy().into_owned()
+    }
+}
+
+#[cfg(test)]
 mod send_admission_tests {
     use super::*;
 
@@ -5276,10 +5480,7 @@ mod send_admission_tests {
             probe_cache: Arc::default(),
             file_admission: Arc::new(tokio::sync::RwLock::new(())),
             agents: Arc::new(tokio::sync::OnceCell::from(vec![(
-                PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-                    .join("tests/fixtures/codex.py")
-                    .to_string_lossy()
-                    .into_owned(),
+                test_fixture_binary(dir, "codex.py"),
                 AgentInfo {
                     id: "codex".into(),
                     name: "Fixture".into(),
@@ -5302,6 +5503,30 @@ mod send_admission_tests {
         }
     }
 
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn native_model_environment_rejects_windows_case_aliases_before_any_probe() {
+        let directory = tempfile::tempdir().unwrap();
+        let service = service(directory.path());
+        let environment = latte_work_protocol::AgentEnvironment(std::collections::BTreeMap::from(
+            [("hOmE".into(), "unsafe".into())],
+        ));
+        assert!(
+            dispatch(
+                &service,
+                Request::ModelsForProvider {
+                    agent: "codex".into(),
+                    model: None,
+                    project_id: None,
+                    provider: None,
+                    environment
+                },
+                &mut upgrade::ConnectionClaims::default()
+            )
+            .await
+            .is_err()
+        );
+    }
     async fn decoded_send_is_owned_before_gate(lifecycle: bool) {
         let root = tempfile::tempdir().unwrap();
         let service = super::send_admission_tests::service(root.path());
@@ -5310,7 +5535,11 @@ mod send_admission_tests {
             store.create_session(project.id, "codex".into())
         })
         .unwrap();
-        let (server_socket, socket) = UnixStream::pair().unwrap();
+        let endpoint = Endpoint::prepare(root.path()).unwrap();
+        let listener = endpoint.bind().await.unwrap();
+        let (server_socket, socket) =
+            tokio::join!(listener.accept(), endpoint.connect(Duration::from_secs(2)));
+        let (server_socket, socket) = (server_socket.unwrap(), socket.unwrap());
         let server = tokio::spawn(connection(server_socket, service.clone()));
         let (reader, mut writer) = socket.into_split();
         let mut responses = FramedRead::new(reader, LinesCodec::new());
@@ -5369,10 +5598,11 @@ mod send_admission_tests {
             .unwrap()
             .unwrap()
             .unwrap();
-        assert!(matches!(
-            serde_json::from_str::<Response>(&response).unwrap(),
-            Response::Accepted { duplicate: false }
-        ));
+        let response: Response = serde_json::from_str(&response).unwrap();
+        assert!(
+            matches!(&response, Response::Accepted { duplicate: false }),
+            "{response:?}"
+        );
         assert!(
             !db(&service.database, |store| store
                 .request_identity_absent("gate-held"))
@@ -5900,6 +6130,7 @@ mod send_admission_tests {
 #[cfg(test)]
 mod skill_admission_tests {
     use super::*;
+    #[cfg(unix)]
     #[tokio::test]
     async fn cursor_native_model_route_never_probes_traex_or_a_real_agent() {
         use std::os::unix::fs::PermissionsExt;
@@ -5997,10 +6228,7 @@ mod skill_admission_tests {
             probe_cache: Arc::default(),
             file_admission: Arc::new(tokio::sync::RwLock::new(())),
             agents: Arc::new(tokio::sync::OnceCell::from(vec![(
-                PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-                    .join("tests/fixtures/claude.py")
-                    .to_string_lossy()
-                    .into(),
+                test_fixture_binary(dir, "claude.py"),
                 AgentInfo {
                     id: "claude".into(),
                     name: "Fixture".into(),
@@ -6045,12 +6273,19 @@ mod skill_admission_tests {
         job.await.unwrap().unwrap();
     }
 
+    #[cfg(unix)]
     #[test]
     fn default_state_dir_lives_under_latte_continue_data_with_private_permissions() {
         use std::os::unix::fs::PermissionsExt;
         let home = tempfile::tempdir().unwrap();
-        let target = default_state_dir(Some(home.path().as_os_str().to_owned())).unwrap();
-        assert_eq!(target, home.path().join(".latte/continue/data"));
+        let target = host_paths::state_under_home(home.path()).unwrap();
+        assert_eq!(
+            target,
+            home.path()
+                .canonicalize()
+                .unwrap()
+                .join(".latte/continue/data")
+        );
         let prepared = prepare_dir(&target).unwrap();
         assert_eq!(prepared, target.canonicalize().unwrap());
         for dir in [home.path().join(".latte/continue"), prepared.clone()] {
@@ -6064,23 +6299,22 @@ mod skill_admission_tests {
         assert!(prepare_dir(&link).is_err());
     }
 
+    async fn stream_pair(dir: &Path) -> (Stream, Stream) {
+        let leaf = dir.join(format!(
+            "p{}",
+            &uuid::Uuid::new_v4().simple().to_string()[..8]
+        ));
+        let root = latte_work_platform::fs::PrivateDir::prepare(&leaf).unwrap();
+        let endpoint = Endpoint::prepare(root.path()).unwrap();
+        let listener = endpoint.bind().await.unwrap();
+        let (client, server) =
+            tokio::join!(endpoint.connect(Duration::from_secs(3)), listener.accept());
+        (client.unwrap(), server.unwrap())
+    }
     fn build_fixture_service(dir: &Path) -> Service {
         let store = store::Store::open(&dir.join("state.sqlite")).unwrap();
         let read_pool = store.open_read_pool(2).unwrap();
         let state_hub = store.state_hub();
-        let agents = Arc::new(tokio::sync::OnceCell::from(vec![(
-            PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-                .join("tests/fixtures/claude.py")
-                .to_string_lossy()
-                .into(),
-            AgentInfo {
-                id: "claude".into(),
-                name: "Fixture".into(),
-                available: true,
-                provider_protocols: vec![],
-                detail: "fixture".into(),
-            },
-        )]));
         Service {
             attachments: Arc::new(Mutex::new(attachments::Attachments::new(dir).unwrap())),
             skills: Arc::new(skills::Skills::new(dir).unwrap()),
@@ -6097,7 +6331,16 @@ mod skill_admission_tests {
             admission_probes: Arc::new(tokio::sync::Semaphore::new(4)),
             probe_cache: Arc::default(),
             file_admission: Arc::new(tokio::sync::RwLock::new(())),
-            agents,
+            agents: Arc::new(tokio::sync::OnceCell::from(vec![(
+                test_fixture_binary(dir, "claude.py"),
+                AgentInfo {
+                    id: "claude".into(),
+                    name: "Fixture".into(),
+                    available: true,
+                    provider_protocols: vec![],
+                    detail: "fixture".into(),
+                },
+            )])),
             server_id: "fixture".into(),
             providers: Arc::new(Mutex::new(providers::ProviderStore::open(dir).unwrap())),
             peer_hub: peer_sessions::PeerHub::default(),
@@ -6138,7 +6381,7 @@ mod skill_admission_tests {
         });
         locked_rx.await.unwrap();
 
-        let (mut client_a, server_a) = UnixStream::pair().unwrap();
+        let (mut client_a, server_a) = stream_pair(dir).await;
         let svc_a = service.clone();
         let server_task_a = tokio::spawn(async move { connection(server_a, svc_a).await });
         let hello = serde_json::to_vec(&Request::Hello { version: VERSION }).unwrap();
@@ -6208,7 +6451,7 @@ mod skill_admission_tests {
         });
         locked_rx_b.await.unwrap();
 
-        let (mut client_b, server_b) = UnixStream::pair().unwrap();
+        let (mut client_b, server_b) = stream_pair(dir).await;
         let svc_b = service.clone();
         let server_task_b = tokio::spawn(async move { connection(server_b, svc_b).await });
         client_b.write_all(&hello).await.unwrap();
@@ -6244,7 +6487,7 @@ mod skill_admission_tests {
         );
 
         // 3. Half-closed (`SHUT_WR`) caller that is still reading its response MUST succeed!
-        let (mut client_c, server_c) = UnixStream::pair().unwrap();
+        let (mut client_c, server_c) = stream_pair(dir).await;
         let svc_c = service.clone();
         let server_task_c = tokio::spawn(async move { connection(server_c, svc_c).await });
         client_c.write_all(&hello).await.unwrap();
@@ -6267,7 +6510,10 @@ mod skill_admission_tests {
         let resp_c: Response =
             serde_json::from_str(&lines_c.next().await.unwrap().unwrap()).unwrap();
         assert!(matches!(resp_c, Response::PeerSessionDelivered { .. }));
-        let _ = server_task_c.await;
+        drop(lines_c);
+        let _ = tokio::time::timeout(Duration::from_secs(4), server_task_c)
+            .await
+            .unwrap();
         let events_after_c = db(&service.database, |d| {
             Ok(d.events(&target_id, 0.0)?.0.len())
         })
@@ -6312,7 +6558,10 @@ mod skill_admission_tests {
         )
         .await
         .unwrap_err();
-        assert!(err_isolated.is::<runtime::SendNotAdmitted>());
+        assert!(
+            err_isolated.is::<runtime::SendNotAdmitted>(),
+            "{err_isolated:#}"
+        );
         assert!(
             peer_sessions::require_session_grant(
                 &service.database,
@@ -6477,8 +6726,8 @@ mod skill_admission_tests {
         .unwrap();
         let in_flight = Arc::new(std::sync::atomic::AtomicUsize::new(0));
 
-        let (mut client_stream, server_client_stream) = UnixStream::pair().unwrap();
-        let (upgrade_stream, server_upgrade_stream) = UnixStream::pair().unwrap();
+        let (mut client_stream, server_client_stream) = stream_pair(dir).await;
+        let (upgrade_stream, server_upgrade_stream) = stream_pair(dir).await;
         let srv_client = tokio::spawn(connection_tracked(
             server_client_stream,
             service.clone(),
@@ -6695,7 +6944,8 @@ mod skill_admission_tests {
         assert_eq!(u2[0].session.title, "Renamed Title");
 
         // 5. Multiplexed socket framing + Base64 attachment & preview round-trip
-        let (server_sock, client_sock) = UnixStream::pair().unwrap();
+        let ipc_dir = tempfile::tempdir().unwrap();
+        let (client_sock, server_sock) = stream_pair(ipc_dir.path()).await;
         let server_task = tokio::spawn(connection(server_sock, service.clone()));
         let (reader, mut writer) = client_sock.into_split();
         let mut lines = FramedRead::new(reader, LinesCodec::new());
@@ -6758,7 +7008,7 @@ mod skill_admission_tests {
         let service = super::send_admission_tests::service(dir.path());
         let expected_server_id = service.server_id.clone();
 
-        let (server_sock, client_sock) = UnixStream::pair().unwrap();
+        let (client_sock, server_sock) = stream_pair(dir.path()).await;
         let server_task = tokio::spawn(connection(server_sock, service.clone()));
         let (reader, mut writer) = client_sock.into_split();
         let mut lines = FramedRead::new(reader, LinesCodec::new());
@@ -6915,7 +7165,7 @@ mod skill_admission_tests {
         })
         .unwrap();
 
-        let (server_sock, client_sock) = UnixStream::pair().unwrap();
+        let (client_sock, server_sock) = stream_pair(dir.path()).await;
         let server_task = tokio::spawn(connection(server_sock, service.clone()));
         let (reader, mut writer) = client_sock.into_split();
         let mut lines = FramedRead::new(reader, LinesCodec::new());
@@ -7117,7 +7367,7 @@ mod skill_admission_tests {
         .unwrap();
 
         // Reconnect with saved watermark -> immediate delta catch-up reports s2 completed + unread!
-        let (server_sock_2, client_sock_2) = UnixStream::pair().unwrap();
+        let (client_sock_2, server_sock_2) = stream_pair(dir.path()).await;
         let server_task_2 = tokio::spawn(connection(server_sock_2, service.clone()));
         let (reader_2, mut writer_2) = client_sock_2.into_split();
         let mut lines_2 = FramedRead::new(reader_2, LinesCodec::new());

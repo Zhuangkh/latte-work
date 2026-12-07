@@ -1,3 +1,5 @@
+import type { PathSyntax } from "./protocol";
+import { projectFolderName } from "./projectFolderName";
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import {
   Check,
@@ -40,6 +42,31 @@ export function ProjectDialog({ state }: { state: Workbench }) {
     addProject,
   } = state;
   const host = hosts.find((h) => h.id === projectHostId) ?? hosts[0];
+  const hostKey = JSON.stringify(host);
+  const currentHost = useRef(hostKey);
+  currentHost.current = hostKey;
+  const [browsedHost, setBrowsedHost] = useState<{
+    hostKey: string;
+    pathSyntax?: PathSyntax;
+  }>();
+  const pathSyntax =
+    state.hostPathSyntax(host.id) ??
+    (browsedHost?.hostKey === hostKey ? browsedHost.pathSyntax : undefined);
+  const pathExample = pathSyntax
+    ? {
+        windows: "C:\\Users\\you\\projects\\my-project",
+        posix: "/home/you/projects/my-project",
+      }[pathSyntax]
+    : "输入主机上的绝对路径";
+  const [selectedFolder, setSelectedFolder] = useState<{
+    hostKey: string;
+    path: string;
+    name?: string;
+  }>();
+  const folderName =
+    (selectedFolder?.hostKey === hostKey && selectedFolder.path === projectPath
+      ? selectedFolder.name
+      : undefined) ?? projectFolderName(projectPath, pathSyntax);
   const [menu, setMenu] = useState(false);
   const source = useRef<HTMLDivElement>(null);
   useEffect(() => {
@@ -66,10 +93,11 @@ export function ProjectDialog({ state }: { state: Workbench }) {
     }
   }, [remoteBrowser]);
 
-  function selectFolder(path: string) {
+  function selectFolder(path: string, name?: string) {
+    setSelectedFolder({ path, name, hostKey });
     setProjectPath(path);
-    if (!projectName.trim())
-      setProjectName(path.split("/").filter(Boolean).at(-1) ?? "项目");
+    const chosenName = name ?? projectFolderName(path, pathSyntax);
+    if (!projectName.trim() && chosenName) setProjectName(chosenName);
     if (remoteBrowser) restoreChooseFocus.current = true;
     setRemoteBrowser(false);
     setError("");
@@ -83,10 +111,12 @@ export function ProjectDialog({ state }: { state: Workbench }) {
     }
     setPicking(true);
     try {
-      const path = await chooseProjectFolder();
-      if (mounted.current && path) selectFolder(path);
+      const folder = await chooseProjectFolder();
+      if (mounted.current && currentHost.current === hostKey && folder)
+        selectFolder(folder.path, folder.name);
     } catch (e) {
-      if (mounted.current) setError(message(e));
+      if (mounted.current && currentHost.current === hostKey)
+        setError(message(e));
     } finally {
       if (mounted.current) setPicking(false);
     }
@@ -161,6 +191,9 @@ export function ProjectDialog({ state }: { state: Workbench }) {
             restoreChooseFocus.current = true;
             setRemoteBrowser(false);
           }}
+          onPathSyntax={(syntax) =>
+            setBrowsedHost({ hostKey, pathSyntax: syntax })
+          }
           select={selectFolder}
         />
       ) : (
@@ -302,9 +335,7 @@ export function ProjectDialog({ state }: { state: Workbench }) {
                   <div className="chosen-folder">
                     <Folder size={17} />
                     <div>
-                      <strong>
-                        {projectPath.split("/").filter(Boolean).at(-1) ?? "/"}
-                      </strong>
+                      <strong>{folderName ?? "项目文件夹"}</strong>
                       <span title={projectPath}>{projectPath}</span>
                     </div>
                   </div>
@@ -329,11 +360,7 @@ export function ProjectDialog({ state }: { state: Workbench }) {
               <TextInput
                 aria-label="项目绝对路径"
                 monospace
-                placeholder={
-                  host.ssh
-                    ? "/home/user/projects/my-project"
-                    : "/Users/you/projects/my-project"
-                }
+                placeholder={pathExample}
                 value={projectPath}
                 onChange={(e) => setProjectPath(e.target.value)}
               />

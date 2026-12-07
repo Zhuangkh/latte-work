@@ -2,23 +2,56 @@
 //! changes the user's index, refs or files. Shared-directory attribution is temporal.
 use crate::{
     files,
+    managed_recovery::ManagedRecoveryExclusions,
     snapshot_storage::{self, Contents, Object},
     store::now,
 };
 use anyhow::{Context, Result, bail};
 use latte_work_protocol::{ChangeSummary, TaskChange};
 use serde::{Deserialize, Serialize};
-use std::os::unix::fs::{MetadataExt, PermissionsExt};
+#[cfg(unix)]
+use std::os::unix::fs::MetadataExt;
+#[cfg(unix)]
+#[path = "task_changes/unix.rs"]
+mod backend;
+#[cfg(windows)]
+#[path = "task_changes/windows.rs"]
+mod backend;
+
+pub const UNDO_SUPPORTED: bool = backend::UNDO_SUPPORTED;
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+enum Identity {
+    Unix((u64, u64)),
+    Windows { windows_v1: WindowsIdentity },
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct WindowsIdentity {
+    pub(crate) volume: u64,
+    pub(crate) file_id: [u8; 16],
+}
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct WindowsFile {
+    identity: WindowsIdentity,
+    security: String,
+    attributes: u32,
+}
+#[cfg(windows)]
+struct CapturedFile {
+    bytes: Contents,
+    mode: Option<u32>,
+    windows: Option<WindowsFile>,
+    undo_unavailable: Option<String>,
+}
+
 use std::{
     collections::BTreeMap,
     path::{Path, PathBuf},
     process::Stdio,
     time::Duration,
 };
-use tokio::{
-    io::{AsyncRead, AsyncReadExt},
-    process::Command,
-};
+use tokio::io::{AsyncRead, AsyncReadExt};
 // Only the wire preview is capped; captured files and statistics are complete.
 const DIFF_PREVIEW_LIMIT: usize = 512 * 1024;
 
@@ -41,7 +74,7 @@ async fn git_paths(
     excluded: Option<&Path>,
     target_path: Option<&str>,
 ) -> Result<Vec<u8>> {
-    let mut command = Command::new("git");
+    let mut command = crate::agent_environment::command("git");
     command.args([
         "--literal-pathspecs",
         "-c",
@@ -62,7 +95,7 @@ async fn git_paths(
         .filter(|path| !path.as_os_str().is_empty())
     {
         let mut pattern = String::from("--exclude=/");
-        for c in relative.to_string_lossy().chars() {
+        for c in latte_work_platform::paths::relative_text(relative)?.chars() {
             if matches!(c, '*' | '?' | '[' | ']' | '\\') {
                 pattern.push('\\');
             }
@@ -98,7 +131,7 @@ async fn git_paths(
 }
 fn no_symlink_ancestors(root: &Path, relative: &Path) -> Result<()> {
     let mut path = root.to_path_buf();
-    if path.symlink_metadata()?.file_type().is_symlink() {
+    if latte_work_platform::fs::is_link(&path.symlink_metadata()?) {
         bail!("拒绝采集符号链接目录");
     }
     for component in relative.components() {
@@ -106,7 +139,7 @@ fn no_symlink_ancestors(root: &Path, relative: &Path) -> Result<()> {
             bail!("路径必须位于项目目录内");
         }
         path.push(component);
-        if path.symlink_metadata()?.file_type().is_symlink() {
+        if latte_work_platform::fs::is_link(&path.symlink_metadata()?) {
             bail!("拒绝采集符号链接路径");
         }
     }
@@ -180,9 +213,13 @@ fn decode_git_paths(
 }
 #[cfg(test)]
 async fn inventory(root: &Path) -> Result<(Vec<String>, bool)> {
-    inventory_with(root, None).await
+    inventory_with(root, None, &ManagedRecoveryExclusions::empty()).await
 }
-async fn inventory_with(root: &Path, excluded: Option<&Path>) -> Result<(Vec<String>, bool)> {
+async fn inventory_with(
+    root: &Path,
+    excluded: Option<&Path>,
+    exclusions: &ManagedRecoveryExclusions,
+) -> Result<(Vec<String>, bool)> {
     let canonical = root.canonicalize()?;
     let (inside, truncated) = match files::git(root, &["rev-parse", "--is-inside-work-tree"]).await
     {
@@ -197,7 +234,18 @@ async fn inventory_with(root: &Path, excluded: Option<&Path>) -> Result<(Vec<Str
         )?;
         let (paths, partial) =
             decode_git_paths(&paths, prefix.trim_end_matches('\n'), &canonical, excluded);
-        return Ok((paths, a || partial));
+        let mut visible = Vec::new();
+        for path in paths {
+            // Retain the link entry so capture marks it partial without reading it.
+            let link = root
+                .join(&path)
+                .symlink_metadata()
+                .is_ok_and(|metadata| latte_work_platform::fs::is_link(&metadata));
+            if link || !exclusions.contains(root, &path)? {
+                visible.push(path);
+            }
+        }
+        return Ok((visible, a || partial));
     }
     let mut directories = vec![root.to_path_buf()];
     let mut paths = Vec::new();
@@ -234,6 +282,20 @@ async fn inventory_with(root: &Path, excluded: Option<&Path>) -> Result<(Vec<Str
             ) {
                 continue;
             }
+            let relative =
+                latte_work_platform::paths::relative_text(entry.path().strip_prefix(root)?)?;
+            if let Some(metadata) = if_present(entry.path().symlink_metadata().map_err(Into::into))?
+            {
+                if latte_work_platform::fs::is_link(&metadata) {
+                    truncated = true;
+                    continue;
+                }
+            } else {
+                continue;
+            }
+            if exclusions.contains(root, &relative)? {
+                continue;
+            }
             let Some(kind) = inventory_entry_type(root, &entry).await? else {
                 continue;
             };
@@ -245,12 +307,7 @@ async fn inventory_with(root: &Path, excluded: Option<&Path>) -> Result<(Vec<Str
             if kind.is_dir() {
                 directories.push(path);
             } else if kind.is_file() {
-                paths.push(
-                    path.strip_prefix(root)?
-                        .to_str()
-                        .context("文件路径不是 UTF-8")?
-                        .to_owned(),
-                );
+                paths.push(relative);
             } else {
                 truncated = true;
             }
@@ -278,9 +335,12 @@ async fn path_eligible_in_snapshot(
     canonical_root: &Path,
     path: &str,
     excluded: Option<&Path>,
+    exclusions: &ManagedRecoveryExclusions,
 ) -> Result<bool> {
     validate_path(path)?;
-    if excluded.is_some_and(|ex| canonical_root.join(path).starts_with(ex)) {
+    if excluded.is_some_and(|ex| canonical_root.join(path).starts_with(ex))
+        || exclusions.contains(root, path)?
+    {
         return Ok(false);
     }
     let (inside, truncated) = match files::git(root, &["rev-parse", "--is-inside-work-tree"]).await
@@ -1503,20 +1563,47 @@ struct DeltaManifestRef {
 #[derive(Serialize, Deserialize)]
 struct SnapshotDelta {
     at: f64,
-    root_identity: Option<(u64, u64)>,
+    root_identity: Option<Identity>,
     upserted_files: BTreeMap<String, Option<Contents>>,
     deleted_files: Vec<String>,
     upserted_modes: BTreeMap<String, u32>,
     deleted_modes: Vec<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    upserted_windows_files: BTreeMap<String, WindowsFile>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    deleted_windows_files: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    undo_unavailable: Option<String>,
     truncated: bool,
     unavailable: Option<String>,
+}
+
+#[cfg(windows)]
+const WINDOWS_NON_GIT_UNDO: &str =
+    "Windows 普通目录支持变更快照和差异；撤销需要同卷 NTFS Git 恢复目录";
+
+#[cfg(windows)]
+pub(crate) async fn windows_undo_git_dir(root: &Path) -> Result<Option<std::path::PathBuf>> {
+    let (git_dir, truncated) = match files::git(root, &["rev-parse", "--absolute-git-dir"]).await {
+        Ok(result) => result,
+        Err(error) if error.is::<files::NotGitRepository>() => {
+            return Ok(None);
+        }
+        Err(error) => return Err(error),
+    };
+    if truncated {
+        bail!("Git 目录路径超出限制");
+    }
+    let git_dir = git_dir.strip_suffix('\n').unwrap_or(&git_dir);
+    let git_dir = git_dir.strip_suffix('\r').unwrap_or(git_dir);
+    Ok(Some(std::path::PathBuf::from(git_dir)))
 }
 
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Snapshot {
     pub at: f64,
     #[serde(default)]
-    root_identity: Option<(u64, u64)>,
+    root_identity: Option<Identity>,
     files: BTreeMap<String, Option<Contents>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     manifest: Option<Object>,
@@ -1526,6 +1613,10 @@ pub struct Snapshot {
     storage: Option<PathBuf>,
     #[serde(default)]
     modes: BTreeMap<String, u32>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    windows_files_v1: BTreeMap<String, WindowsFile>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    undo_unavailable: Option<String>,
     pub truncated: bool,
     pub unavailable: Option<String>,
 }
@@ -1538,11 +1629,10 @@ impl Snapshot {
             if let Some(error) = &loaded.unavailable {
                 bail!("{error}");
             }
-            if let Some(expected) = loaded.root_identity {
-                let metadata = std::fs::metadata(&root).context("项目目录不存在或无法访问")?;
-                if expected != (metadata.dev(), metadata.ino()) {
-                    bail!("项目目录已改变，无法确认本轮变更");
-                }
+            if let Some(expected) = loaded.root_identity
+                && expected != backend::identity(&root)?
+            {
+                bail!("项目目录已改变，无法确认本轮变更");
             }
             Ok(())
         })
@@ -1575,6 +1665,8 @@ impl Snapshot {
             delta_manifest: None,
             storage: None,
             modes: BTreeMap::new(),
+            windows_files_v1: BTreeMap::new(),
+            undo_unavailable: None,
             truncated: false,
             unavailable: Some(message),
         }
@@ -1636,8 +1728,15 @@ impl Snapshot {
             for (key, mode) in patch.upserted_modes {
                 result.modes.insert(key, mode);
             }
+            for key in patch.deleted_windows_files {
+                result.windows_files_v1.remove(&key);
+            }
+            for (key, meta) in patch.upserted_windows_files {
+                result.windows_files_v1.insert(key, meta);
+            }
             result.at = patch.at;
             result.root_identity = patch.root_identity;
+            result.undo_unavailable = patch.undo_unavailable;
             result.truncated = patch.truncated;
             result.unavailable = patch.unavailable;
             result.manifest = None;
@@ -1666,6 +1765,7 @@ impl Snapshot {
             let object = snapshot_storage::save_json(storage, &self)?;
             self.files.clear();
             self.modes.clear();
+            self.windows_files_v1.clear();
             self.manifest = Some(object);
             // Older daemons ignore the new object reference. Leave an explicit
             // unavailable marker and no root identity so they cannot infer an
@@ -1710,17 +1810,32 @@ impl Snapshot {
                     deleted_modes.push(path.clone());
                 }
             }
+            let mut upserted_windows_files = BTreeMap::new();
+            let mut deleted_windows_files = Vec::new();
+            for (path, meta) in &self.windows_files_v1 {
+                if base_loaded.windows_files_v1.get(path) != Some(meta) {
+                    upserted_windows_files.insert(path.clone(), meta.clone());
+                }
+            }
+            for path in base_loaded.windows_files_v1.keys() {
+                if !self.windows_files_v1.contains_key(path) {
+                    deleted_windows_files.push(path.clone());
+                }
+            }
             // Only emit a DeltaManifest when it touches fewer entries than a full tree.
             if upserted_files.len().saturating_add(deleted_files.len()) * 2
                 <= base_loaded.files.len()
             {
                 let delta = SnapshotDelta {
                     at: self.at,
-                    root_identity: self.root_identity,
+                    root_identity: self.root_identity.clone(),
                     upserted_files,
                     deleted_files,
                     upserted_modes,
                     deleted_modes,
+                    upserted_windows_files,
+                    deleted_windows_files,
+                    undo_unavailable: self.undo_unavailable.clone(),
                     truncated: self.truncated,
                     unavailable: self.unavailable.clone(),
                 };
@@ -1729,6 +1844,7 @@ impl Snapshot {
                 base_ref.attach(storage);
                 self.files.clear();
                 self.modes.clear();
+                self.windows_files_v1.clear();
                 self.delta_manifest = Some(DeltaManifestRef {
                     base: base_ref,
                     patch,
@@ -1741,28 +1857,45 @@ impl Snapshot {
         self.persist()
     }
     #[cfg(test)]
-    pub async fn capture_stored(root: &Path, storage: &Path) -> Result<Self> {
-        Self::capture_core(root, Some(storage), true, None).await
+    pub async fn capture_stored(
+        root: &Path,
+        storage: &Path,
+        exclusions: &ManagedRecoveryExclusions,
+    ) -> Result<Self> {
+        Self::capture_core(root, Some(storage), true, None, exclusions).await
     }
     pub async fn capture_stored_with_base(
         root: &Path,
         storage: &Path,
         base: Option<&Self>,
+        exclusions: &ManagedRecoveryExclusions,
     ) -> Result<Self> {
-        Self::capture_core(root, Some(storage), true, base).await
+        Self::capture_core(root, Some(storage), true, base, exclusions).await
     }
-    pub async fn capture_ephemeral_stored(root: &Path, storage: &Path) -> Result<Self> {
-        Self::capture_core(root, Some(storage), false, None).await
+    pub async fn capture_ephemeral_stored(
+        root: &Path,
+        storage: &Path,
+        exclusions: &ManagedRecoveryExclusions,
+    ) -> Result<Self> {
+        Self::capture_core(root, Some(storage), false, None, exclusions).await
     }
     #[cfg(test)]
     pub async fn capture(root: &Path) -> Result<Self> {
-        Self::capture_core(root, None, false, None).await
+        Self::capture_core(root, None, false, None, &ManagedRecoveryExclusions::empty()).await
+    }
+    #[cfg(all(test, windows))]
+    pub async fn capture_excluding(
+        root: &Path,
+        exclusions: &ManagedRecoveryExclusions,
+    ) -> Result<Self> {
+        Self::capture_core(root, None, false, None, exclusions).await
     }
     async fn capture_core(
         root: &Path,
         storage: Option<&Path>,
         persist_manifest: bool,
         base_for_delta: Option<&Self>,
+        exclusions: &ManagedRecoveryExclusions,
     ) -> Result<Self> {
         let capture_started = std::time::Instant::now();
         let captured = tokio::time::timeout(Duration::from_secs(12), async {
@@ -1774,17 +1907,18 @@ impl Snapshot {
                 !excluded.is_some_and(|state| canonical_root.starts_with(state)),
                 "项目目录位于 Server 状态目录内，无法安全采集文件快照"
             );
-            let (paths, inventory_truncated) = inventory_with(root, excluded).await?;
+            let (paths, inventory_truncated) = inventory_with(root, excluded, exclusions).await?;
             let scanned_files = paths.len();
-            let root_metadata = std::fs::metadata(root)?;
             let mut snapshot = Self {
                 at: now(),
-                root_identity: Some((root_metadata.dev(), root_metadata.ino())),
+                root_identity: Some(backend::identity(root)?),
                 files: BTreeMap::new(),
                 manifest: None,
                 delta_manifest: None,
                 storage: storage.map(Path::to_owned),
                 modes: BTreeMap::new(),
+                windows_files_v1: BTreeMap::new(),
+                undo_unavailable: None,
                 truncated: inventory_truncated,
                 unavailable: None,
             };
@@ -1799,6 +1933,7 @@ impl Snapshot {
                 if snapshot.files.contains_key(path) {
                     continue;
                 }
+                validate_path(path)?;
                 let target = root.join(path);
                 let metadata = match target.symlink_metadata() {
                     Ok(metadata) => metadata,
@@ -1808,7 +1943,7 @@ impl Snapshot {
                     }
                     Err(error) => return Err(error.into()),
                 };
-                if metadata.file_type().is_symlink() {
+                if latte_work_platform::fs::is_link(&metadata) {
                     snapshot.truncated = true;
                     continue;
                 }
@@ -1821,33 +1956,65 @@ impl Snapshot {
                     snapshot.truncated = true;
                     continue;
                 }
-
-                // Authoritative Undo baselines always verify actual content bytes
-                // (never trusting mtime/size alone against same-size in-place edits).
-                let Some(file) =
-                    if_present(tokio::fs::File::open(&target).await.map_err(Into::into))?
-                else {
-                    snapshot.files.insert(path.into(), None);
-                    continue;
-                };
-                let bytes = if let Some(storage_dir) = storage {
-                    let (object, inserted) =
-                        snapshot_storage::save_seekable_file_batched(storage_dir, file).await?;
-                    if inserted {
-                        new_objects += 1;
-                        any_dir_sync_needed = true;
+                #[cfg(unix)]
+                {
+                    // Authoritative Undo baselines always verify actual content bytes
+                    // (never trusting mtime/size alone against same-size in-place edits).
+                    let Some(file) =
+                        if_present(tokio::fs::File::open(&target).await.map_err(Into::into))?
+                    else {
+                        snapshot.files.insert(path.into(), None);
+                        continue;
+                    };
+                    let bytes = if let Some(storage_dir) = storage {
+                        let (object, inserted) =
+                            snapshot_storage::save_seekable_file_batched(storage_dir, file).await?;
+                        if inserted {
+                            new_objects += 1;
+                            any_dir_sync_needed = true;
+                        } else {
+                            cache_hits += 1;
+                        }
+                        Contents::Object(object)
                     } else {
-                        cache_hits += 1;
+                        Contents::Legacy(read_chunks(file).await?)
+                    };
+                    snapshot.modes.insert(path.into(), metadata.mode());
+                    snapshot.files.insert(path.into(), Some(bytes));
+                }
+                #[cfg(windows)]
+                {
+                    let _ = (&mut cache_hits, &mut new_objects, &mut any_dir_sync_needed);
+                    let capture_root = root.to_owned();
+                    let capture_path = path.to_owned();
+                    let capture_storage = storage.map(Path::to_owned);
+                    let Some(captured) = if_present(
+                        tokio::task::spawn_blocking(move || {
+                            backend::capture_file(
+                                &capture_root,
+                                &capture_path,
+                                capture_storage.as_deref(),
+                            )
+                        })
+                        .await?,
+                    )?
+                    else {
+                        snapshot.files.insert(path.into(), None);
+                        continue;
+                    };
+                    if let Some(reason) = captured.undo_unavailable {
+                        snapshot.undo_unavailable.get_or_insert(reason);
                     }
-                    Contents::Object(object)
-                } else {
-                    Contents::Legacy(read_chunks(file).await?)
-                };
-                snapshot.modes.insert(path.into(), metadata.mode());
-                snapshot.files.insert(path.into(), Some(bytes));
+                    if let Some(mode) = captured.mode {
+                        snapshot.modes.insert(path.into(), mode);
+                    }
+                    if let Some(metadata) = captured.windows {
+                        snapshot.windows_files_v1.insert(path.into(), metadata);
+                    }
+                    snapshot.files.insert(path.into(), Some(captured.bytes));
+                }
             }
-            let root_metadata = std::fs::metadata(root)?;
-            if snapshot.root_identity != Some((root_metadata.dev(), root_metadata.ino())) {
+            if snapshot.root_identity != Some(backend::identity(root)?) {
                 bail!("项目目录在采集时已改变，请核对工作区");
             }
             if let Some(storage_dir) = storage
@@ -1905,7 +2072,11 @@ impl Snapshot {
             }
         }
     }
-    pub async fn summary(&self, root: &Path) -> Result<ChangeSummary> {
+    pub async fn summary(
+        &self,
+        root: &Path,
+        exclusions: &ManagedRecoveryExclusions,
+    ) -> Result<ChangeSummary> {
         if self.manifest.is_none() && self.delta_manifest.is_none() && self.unavailable.is_some() {
             return Ok(self.empty_summary());
         }
@@ -1922,15 +2093,14 @@ impl Snapshot {
             !excluded.is_some_and(|state| canonical_root.starts_with(state)),
             "项目目录位于 Server 状态目录内，无法安全采集文件快照"
         );
-        let root_meta = std::fs::metadata(root)?;
-        if before.root_identity.is_some()
-            && before.root_identity != Some((root_meta.dev(), root_meta.ino()))
+        if before.root_identity.is_some() && before.root_identity != Some(backend::identity(root)?)
         {
             bail!("项目目录已改变，无法确认本轮变更");
         }
         let summary_started = std::time::Instant::now();
         let outcome = tokio::time::timeout(Duration::from_secs(12), async {
-            let (current_list, mut current_truncated) = inventory_with(root, excluded).await?;
+            let (current_list, mut current_truncated) =
+                inventory_with(root, excluded, exclusions).await?;
             let current_set: std::collections::BTreeSet<String> =
                 current_list.into_iter().collect();
             let mut all_paths: Vec<String> = before
@@ -1955,7 +2125,7 @@ impl Snapshot {
                     let target = root.join(&path);
                     match target.symlink_metadata() {
                         Ok(meta) => {
-                            if meta.file_type().is_symlink() || !meta.is_file() {
+                            if latte_work_platform::fs::is_link(&meta) || !meta.is_file() {
                                 current_truncated = true;
                                 continue;
                             }
@@ -2105,9 +2275,8 @@ impl Snapshot {
                     }
                 }
             }
-            let after_meta = std::fs::metadata(root)?;
             if before.root_identity.is_some()
-                && before.root_identity != Some((after_meta.dev(), after_meta.ino()))
+                && before.root_identity != Some(backend::identity(root)?)
             {
                 bail!("项目目录在采集时已改变，请核对工作区");
             }
@@ -2237,7 +2406,12 @@ impl Snapshot {
             unchanged: None,
         }
     }
-    pub async fn patch(&self, root: &Path, path: &str) -> Result<(String, bool)> {
+    pub async fn patch(
+        &self,
+        root: &Path,
+        path: &str,
+        exclusions: &ManagedRecoveryExclusions,
+    ) -> Result<(String, bool)> {
         validate_path(path)?;
         let baseline_clone = self.clone();
         let before = tokio::task::spawn_blocking(move || baseline_clone.materialized())
@@ -2252,32 +2426,33 @@ impl Snapshot {
             !excluded.is_some_and(|state| canonical_root.starts_with(state)),
             "项目目录位于 Server 状态目录内，无法安全采集文件快照"
         );
-        let root_meta = std::fs::metadata(root)?;
-        if before.root_identity.is_some()
-            && before.root_identity != Some((root_meta.dev(), root_meta.ino()))
-        {
+        let root_identity = backend::identity(root)?;
+        if before.root_identity.is_some() && before.root_identity != Some(root_identity.clone()) {
             bail!("项目目录已改变，无法确认本轮变更");
         }
         let mut single_current = Self {
             at: now(),
-            root_identity: Some((root_meta.dev(), root_meta.ino())),
+            root_identity: Some(root_identity),
             files: BTreeMap::new(),
             manifest: None,
             delta_manifest: None,
             storage: None,
             modes: BTreeMap::new(),
+            windows_files_v1: BTreeMap::new(),
+            undo_unavailable: None,
             truncated: false,
             unavailable: None,
         };
         // Enforce the exact snapshot inclusion rules (.gitignore, excluded dirs,
         // nested subprojects, and state-dir exclusions) before reading live bytes.
-        let eligible = path_eligible_in_snapshot(root, &canonical_root, path, excluded).await?;
+        let eligible =
+            path_eligible_in_snapshot(root, &canonical_root, path, excluded, exclusions).await?;
         if eligible {
             let target = root.join(path);
             let mut checked_dirs = std::collections::HashMap::new();
             match target.symlink_metadata() {
                 Ok(meta)
-                    if !meta.file_type().is_symlink()
+                    if !latte_work_platform::fs::is_link(&meta)
                         && meta.is_file()
                         && verify_contained_regular_parent(
                             root,
@@ -2293,6 +2468,7 @@ impl Snapshot {
                         single_current
                             .files
                             .insert(path.to_owned(), Some(live_bytes));
+                        #[cfg(unix)]
                         single_current.modes.insert(path.to_owned(), meta.mode());
                     } else {
                         single_current.files.insert(path.to_owned(), None);
@@ -2364,14 +2540,55 @@ impl Snapshot {
         };
         let (patch, truncated) = no_index(old_path, new_path, false).await?;
         Ok((
-            patch
-                .replace(&before.to_string_lossy().to_string(), &format!("/{path}"))
-                .replace(&after.to_string_lossy().to_string(), &format!("/{path}")),
+            patch_labels(&patch, path, old.is_some(), new.is_some()),
             truncated,
         ))
     }
 }
+fn patch_labels(patch: &str, path: &str, old: bool, new: bool) -> String {
+    fn label(prefix: &str, path: &str) -> String {
+        let value = format!("{prefix}/{path}");
+        if value
+            .bytes()
+            .any(|b| !b.is_ascii_graphic() || matches!(b, b'"' | b'\\'))
+        {
+            crate::git_review::quote_path(&value)
+        } else {
+            value
+        }
+    }
+    let a = label("a", path);
+    let b = label("b", path);
+    let old_label = if old { a.as_str() } else { "/dev/null" };
+    let new_label = if new { b.as_str() } else { "/dev/null" };
+    let mut in_hunk = false;
+    patch
+        .split_inclusive('\n')
+        .map(|line| {
+            if line.starts_with("@@") {
+                in_hunk = true;
+            }
+            if !in_hunk {
+                if line.starts_with("diff --git ") {
+                    return format!("diff --git {a} {b}\n");
+                }
+                if line.starts_with("--- ") {
+                    return format!("--- {old_label}\n");
+                }
+                if line.starts_with("+++ ") {
+                    return format!("+++ {new_label}\n");
+                }
+                if line.starts_with("Binary files ") {
+                    return format!("Binary files {old_label} and {new_label} differ\n");
+                }
+            }
+            line.to_owned()
+        })
+        .collect()
+}
+
 pub(crate) fn validate_path(path: &str) -> Result<()> {
+    latte_work_platform::paths::relative(Path::new(path))?;
     if path.is_empty()
         || Path::new(path).is_absolute()
         || Path::new(path)
@@ -2390,6 +2607,45 @@ pub struct FrozenTurn {
     pub changes: latte_work_protocol::TurnChanges,
     before: Snapshot,
     after: Snapshot,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    windows_undo_recovery_v1: Option<UndoRecovery>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    windows_undo_recovery_v2: Option<ManagedUndoRecovery>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    windows_undo_recovery_v3: Option<Object>,
+}
+#[derive(Serialize, Deserialize)]
+struct RecoveryIntents {
+    windows_undo_recovery_v1: Option<UndoRecovery>,
+    windows_undo_recovery_v2: Option<ManagedUndoRecovery>,
+}
+#[derive(Clone, Serialize, Deserialize)]
+struct UndoRecovery {
+    attempt_id: String,
+    project_root: std::path::PathBuf,
+    project_identity: WindowsIdentity,
+    git_dir: std::path::PathBuf,
+    git_identity: WindowsIdentity,
+    recovery_dir: std::path::PathBuf,
+    recovery_identity: WindowsIdentity,
+    entries: Vec<UndoRecoveryEntry>,
+}
+#[derive(Clone, Serialize, Deserialize)]
+struct ManagedUndoRecovery {
+    kind: String,
+    version: u32,
+    attempt_id: String,
+    store: crate::managed_recovery::Registration,
+    recovery_dir: std::path::PathBuf,
+    recovery_identity: WindowsIdentity,
+    entries: Vec<UndoRecoveryEntry>,
+}
+#[derive(Clone, Serialize, Deserialize)]
+struct UndoRecoveryEntry {
+    path: String,
+    source_identity: Option<WindowsIdentity>,
+    recovery_name: Option<String>,
+    operation: String,
 }
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(untagged)]
@@ -2524,6 +2780,7 @@ impl FrozenTurn {
         before = before.materialized()?;
         after = after.materialized()?;
         let summary = before.compare_loaded(&after).await?;
+        let undo_unavailable = backend::undo_reason(&before, &after);
         let paths: std::collections::HashSet<_> =
             summary.entries.iter().map(|e| e.path.as_str()).collect();
         before.files.retain(|path, _| paths.contains(path.as_str()));
@@ -2532,6 +2789,12 @@ impl FrozenTurn {
             .modes
             .retain(|path, _| before.files.contains_key(path));
         after.modes.retain(|path, _| after.files.contains_key(path));
+        before
+            .windows_files_v1
+            .retain(|path, _| before.files.contains_key(path));
+        after
+            .windows_files_v1
+            .retain(|path, _| after.files.contains_key(path));
         let page = summary_page(&summary, 0)?;
         let full_summary = if page.next_offset.is_some() {
             Some(if let Some(storage) = &before.storage {
@@ -2550,9 +2813,13 @@ impl FrozenTurn {
                 interrupted,
                 background_pending,
                 undo: latte_work_protocol::TurnUndoStatus::Ready,
+                undo_unavailable,
             },
             before: before.persist()?,
             after: after.persist()?,
+            windows_undo_recovery_v1: None,
+            windows_undo_recovery_v2: None,
+            windows_undo_recovery_v3: None,
         })
     }
     pub async fn page_for_async(
@@ -2569,7 +2836,7 @@ impl FrozenTurn {
     pub async fn check_undo(self, root: PathBuf, restore: bool) -> Result<Self> {
         tokio::task::spawn_blocking(move || {
             if restore {
-                self.restore(&root)?;
+                bail!("Restore requires admission-owned prepared Undo");
             } else {
                 self.validate_undo(&root)?;
             }
@@ -2621,6 +2888,7 @@ impl FrozenTurn {
         } else {
             None
         };
+        self.persist_recovery_intent()?;
         Ok(self)
     }
     pub fn referenced_objects(&self, keys: &mut std::collections::HashSet<String>) -> Result<()> {
@@ -2629,16 +2897,60 @@ impl FrozenTurn {
         if let Some(SummaryData::Object(object)) = &self.full_summary {
             keys.insert(object.key().to_owned());
         }
+        if let Some(object) = &self.windows_undo_recovery_v3 {
+            let _: RecoveryIntents = object.read()?;
+            keys.insert(object.key().to_owned());
+        }
         Ok(())
     }
     pub fn attach(&mut self, storage: &Path) {
         if let Some(SummaryData::Object(o)) = &mut self.full_summary {
             o.attach(storage)
         }
+        if let Some(object) = &mut self.windows_undo_recovery_v3 {
+            object.attach(storage);
+        }
         self.before.attach(storage);
         self.after.attach(storage);
     }
+    fn persist_recovery_intent(&mut self) -> Result<()> {
+        if self.windows_undo_recovery_v1.is_none() && self.windows_undo_recovery_v2.is_none() {
+            return Ok(());
+        }
+        if snapshot_storage::small_json(self).is_ok() {
+            return Ok(());
+        }
+        let storage = self
+            .before
+            .storage
+            .as_deref()
+            .context("Undo recovery storage missing")?;
+        let object = snapshot_storage::save_json(
+            storage,
+            &RecoveryIntents {
+                windows_undo_recovery_v1: self.windows_undo_recovery_v1.clone(),
+                windows_undo_recovery_v2: self.windows_undo_recovery_v2.clone(),
+            },
+        )?;
+        self.windows_undo_recovery_v1 = None;
+        self.windows_undo_recovery_v2 = None;
+        self.windows_undo_recovery_v3 = Some(object);
+        snapshot_storage::small_json(self)?;
+        Ok(())
+    }
     fn materialized(&self) -> Result<Self> {
+        let recovery = if let Some(object) = &self.windows_undo_recovery_v3 {
+            anyhow::ensure!(
+                self.windows_undo_recovery_v1.is_none() && self.windows_undo_recovery_v2.is_none(),
+                "Conflicting Windows Undo recovery intents"
+            );
+            object.read::<RecoveryIntents>()?
+        } else {
+            RecoveryIntents {
+                windows_undo_recovery_v1: self.windows_undo_recovery_v1.clone(),
+                windows_undo_recovery_v2: self.windows_undo_recovery_v2.clone(),
+            }
+        };
         Ok(Self {
             full_summary: self.full_summary.clone(),
             changes: {
@@ -2650,12 +2962,27 @@ impl FrozenTurn {
             },
             before: self.before.materialized()?,
             after: self.after.materialized()?,
+            windows_undo_recovery_v1: recovery.windows_undo_recovery_v1,
+            windows_undo_recovery_v2: recovery.windows_undo_recovery_v2,
+            windows_undo_recovery_v3: None,
         })
     }
     pub fn validate_undo(&self, root: &Path) -> Result<()> {
         self.materialized()?.validate_undo_loaded(root)
     }
     fn validate_undo_loaded(&self, root: &Path) -> Result<()> {
+        backend::require_undo()?;
+        if self.windows_undo_recovery_v1.is_some() && self.windows_undo_recovery_v2.is_some() {
+            bail!("Conflicting Windows Undo recovery intents");
+        }
+        if let Some(reason) = self
+            .changes
+            .undo_unavailable
+            .clone()
+            .or_else(|| backend::undo_reason(&self.before, &self.after))
+        {
+            bail!("{reason}");
+        }
         if self.changes.undo != latte_work_protocol::TurnUndoStatus::Ready
             || self.changes.summary.truncated
             || self.changes.summary.unavailable.is_some()
@@ -2664,32 +2991,21 @@ impl FrozenTurn {
         {
             bail!("此轮变更无法安全撤销，请查看工作区并手动核对");
         }
-        let metadata = std::fs::metadata(root)?;
-        if root.symlink_metadata()?.file_type().is_symlink()
-            || self.before.root_identity != Some((metadata.dev(), metadata.ino()))
+        if latte_work_platform::fs::is_link(&root.symlink_metadata()?)
+            || self.before.root_identity != Some(backend::identity(root)?)
             || self.after.root_identity != self.before.root_identity
         {
             bail!("项目目录已改变，无法安全撤销");
         }
         for entry in &self.changes.summary.entries {
-            if self
-                .before
-                .files
-                .get(&entry.path)
-                .and_then(Option::as_ref)
-                .is_some()
-                && !self.before.modes.contains_key(&entry.path)
-            {
-                bail!("缺少原文件权限，无法撤销");
-            }
+            backend::validate_before(&self.before, &entry.path)?;
             self.verify_current(root, &entry.path)?;
         }
         Ok(())
     }
     fn verify_current(&self, root: &Path, path: &str) -> Result<()> {
-        let metadata = std::fs::metadata(root)?;
-        if self.before.root_identity != Some((metadata.dev(), metadata.ino()))
-            || root.symlink_metadata()?.file_type().is_symlink()
+        if self.before.root_identity != Some(backend::identity(root)?)
+            || latte_work_platform::fs::is_link(&root.symlink_metadata()?)
         {
             bail!("项目目录已改变，无法安全撤销");
         }
@@ -2702,7 +3018,7 @@ impl FrozenTurn {
             }
             target.push(component);
             match target.symlink_metadata() {
-                Ok(meta) if meta.file_type().is_symlink() => {
+                Ok(meta) if latte_work_platform::fs::is_link(&meta) => {
                     bail!("文件路径已变为符号链接：{path}")
                 }
                 Ok(meta) if components.peek().is_some() && !meta.is_dir() => {
@@ -2715,63 +3031,84 @@ impl FrozenTurn {
                 _ => {}
             }
         }
-        let expected = self.after.files.get(path).and_then(Option::as_ref);
-        match (target.symlink_metadata(), expected) {
-            (Err(e), None) if e.kind() == std::io::ErrorKind::NotFound => {}
-            (Ok(meta), Some(bytes)) if meta.is_file() && meta.len() == bytes.len() as u64 => {
-                if !bytes.matches(&target)?
-                    || self
-                        .after
-                        .modes
-                        .get(path)
-                        .is_none_or(|mode| *mode != meta.mode())
-                {
-                    bail!("文件在本轮结束后已改变，未撤销：{path}");
-                }
-            }
-            _ => bail!("文件在本轮结束后已改变，未撤销：{path}"),
-        }
-        Ok(())
+        backend::verify_current(self, root, path)
     }
-    pub fn restore(&self, root: &Path) -> Result<()> {
-        self.materialized()?.restore_loaded(root)
-    }
-    fn restore_loaded(&self, root: &Path) -> Result<()> {
-        // Called only after durable Unknown intent, with host admission paused and
-        // overlapping idle native processes closed. External edits are checked again.
-        for entry in &self.changes.summary.entries {
-            self.verify_current(root, &entry.path)?;
-            let target = root.join(&entry.path);
-            if let Some(bytes) = self.before.files.get(&entry.path).and_then(Option::as_ref) {
-                let mode = self
-                    .before
-                    .modes
-                    .get(&entry.path)
-                    .context("缺少原文件权限，无法撤销")?;
-                let mut temporary =
-                    tempfile::NamedTempFile::new_in(target.parent().context("文件目录缺失")?)?;
-                bytes.write_to_file(temporary.as_file_mut())?;
-                temporary
-                    .as_file()
-                    .set_permissions(std::fs::Permissions::from_mode(*mode & 0o777))?;
-                temporary.as_file().sync_all()?;
-                self.verify_current(root, &entry.path)?;
-                if self
-                    .after
-                    .files
-                    .get(&entry.path)
-                    .and_then(Option::as_ref)
-                    .is_some()
-                {
-                    temporary.persist(&target)?;
-                } else {
-                    temporary.persist_noclobber(&target)?;
-                }
-            } else {
-                std::fs::remove_file(&target)?;
-            }
+    pub fn refresh_undo_availability(&mut self) {
+        if (self.windows_undo_recovery_v1.is_some() && self.windows_undo_recovery_v2.is_some())
+            || (self.windows_undo_recovery_v3.is_some()
+                && (self.windows_undo_recovery_v1.is_some()
+                    || self.windows_undo_recovery_v2.is_some()))
+        {
+            self.changes.undo_unavailable =
+                Some("Conflicting Windows Undo recovery intents".into());
+            return;
         }
-        Ok(())
+        #[cfg(windows)]
+        if self.changes.undo_unavailable.as_deref() == Some(WINDOWS_NON_GIT_UNDO) {
+            self.changes.undo_unavailable =
+                Some("此旧版普通目录快照未完整评估 Windows 撤销条件，无法验证；请手动核对".into());
+        }
+        if self.changes.undo_unavailable.is_none() {
+            self.changes.undo_unavailable = backend::undo_reason(&self.before, &self.after);
+        }
+    }
+    /// The caller transfers admission to its blocking worker before invoking this.
+    pub fn prepare_undo_blocking(
+        &self,
+        root: &Path,
+        database: &crate::runtime::Database,
+        #[cfg(windows)] git_dir: Option<&Path>,
+    ) -> Result<PreparedUndo> {
+        let loaded = self.materialized()?;
+        let turn = &loaded;
+        let exclusions = ManagedRecoveryExclusions::load(database, root)?;
+        for entry in &turn.changes.summary.entries {
+            exclusions.require_visible(root, &entry.path)?;
+        }
+        turn.validate_undo_loaded(root)?;
+        #[cfg(windows)]
+        let files = backend::prepare_registered(turn, root, git_dir, database)?;
+        #[cfg(unix)]
+        let files = {
+            let _ = database;
+            backend::prepare(turn, root)?
+        };
+        Ok(PreparedUndo {
+            turn: loaded,
+            root: root.to_owned(),
+            files,
+            exclusions,
+        })
+    }
+    #[cfg(test)]
+    pub async fn prepare_undo(&self, root: &Path) -> Result<PreparedUndo> {
+        #[cfg(windows)]
+        let git_dir = windows_undo_git_dir(root).await?;
+        let loaded = self.materialized()?;
+        let turn = &loaded;
+        turn.validate_undo_loaded(root)?;
+        #[cfg(windows)]
+        let files = if let Some(git_dir) = git_dir {
+            backend::prepare(turn, root, &git_dir)?
+        } else {
+            let state = tempfile::tempdir()?;
+            let database = std::sync::Arc::new(std::sync::Mutex::new(crate::store::Store::open(
+                &state.path().join("state.sqlite"),
+            )?));
+            backend::prepare_registered(turn, root, None, &database)?
+        };
+        #[cfg(unix)]
+        let files = backend::prepare(turn, root)?;
+        Ok(PreparedUndo {
+            turn: loaded,
+            root: root.to_owned(),
+            files,
+            exclusions: ManagedRecoveryExclusions::empty(),
+        })
+    }
+    #[cfg(test)]
+    pub async fn restore(&self, root: &Path) -> Result<()> {
+        self.prepare_undo(root).await?.restore().map(drop)
     }
     pub async fn patch(&self, path: &str) -> Result<(String, bool)> {
         let turn = self.clone();
@@ -2804,6 +3141,88 @@ impl FrozenTurn {
         after.truncated = false;
         before.patch_loaded(&after, path).await
     }
+}
+fn restore_checkpoint(_completed: usize) -> Result<()> {
+    #[cfg(feature = "test-fixture")]
+    if _completed == 1
+        && let Some(path) = std::env::var_os("LATTE_WORK_TEST_UNDO_BARRIER")
+    {
+        let path = std::path::PathBuf::from(path);
+        std::fs::write(path.join("ready"), b"first file published")?;
+        if path.join("fail").exists() {
+            bail!("fixture: restoration failed after first file");
+        }
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !path.join("release").exists() {
+            if std::time::Instant::now() >= deadline {
+                bail!("fixture: restoration barrier timed out");
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+    Ok(())
+}
+#[cfg(windows)]
+pub(crate) fn undo_phase_checkpoint(_phase: &str) -> Result<()> {
+    #[cfg(feature = "test-fixture")]
+    if let Some(path) = std::env::var_os(format!(
+        "LATTE_WORK_TEST_UNDO_{}",
+        _phase.to_ascii_uppercase()
+    )) {
+        let path = std::path::PathBuf::from(path);
+        std::fs::write(path.join("ready"), _phase)?;
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !path.join("release").exists() {
+            if std::time::Instant::now() >= deadline {
+                bail!("fixture: {_phase} barrier timed out");
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+    Ok(())
+}
+pub struct PreparedUndo {
+    turn: FrozenTurn,
+    root: std::path::PathBuf,
+    files: backend::Prepared,
+    exclusions: ManagedRecoveryExclusions,
+}
+impl PreparedUndo {
+    pub fn record_intent(&self, turn: &mut FrozenTurn) -> Result<()> {
+        #[cfg(windows)]
+        {
+            if let Some(store) = &self.files.managed {
+                let intent = &self.files.intent;
+                turn.windows_undo_recovery_v2 = Some(ManagedUndoRecovery {
+                    kind: "managed_project".into(),
+                    version: 2,
+                    attempt_id: intent.attempt_id.clone(),
+                    store: store.clone(),
+                    recovery_dir: intent.recovery_dir.clone(),
+                    recovery_identity: intent.recovery_identity.clone(),
+                    entries: intent.entries.clone(),
+                });
+            } else {
+                turn.windows_undo_recovery_v1 = Some(self.files.intent.clone());
+            }
+            turn.persist_recovery_intent()?;
+        }
+        #[cfg(unix)]
+        let _ = turn;
+        Ok(())
+    }
+    /// Caller persists Unknown before applying; preparation only created staging files.
+    pub fn restore(self) -> Result<RestoredUndo> {
+        Ok(RestoredUndo {
+            _guards: backend::restore(self.files, &self.turn, &self.root)?,
+            _exclusions: self.exclusions,
+        })
+    }
+}
+/// Owned file/directory guards are released only after the result transaction commits.
+pub struct RestoredUndo {
+    _guards: backend::Restored,
+    _exclusions: ManagedRecoveryExclusions,
 }
 async fn within_minimal_diff_budget(before: &Path, after: &Path) -> bool {
     let Ok(meta_a) = tokio::fs::metadata(before).await else {
@@ -2851,7 +3270,7 @@ async fn no_index_with_mode(
     stats: bool,
     use_minimal: bool,
 ) -> Result<(String, bool)> {
-    let mut command = Command::new("git");
+    let mut command = crate::agent_environment::command("git");
     command.args([
         "diff",
         "--no-index",
@@ -2868,12 +3287,13 @@ async fn no_index_with_mode(
     if stats {
         command.args(["--numstat", "-z"]);
     }
+    let empty_config = tempfile::NamedTempFile::new()?;
     let mut child = command
         .arg("--")
         .arg(before)
         .arg(after)
         .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_GLOBAL", empty_config.path())
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -2907,8 +3327,11 @@ async fn no_index_with_mode(
     }
     Ok((String::from_utf8_lossy(&bytes).into(), truncated))
 }
-pub async fn workspace_summary(root: &Path) -> Result<ChangeSummary> {
-    let (entries, truncated) = files::changes(root).await?;
+pub async fn workspace_summary(
+    root: &Path,
+    exclusions: &ManagedRecoveryExclusions,
+) -> Result<ChangeSummary> {
+    let (entries, truncated) = files::changes_excluding(root, exclusions).await?;
     let mut result = ChangeSummary {
         total_files: None,
         next_offset: None,
@@ -3018,6 +3441,78 @@ pub async fn workspace_summary(root: &Path) -> Result<ChangeSummary> {
 #[cfg(test)]
 mod tests {
     #[tokio::test]
+    async fn object_backed_paged_turn_checks_and_restores_every_file() {
+        let project = tempfile::tempdir().unwrap();
+        let state = tempfile::tempdir().unwrap();
+        let root = project.path();
+        repository(root);
+        let storage = snapshot_storage::prepare(&state.path().join("objects")).unwrap();
+        for index in 0..70 {
+            std::fs::write(root.join(format!("file-{index:03}.txt")), "before\n").unwrap();
+        }
+        let exclusions = ManagedRecoveryExclusions::empty();
+        let before = Snapshot::capture_stored(root, &storage, &exclusions)
+            .await
+            .unwrap();
+        #[cfg(windows)]
+        let expected_security = before.materialized().unwrap().windows_files_v1;
+        for index in 0..70 {
+            let bytes = if index == 69 {
+                "after\n".repeat(100_000)
+            } else {
+                "after\n".into()
+            };
+            std::fs::write(root.join(format!("file-{index:03}.txt")), bytes).unwrap();
+        }
+        let after = Snapshot::capture_stored(root, &storage, &exclusions)
+            .await
+            .unwrap();
+        let turn = FrozenTurn::freeze("paged".into(), before, after, false, false)
+            .await
+            .unwrap();
+        assert_eq!(turn.changes.summary.entries.len(), 64);
+        assert_eq!(turn.changes.summary.total_files, Some(70));
+        let saved = snapshot_storage::small_json(&turn).unwrap();
+        let mut turn: FrozenTurn = serde_json::from_str(&saved).unwrap();
+        turn.attach(&storage);
+        let page = turn.page_for(Some(64), None).unwrap();
+        assert_eq!(page.entries.len(), 6);
+        assert!(
+            turn.patch("file-069.txt")
+                .await
+                .unwrap()
+                .0
+                .contains("-before")
+        );
+        turn.validate_undo(root).unwrap();
+        std::fs::write(root.join("file-069.txt"), "external").unwrap();
+        assert!(turn.validate_undo(root).is_err());
+        std::fs::write(root.join("file-069.txt"), "after\n".repeat(100_000)).unwrap();
+        turn.restore(root).await.unwrap();
+        for index in 0..70 {
+            assert_eq!(
+                std::fs::read(root.join(format!("file-{index:03}.txt"))).unwrap(),
+                b"before\n"
+            );
+            #[cfg(windows)]
+            {
+                let path = format!("file-{index:03}.txt");
+                let actual = latte_work_platform::fs::project::project_metadata(
+                    &std::fs::File::open(root.join(&path)).unwrap(),
+                )
+                .unwrap();
+                assert_eq!(
+                    actual.security, expected_security[&path].security,
+                    "restored ACL differs for {path}"
+                );
+                assert_eq!(
+                    actual.attributes, expected_security[&path].attributes,
+                    "restored attributes differ for {path}"
+                );
+            }
+        }
+    }
+    #[tokio::test]
     async fn frozen_image_versions_use_saved_objects_after_live_changes_and_reopen() {
         let root = tempfile::tempdir().unwrap();
         let state = tempfile::tempdir().unwrap();
@@ -3026,15 +3521,23 @@ mod tests {
         let new = b"\x89PNG\r\n\x1a\nnew\0";
         std::fs::write(root.path().join("edit.png"), old).unwrap();
         std::fs::write(root.path().join("delete.png"), old).unwrap();
-        let before = Snapshot::capture_stored(root.path(), &storage)
-            .await
-            .unwrap();
+        let before = Snapshot::capture_stored(
+            root.path(),
+            &storage,
+            &crate::managed_recovery::ManagedRecoveryExclusions::empty(),
+        )
+        .await
+        .unwrap();
         std::fs::write(root.path().join("edit.png"), new).unwrap();
         std::fs::write(root.path().join("add.png"), new).unwrap();
         std::fs::remove_file(root.path().join("delete.png")).unwrap();
-        let after = Snapshot::capture_stored(root.path(), &storage)
-            .await
-            .unwrap();
+        let after = Snapshot::capture_stored(
+            root.path(),
+            &storage,
+            &crate::managed_recovery::ManagedRecoveryExclusions::empty(),
+        )
+        .await
+        .unwrap();
         let turn = FrozenTurn::freeze("request".into(), before, after, false, true)
             .await
             .unwrap();
@@ -3071,7 +3574,80 @@ mod tests {
         assert!(turn.image_chunk("edit.png", false, 1000).await.is_err());
     }
     use super::*;
-    fn git(root: &Path, args: &[&str]) {
+    #[test]
+    fn snapshot_identity_preserves_legacy_unix_and_full_windows_ids() {
+        let legacy = serde_json::json!({"at":0.0,"root_identity":[1,2],"files":{},"modes":{},"truncated":false,"unavailable":null});
+        let snapshot: Snapshot = serde_json::from_value(legacy.clone()).unwrap();
+        assert_eq!(serde_json::to_value(snapshot).unwrap(), legacy);
+        let native = serde_json::json!({"at":0.0,"root_identity":{"windows_v1":{"volume":7,"file_id":[0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,255]}},"files":{},"modes":{},"truncated":false,"unavailable":null});
+        let snapshot: Snapshot = serde_json::from_value(native.clone()).unwrap();
+        assert_eq!(serde_json::to_value(snapshot).unwrap(), native);
+    }
+
+    #[test]
+    fn patch_header_rewrite_preserves_content_and_quotes_unusual_paths() {
+        let patch = "diff --git a/C:/tmp/before b/C:/tmp/after\n--- a/C:/tmp/before\n+++ b/C:/tmp/after\n@@ -1 +1 @@\n--- content\n+++ content\n";
+        let rewritten = patch_labels(patch, "a\nb.txt", true, true);
+        assert!(rewritten.contains("--- \"a/a\\012b.txt\"\n"));
+        assert!(rewritten.ends_with("@@ -1 +1 @@\n--- content\n+++ content\n"));
+        assert!(!rewritten.contains("C:/tmp"));
+    }
+
+    #[tokio::test]
+    async fn added_and_deleted_file_previews_use_git_null_path_on_each_host() {
+        let dir = tempfile::tempdir().unwrap();
+        repository(dir.path());
+        let before = Snapshot::capture(dir.path()).await.unwrap();
+        std::fs::remove_file(dir.path().join("delete.txt")).unwrap();
+        std::fs::write(dir.path().join("new.txt"), "new content\n").unwrap();
+        let after = Snapshot::capture(dir.path()).await.unwrap();
+        assert!(
+            before
+                .patch_between(&after, "delete.txt")
+                .await
+                .unwrap()
+                .0
+                .contains("+++ /dev/null")
+        );
+        assert!(
+            before
+                .patch_between(&after, "new.txt")
+                .await
+                .unwrap()
+                .0
+                .contains("--- /dev/null")
+        );
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_legacy_snapshot_is_refused_before_any_restore() {
+        let dir = tempfile::tempdir().unwrap();
+        repository(dir.path());
+        let before = Snapshot::capture(dir.path()).await.unwrap();
+        std::fs::write(dir.path().join("dirty.txt"), "changed\n").unwrap();
+        let after = Snapshot::capture(dir.path()).await.unwrap();
+        let mut frozen = FrozenTurn::freeze("r".into(), before, after, false, false)
+            .await
+            .unwrap();
+        frozen.validate_undo(dir.path()).unwrap();
+        frozen.before.windows_files_v1.clear();
+        frozen.after.windows_files_v1.clear();
+        assert!(
+            frozen
+                .validate_undo(dir.path())
+                .unwrap_err()
+                .to_string()
+                .contains("Windows")
+        );
+        assert!(frozen.restore(dir.path()).await.is_err());
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("dirty.txt")).unwrap(),
+            "changed\n"
+        );
+    }
+
+    pub(super) fn git(root: &Path, args: &[&str]) {
         assert!(
             std::process::Command::new("git")
                 .current_dir(root)
@@ -3082,8 +3658,9 @@ mod tests {
                 .success()
         );
     }
-    fn repository(root: &Path) {
+    pub(super) fn repository(root: &Path) {
         git(root, &["init", "-q"]);
+        git(root, &["config", "core.autocrlf", "false"]);
         std::fs::write(root.join("dirty.txt"), "original\n").unwrap();
         std::fs::write(root.join("delete.txt"), "gone\n").unwrap();
         std::fs::write(root.join("binary.dat"), [0, 1, 2]).unwrap();
@@ -3116,9 +3693,13 @@ mod tests {
                 .unwrap()
                 .set_len(16 * 1024 * 1024)
                 .unwrap();
-            let snapshot = Snapshot::capture_stored(dir.path(), &storage)
-                .await
-                .unwrap();
+            let snapshot = Snapshot::capture_stored(
+                dir.path(),
+                &storage,
+                &crate::managed_recovery::ManagedRecoveryExclusions::empty(),
+            )
+            .await
+            .unwrap();
             let loaded = snapshot.materialized().unwrap();
             assert!(loaded.unavailable.is_none());
             assert!(loaded.files.contains_key("source.txt"));
@@ -3129,13 +3710,21 @@ mod tests {
             assert!(metadata["root_identity"].is_null());
             assert!(metadata["unavailable"].as_str().unwrap().contains("新版"));
             assert_eq!(metadata["files"].as_object().unwrap().len(), 0);
-            assert!(Snapshot::capture_stored(&state, &storage).await.is_err());
+            assert!(
+                Snapshot::capture_stored(
+                    &state,
+                    &storage,
+                    &crate::managed_recovery::ManagedRecoveryExclusions::empty()
+                )
+                .await
+                .is_err()
+            );
         }
     }
     #[test]
     fn twenty_thousand_files_are_complete_on_disk_and_bounded_on_every_wire_page() {
         let dir = tempfile::tempdir().unwrap();
-        let root = snapshot_storage::prepare(dir.path()).unwrap();
+        let root = snapshot_storage::prepare(&dir.path().join("objects")).unwrap();
         let full = ChangeSummary {
             entries: (0..20_000)
                 .map(|n| TaskChange {
@@ -3168,9 +3757,13 @@ mod tests {
                 interrupted: false,
                 background_pending: false,
                 undo: latte_work_protocol::TurnUndoStatus::Ready,
+                undo_unavailable: None,
             },
             before: Snapshot::unavailable("fixture".into()),
             after: Snapshot::unavailable("fixture".into()),
+            windows_undo_recovery_v1: None,
+            windows_undo_recovery_v2: None,
+            windows_undo_recovery_v3: None,
         };
         let data = snapshot_storage::small_json(&turn).unwrap();
         assert!(data.len() < snapshot_storage::RECORD_LIMIT);
@@ -3242,7 +3835,13 @@ mod tests {
         assert!(before.files.contains_key(".venv/tracked.py"));
         assert!(!before.files.contains_key(".venv/untracked.py"));
         std::fs::write(dir.path().join("dirty.txt"), "actual change\n").unwrap();
-        let summary = before.summary(dir.path()).await.unwrap();
+        let summary = before
+            .summary(
+                dir.path(),
+                &crate::managed_recovery::ManagedRecoveryExclusions::empty(),
+            )
+            .await
+            .unwrap();
         assert!(summary.unavailable.is_none());
         assert_eq!(summary.entries.len(), 1);
         assert_eq!(summary.entries[0].path, "dirty.txt");
@@ -3255,7 +3854,14 @@ mod tests {
         std::fs::write(root.join("nested/edit.txt"), "before\n").unwrap();
         std::fs::write(root.join("delete.txt"), "remove\n").unwrap();
         let before = Snapshot::capture(root).await.unwrap();
-        assert!(before.summary(root).await.unwrap().entries.is_empty());
+        assert!(
+            before
+                .summary(root, &ManagedRecoveryExclusions::empty())
+                .await
+                .unwrap()
+                .entries
+                .is_empty()
+        );
         std::fs::write(root.join("nested/edit.txt"), "after\nextra\n").unwrap();
         std::fs::remove_file(root.join("delete.txt")).unwrap();
         std::fs::write(root.join("new.txt"), "created\n").unwrap();
@@ -3278,14 +3884,48 @@ mod tests {
         assert_eq!(turn.patch("nested/edit.txt").await.unwrap().0, patch);
         assert!(turn.validate_undo(root).is_err());
         std::fs::write(root.join("nested/edit.txt"), "after\nextra\n").unwrap();
-        turn.restore(root).unwrap();
-        assert_eq!(
-            std::fs::read_to_string(root.join("nested/edit.txt")).unwrap(),
-            "before\n"
-        );
-        assert!(root.join("delete.txt").exists());
-        assert!(!root.join("new.txt").exists());
+        #[cfg(unix)]
+        {
+            turn.restore(root).await.unwrap();
+            assert_eq!(
+                std::fs::read_to_string(root.join("nested/edit.txt")).unwrap(),
+                "before\n"
+            );
+            assert!(root.join("delete.txt").exists());
+            assert!(!root.join("new.txt").exists());
+        }
+        #[cfg(windows)]
+        {
+            assert!(turn.changes.undo_unavailable.is_none());
+            let state = tempfile::tempdir().unwrap();
+            let database = std::sync::Arc::new(std::sync::Mutex::new(
+                crate::store::Store::open(&state.path().join("store.sqlite")).unwrap(),
+            ));
+            let prepared = turn.prepare_undo_blocking(root, &database, None).unwrap();
+            let mut persisted = turn.clone();
+            prepared.record_intent(&mut persisted).unwrap();
+            assert!(persisted.windows_undo_recovery_v2.is_some());
+            assert!(persisted.windows_undo_recovery_v1.is_none());
+            let restored = prepared.restore().unwrap();
+            assert_eq!(
+                std::fs::read(root.join("nested/edit.txt")).unwrap(),
+                b"before\n"
+            );
+            assert_eq!(std::fs::read(root.join("delete.txt")).unwrap(), b"remove\n");
+            assert!(!root.join("new.txt").exists());
+            assert_eq!(turn.patch("nested/edit.txt").await.unwrap().0, patch);
+            drop(restored);
+            let context = ManagedRecoveryExclusions::load(&database, root).unwrap();
+            let after_undo = Snapshot::capture_excluding(root, &context).await.unwrap();
+            assert!(
+                after_undo
+                    .files
+                    .keys()
+                    .all(|path| !path.starts_with(".latte-work-undo"))
+            );
+        }
     }
+    #[cfg(unix)]
     #[tokio::test]
     async fn ordinary_inventory_keeps_large_files_without_following_symlinks() {
         let dir = tempfile::tempdir().unwrap();
@@ -3302,7 +3942,17 @@ mod tests {
             before.files["large.txt"].as_ref().unwrap().len(),
             512 * 1024 + 1
         );
-        assert!(before.summary(dir.path()).await.unwrap().entries.is_empty());
+        assert!(
+            before
+                .summary(
+                    dir.path(),
+                    &crate::managed_recovery::ManagedRecoveryExclusions::empty()
+                )
+                .await
+                .unwrap()
+                .entries
+                .is_empty()
+        );
     }
     #[tokio::test]
     async fn snapshots_exceed_previous_file_count_total_bytes_and_inventory_limits() {
@@ -3349,7 +3999,7 @@ mod tests {
         std::fs::write(dir.path().join("large-7.txt"), changed).unwrap();
         assert!(turn.validate_undo(dir.path()).is_err());
         std::fs::write(dir.path().join("large-7.txt"), expected).unwrap();
-        turn.restore(dir.path()).unwrap();
+        turn.restore(dir.path()).await.unwrap();
         assert_eq!(
             std::fs::read_to_string(dir.path().join("large-7.txt")).unwrap(),
             large
@@ -3420,7 +4070,14 @@ mod tests {
         std::fs::write(root.join("dirty.txt"), "existing dirty\n").unwrap();
         std::fs::write(root.join("existing.txt"), "preexisting untracked\n").unwrap();
         let baseline = Snapshot::capture(root).await.unwrap();
-        assert!(baseline.summary(root).await.unwrap().entries.is_empty());
+        assert!(
+            baseline
+                .summary(root, &ManagedRecoveryExclusions::empty())
+                .await
+                .unwrap()
+                .entries
+                .is_empty()
+        );
         let baseline: Snapshot =
             serde_json::from_str(&serde_json::to_string(&baseline).unwrap()).unwrap();
         std::fs::write(root.join("dirty.txt"), "task edit\nsecond line\n").unwrap();
@@ -3430,7 +4087,10 @@ mod tests {
         std::fs::write(root.join("binary.dat"), [0, 4, 2]).unwrap();
         git(root, &["add", "dirty.txt"]);
         let index = std::fs::read(root.join(".git/index")).unwrap();
-        let result = baseline.summary(root).await.unwrap();
+        let result = baseline
+            .summary(root, &ManagedRecoveryExclusions::empty())
+            .await
+            .unwrap();
         assert_eq!(
             (result.added, result.removed, result.binary_files),
             (3, 2, 1)
@@ -3444,15 +4104,31 @@ mod tests {
             .find(|e| e.path == "empty.txt")
             .unwrap();
         assert_eq!((empty.added, empty.removed), (Some(0), Some(0)));
-        let (patch, _) = baseline.patch(root, "dirty.txt").await.unwrap();
+        let (patch, _) = baseline
+            .patch(root, "dirty.txt", &ManagedRecoveryExclusions::empty())
+            .await
+            .unwrap();
         assert!(
             patch.contains("-existing dirty") && patch.contains("+task edit"),
             "{patch}"
         );
-        assert!(patch.contains("--- a/dirty.txt") && patch.contains("+++ b/dirty.txt"));
+        assert!(
+            patch.contains("--- a/dirty.txt") && patch.contains("+++ b/dirty.txt"),
+            "{patch}"
+        );
         assert_eq!(std::fs::read(root.join(".git/index")).unwrap(), index);
-        assert!(baseline.patch(root, "../private").await.is_err());
-        assert!(baseline.patch(root, "existing.txt").await.is_err());
+        assert!(
+            baseline
+                .patch(root, "../private", &ManagedRecoveryExclusions::empty())
+                .await
+                .is_err()
+        );
+        assert!(
+            baseline
+                .patch(root, "existing.txt", &ManagedRecoveryExclusions::empty())
+                .await
+                .is_err()
+        );
     }
     #[tokio::test]
     async fn workspace_totals_count_net_edits_once_across_staging() {
@@ -3461,7 +4137,9 @@ mod tests {
         std::fs::write(dir.path().join("dirty.txt"), "staged\n").unwrap();
         git(dir.path(), &["add", "dirty.txt"]);
         std::fs::write(dir.path().join("dirty.txt"), "final\n").unwrap();
-        let result = workspace_summary(dir.path()).await.unwrap();
+        let result = workspace_summary(dir.path(), &ManagedRecoveryExclusions::empty())
+            .await
+            .unwrap();
         assert_eq!((result.added, result.removed), (1, 1));
     }
     #[tokio::test]
@@ -3473,9 +4151,25 @@ mod tests {
         std::fs::write(sub.join("a.txt"), "old\n").unwrap();
         let baseline = Snapshot::capture(&sub).await.unwrap();
         std::fs::write(dir.path().join("dirty.txt"), "outside\n").unwrap();
-        assert!(baseline.summary(&sub).await.unwrap().entries.is_empty());
+        assert!(
+            baseline
+                .summary(
+                    &sub,
+                    &crate::managed_recovery::ManagedRecoveryExclusions::empty()
+                )
+                .await
+                .unwrap()
+                .entries
+                .is_empty()
+        );
         std::fs::write(sub.join("a.txt"), vec![b'a'; 512 * 1024 + 1]).unwrap();
-        let result = baseline.summary(&sub).await.unwrap();
+        let result = baseline
+            .summary(
+                &sub,
+                &crate::managed_recovery::ManagedRecoveryExclusions::empty(),
+            )
+            .await
+            .unwrap();
         assert!(!result.truncated);
         assert_eq!(result.entries.len(), 1);
         assert_eq!(result.entries[0].status, "M");
@@ -3538,7 +4232,7 @@ mod tests {
         );
         std::fs::write(root.join("dirty.txt"), "turn two\n").unwrap();
         two.validate_undo(root).unwrap();
-        two.restore(root).unwrap();
+        two.restore(root).await.unwrap();
         assert_eq!(
             std::fs::read_to_string(root.join("dirty.txt")).unwrap(),
             "turn one\nsecond line\n"
@@ -3553,6 +4247,7 @@ mod tests {
         assert!(two.validate_undo(root).is_err());
         assert_eq!(one.patch("dirty.txt").await.unwrap(), patch_one);
     }
+    #[cfg(unix)]
     #[tokio::test]
     async fn undo_refuses_symlink_ancestors_and_partial_snapshots() {
         let dir = tempfile::tempdir().unwrap();
@@ -3584,6 +4279,7 @@ mod tests {
         turn.changes.background_pending = true;
         assert!(turn.validate_undo(root).is_err());
     }
+    #[cfg(unix)]
     #[tokio::test]
     async fn undo_refuses_replaced_project_roots_even_with_matching_file_bytes() {
         let dir = tempfile::tempdir().unwrap();
@@ -3602,7 +4298,7 @@ mod tests {
         std::fs::rename(&root, dir.path().join("original-project")).unwrap();
         std::os::unix::fs::symlink(&external, &root).unwrap();
         assert!(turn.validate_undo(&root).is_err());
-        assert!(turn.restore(&root).is_err());
+        assert!(turn.restore(&root).await.is_err());
         assert_eq!(
             std::fs::read_to_string(external.join("dirty.txt")).unwrap(),
             "after\n"
@@ -3612,8 +4308,8 @@ mod tests {
     async fn snapshot_patch_and_root_guard_refuse_replaced_project_roots() {
         let dir = tempfile::tempdir().unwrap();
         let state = dir.path().join("state");
-        let storage = state.join("snapshots");
-        std::fs::create_dir_all(&storage).unwrap();
+        std::fs::create_dir_all(&state).unwrap();
+        let storage = snapshot_storage::prepare(&state.join("snapshots")).unwrap();
         let root_a = dir.path().join("project-a");
         let root_b = dir.path().join("project-b");
         std::fs::create_dir(&root_a).unwrap();
@@ -3621,9 +4317,15 @@ mod tests {
         repository(&root_a);
         repository(&root_b);
 
-        let before = Snapshot::capture_stored(&root_a, &storage).await.unwrap();
+        let before =
+            Snapshot::capture_stored(&root_a, &storage, &ManagedRecoveryExclusions::empty())
+                .await
+                .unwrap();
         std::fs::write(root_a.join("dirty.txt"), "edited in a\n").unwrap();
-        let after = Snapshot::capture_stored(&root_a, &storage).await.unwrap();
+        let after =
+            Snapshot::capture_stored(&root_a, &storage, &ManagedRecoveryExclusions::empty())
+                .await
+                .unwrap();
         let turn = FrozenTurn::freeze("turn-a".into(), before.clone(), after, false, false)
             .await
             .unwrap();
@@ -3631,7 +4333,12 @@ mod tests {
         std::fs::write(root_b.join("dirty.txt"), "unrelated file in b\n").unwrap();
         before.ensure_same_root(&root_a).await.unwrap();
         assert!(before.ensure_same_root(&root_b).await.is_err());
-        assert!(before.patch(&root_b, "dirty.txt").await.is_err());
+        assert!(
+            before
+                .patch(&root_b, "dirty.txt", &ManagedRecoveryExclusions::empty())
+                .await
+                .is_err()
+        );
         assert!(
             turn.patch("dirty.txt")
                 .await
@@ -3644,19 +4351,23 @@ mod tests {
     async fn readonly_summary_and_patch_never_write_snapshot_objects() {
         let dir = tempfile::tempdir().unwrap();
         let state = dir.path().join("state");
+        std::fs::create_dir_all(&state).unwrap();
         let storage = snapshot_storage::prepare(&state.join("snapshots")).unwrap();
         let root = dir.path().join("project");
         std::fs::create_dir(&root).unwrap();
         repository(&root);
+        let exclusions = ManagedRecoveryExclusions::empty();
 
-        let baseline = Snapshot::capture_stored(&root, &storage).await.unwrap();
+        let baseline = Snapshot::capture_stored(&root, &storage, &exclusions)
+            .await
+            .unwrap();
         let count_objects = || std::fs::read_dir(&storage).unwrap().count();
         let before_count = count_objects();
 
         std::fs::write(root.join("dirty.txt"), "changed withoutturn\n").unwrap();
         std::fs::write(root.join("added.txt"), "brand new content\n").unwrap();
 
-        let summary = baseline.summary(&root).await.unwrap();
+        let summary = baseline.summary(&root, &exclusions).await.unwrap();
         assert_eq!(summary.entries.len(), 2);
         assert_eq!(
             count_objects(),
@@ -3664,7 +4375,10 @@ mod tests {
             "read-only summary must not write new objects to snapshot storage"
         );
 
-        let (patch, _) = baseline.patch(&root, "dirty.txt").await.unwrap();
+        let (patch, _) = baseline
+            .patch(&root, "dirty.txt", &exclusions)
+            .await
+            .unwrap();
         assert!(patch.contains("+changed withoutturn"));
         assert_eq!(
             count_objects(),
@@ -3676,6 +4390,7 @@ mod tests {
     async fn delta_manifest_and_racy_git_preserve_exact_diffs_and_undo() {
         let dir = tempfile::tempdir().unwrap();
         let state = dir.path().join("state");
+        std::fs::create_dir_all(&state).unwrap();
         let storage = snapshot_storage::prepare(&state.join("snapshots")).unwrap();
         let root = dir.path().join("project");
         std::fs::create_dir(&root).unwrap();
@@ -3683,15 +4398,19 @@ mod tests {
         for idx in 0..20 {
             std::fs::write(root.join(format!("f{idx}.txt")), format!("base-{idx}\n")).unwrap();
         }
+        let exclusions = ManagedRecoveryExclusions::empty();
 
-        let task_baseline = Snapshot::capture_stored(&root, &storage).await.unwrap();
+        let task_baseline = Snapshot::capture_stored(&root, &storage, &exclusions)
+            .await
+            .unwrap();
         assert!(task_baseline.manifest.is_some());
 
         // Same-second in-place edit of equal byte length exercises the racy-git guard.
         std::fs::write(root.join("f0.txt"), "turn-0\n").unwrap();
-        let turn_before = Snapshot::capture_stored_with_base(&root, &storage, Some(&task_baseline))
-            .await
-            .unwrap();
+        let turn_before =
+            Snapshot::capture_stored_with_base(&root, &storage, Some(&task_baseline), &exclusions)
+                .await
+                .unwrap();
         assert!(
             turn_before.delta_manifest.is_some(),
             "follow-up turn baseline should persist as a compact DeltaManifest"
@@ -3706,7 +4425,7 @@ mod tests {
         assert!(referenced.len() >= 3);
 
         std::fs::write(root.join("f0.txt"), "after0\n").unwrap();
-        let turn_after = Snapshot::capture_ephemeral_stored(&root, &storage)
+        let turn_after = Snapshot::capture_ephemeral_stored(&root, &storage, &exclusions)
             .await
             .unwrap();
         let turn = FrozenTurn::freeze("turn-delta".into(), reloaded, turn_after, false, false)
@@ -3716,7 +4435,7 @@ mod tests {
         assert_eq!(turn.changes.summary.entries[0].path, "f0.txt");
 
         turn.validate_undo(&root).unwrap();
-        turn.restore(&root).unwrap();
+        turn.restore(&root).await.unwrap();
         assert_eq!(
             std::fs::read_to_string(root.join("f0.txt")).unwrap(),
             "turn-0\n"
@@ -3726,6 +4445,7 @@ mod tests {
     async fn undo_baseline_detects_same_size_mtime_preserving_edit() {
         let dir = tempfile::tempdir().unwrap();
         let state = dir.path().join("state");
+        std::fs::create_dir_all(&state).unwrap();
         let storage = snapshot_storage::prepare(&state.join("snapshots")).unwrap();
         let root = dir.path().join("project");
         std::fs::create_dir(&root).unwrap();
@@ -3739,8 +4459,11 @@ mod tests {
             .unwrap()
             .set_modified(old_mtime)
             .unwrap();
+        let exclusions = ManagedRecoveryExclusions::empty();
 
-        let task_baseline = Snapshot::capture_stored(&root, &storage).await.unwrap();
+        let task_baseline = Snapshot::capture_stored(&root, &storage, &exclusions)
+            .await
+            .unwrap();
 
         // In-place equal-length rewrite while explicitly restoring identical mtime.
         {
@@ -3754,18 +4477,19 @@ mod tests {
             f.sync_all().unwrap();
             f.set_modified(old_mtime).unwrap();
         }
-        let turn_before = Snapshot::capture_stored_with_base(&root, &storage, Some(&task_baseline))
-            .await
-            .unwrap();
+        let turn_before =
+            Snapshot::capture_stored_with_base(&root, &storage, Some(&task_baseline), &exclusions)
+                .await
+                .unwrap();
         std::fs::write(&file_path, "CCCC\n").unwrap();
-        let turn_after = Snapshot::capture_ephemeral_stored(&root, &storage)
+        let turn_after = Snapshot::capture_ephemeral_stored(&root, &storage, &exclusions)
             .await
             .unwrap();
         let turn = FrozenTurn::freeze("turn-mtime".into(), turn_before, turn_after, false, false)
             .await
             .unwrap();
         turn.validate_undo(&root).unwrap();
-        turn.restore(&root).unwrap();
+        turn.restore(&root).await.unwrap();
         assert_eq!(
             std::fs::read_to_string(&file_path).unwrap(),
             "BBBB\n",
@@ -3776,6 +4500,7 @@ mod tests {
     async fn single_file_patch_enforces_gitignore_and_excluded_snapshot_filters() {
         let dir = tempfile::tempdir().unwrap();
         let state = dir.path().join("state");
+        std::fs::create_dir_all(&state).unwrap();
         let storage = snapshot_storage::prepare(&state.join("snapshots")).unwrap();
         let root = dir.path().join("git-project");
         std::fs::create_dir(&root).unwrap();
@@ -3794,21 +4519,39 @@ mod tests {
                 "add gitignore",
             ],
         );
+        let exclusions = ManagedRecoveryExclusions::empty();
 
-        let baseline = Snapshot::capture_stored(&root, &storage).await.unwrap();
+        let baseline = Snapshot::capture_stored(&root, &storage, &exclusions)
+            .await
+            .unwrap();
         std::fs::write(root.join(".env"), "TOKEN=super-secret\n").unwrap();
         std::fs::write(root.join("ignored.secret"), "private\n").unwrap();
         std::fs::create_dir_all(root.join("dist")).unwrap();
         std::fs::write(root.join("dist/bundle.js"), "console.log(1)\n").unwrap();
         std::fs::write(root.join("dirty.txt"), "tracked edit\n").unwrap();
 
-        assert!(baseline.patch(&root, ".env").await.is_err());
-        assert!(baseline.patch(&root, "ignored.secret").await.is_err());
-        assert!(baseline.patch(&root, "dist/bundle.js").await.is_err());
-        assert!(baseline.patch(&root, ".git/HEAD").await.is_err());
+        assert!(baseline.patch(&root, ".env", &exclusions).await.is_err());
         assert!(
             baseline
-                .patch(&root, "dirty.txt")
+                .patch(&root, "ignored.secret", &exclusions)
+                .await
+                .is_err()
+        );
+        assert!(
+            baseline
+                .patch(&root, "dist/bundle.js", &exclusions)
+                .await
+                .is_err()
+        );
+        assert!(
+            baseline
+                .patch(&root, ".git/HEAD", &exclusions)
+                .await
+                .is_err()
+        );
+        assert!(
+            baseline
+                .patch(&root, "dirty.txt", &exclusions)
                 .await
                 .unwrap()
                 .0
@@ -3819,20 +4562,27 @@ mod tests {
         std::fs::create_dir_all(ordinary.join("node_modules")).unwrap();
         std::fs::create_dir_all(ordinary.join("target")).unwrap();
         std::fs::write(ordinary.join("main.txt"), "v1\n").unwrap();
-        let ord_base = Snapshot::capture_stored(&ordinary, &storage).await.unwrap();
+        let ord_base = Snapshot::capture_stored(&ordinary, &storage, &exclusions)
+            .await
+            .unwrap();
         std::fs::write(ordinary.join("node_modules/lib.js"), "secret\n").unwrap();
         std::fs::write(ordinary.join("target/bin.out"), "artifact\n").unwrap();
         std::fs::write(ordinary.join("main.txt"), "v2\n").unwrap();
         assert!(
             ord_base
-                .patch(&ordinary, "node_modules/lib.js")
+                .patch(&ordinary, "node_modules/lib.js", &exclusions)
                 .await
                 .is_err()
         );
-        assert!(ord_base.patch(&ordinary, "target/bin.out").await.is_err());
         assert!(
             ord_base
-                .patch(&ordinary, "main.txt")
+                .patch(&ordinary, "target/bin.out", &exclusions)
+                .await
+                .is_err()
+        );
+        assert!(
+            ord_base
+                .patch(&ordinary, "main.txt", &exclusions)
                 .await
                 .unwrap()
                 .0
@@ -4138,7 +4888,10 @@ mod tests {
         )
         .unwrap();
 
-        let base = Snapshot::capture_stored(repo, &storage).await.unwrap();
+        let exclusions = ManagedRecoveryExclusions::empty();
+        let base = Snapshot::capture_stored(repo, &storage, &exclusions)
+            .await
+            .unwrap();
 
         std::fs::write(&swapped_file, format!("{b_text}{mid_text}{a_text}")).unwrap();
         std::fs::write(&four_bdca_file, format!("{f_b}{f_d}{f_c}{f_a}")).unwrap();
@@ -4161,8 +4914,10 @@ mod tests {
         )
         .unwrap();
 
-        let summary = base.summary(repo).await.unwrap();
-        let after = Snapshot::capture_stored(repo, &storage).await.unwrap();
+        let summary = base.summary(repo, &exclusions).await.unwrap();
+        let after = Snapshot::capture_stored(repo, &storage, &exclusions)
+            .await
+            .unwrap();
         let frozen_summary = base
             .materialized()
             .unwrap()
@@ -4196,7 +4951,7 @@ mod tests {
                 assert_eq!(entry.added, Some(expected), "{name} added");
                 assert_eq!(entry.removed, Some(expected), "{name} removed");
             }
-            let (patch, truncated) = base.patch(repo, name).await.unwrap();
+            let (patch, truncated) = base.patch(repo, name, &exclusions).await.unwrap();
             assert!(!truncated, "{name} patch should fit preview budget");
             let patch_added = patch
                 .lines()

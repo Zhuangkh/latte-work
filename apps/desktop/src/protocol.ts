@@ -8,6 +8,7 @@ export type JsonValue =
   | { [key in string]?: JsonValue }
   | null;
 export type Project = { id: string; name: string; path: string };
+export type PathSyntax = "posix" | "windows";
 export type TerminalInfo = {
   id: string;
   project_id: string;
@@ -477,6 +478,10 @@ export type TurnChanges = {
   interrupted: boolean;
   background_pending: boolean;
   undo: TurnUndoStatus;
+  /**
+   * Why these stored snapshots cannot be restored on this host; absent on older servers.
+   */
+  undo_unavailable?: string;
 };
 export type SourceKind = "file" | "directory" | "tool" | "connector";
 export type TaskSource = {
@@ -1181,6 +1186,10 @@ export type Response =
       version: number;
       server_id: string;
       composer_predictions: boolean;
+      /**
+       * Absent on older hosts; clients must not infer it from their own OS.
+       */
+      path_syntax?: PathSyntax;
       agents: Array<AgentInfo>;
       permission_settings: boolean;
       custom_agent_environment: boolean;
@@ -1197,6 +1206,8 @@ export type Response =
       multiplexed_rpc: boolean;
       long_poll: boolean;
       event_stream: boolean;
+      terminal: boolean;
+      undo: boolean;
     }
   | { kind: "projects"; projects: Array<Project> }
   | { kind: "project"; project: Project }
@@ -1264,6 +1275,10 @@ export type Response =
   | {
       kind: "directories";
       path: string;
+      /**
+       * Native basename (or root label), absent on older hosts.
+       */
+      name?: string;
       parent: string | null;
       entries: Array<FileEntry>;
       truncated: boolean;

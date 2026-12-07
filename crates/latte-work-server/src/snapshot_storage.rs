@@ -11,6 +11,7 @@ use std::{
         atomic::{AtomicBool, Ordering},
     },
 };
+#[cfg(any(unix, test))]
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncSeek, AsyncSeekExt, AsyncWriteExt};
 
 struct StartupGcGuard {
@@ -90,7 +91,9 @@ impl Object {
         let path = self.root.join(&self.key);
         let metadata = path.symlink_metadata().context("快照对象缺失")?;
         ensure!(
-            metadata.is_file() && !metadata.file_type().is_symlink() && metadata.len() == self.size,
+            metadata.is_file()
+                && !latte_work_platform::fs::is_link(&metadata)
+                && metadata.len() == self.size,
             "快照对象已改变"
         );
         Ok(path)
@@ -120,14 +123,19 @@ impl Object {
     }
 }
 struct CheckedReader {
+    _directory: latte_work_platform::fs::PrivateDir,
     input: BufReader<std::fs::File>,
     digest: Sha256,
     expected: String,
 }
 impl CheckedReader {
     fn new(object: &Object) -> Result<Self> {
+        let directory = latte_work_platform::fs::PrivateDir::prepare(&object.root)?;
+        let file = latte_work_platform::fs::open_regular_file(&object.path()?)?;
+        directory.protect_file(object.key())?;
         Ok(Self {
-            input: BufReader::new(std::fs::File::open(object.path()?)?),
+            _directory: directory,
+            input: BufReader::new(file),
             digest: Sha256::new(),
             expected: object.key.clone(),
         })
@@ -190,7 +198,10 @@ pub fn existing_object(root: &Path, key: &str, size: u64) -> Option<Object> {
 }
 
 pub fn sync_dir(root: &Path) -> Result<()> {
+    #[cfg(unix)]
     std::fs::File::open(root)?.sync_all()?;
+    #[cfg(not(unix))]
+    let _ = root;
     Ok(())
 }
 
@@ -244,17 +255,50 @@ fn publish(temp: tempfile::NamedTempFile, root: &Path, key: String, size: u64) -
     Ok(publish_inner(temp, root, key, size, true)?.0)
 }
 pub fn prepare(root: &Path) -> Result<PathBuf> {
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::create_dir_all(root)?;
-    ensure!(
-        !root.symlink_metadata()?.file_type().is_symlink(),
-        "快照目录不能是符号链接"
-    );
-    std::fs::set_permissions(root, std::fs::Permissions::from_mode(0o700))?;
-    Ok(root.canonicalize()?)
+    Ok(latte_work_platform::fs::PrivateDir::prepare(root)?
+        .path()
+        .to_owned())
+}
+/// Stream source files into immutable storage without retaining their contents in memory.
+#[cfg(windows)]
+pub fn capture_reader(storage: Option<&Path>, mut source: impl Read) -> Result<Contents> {
+    let mut chunk = [0; 64 * 1024];
+    if let Some(root) = storage {
+        let directory = latte_work_platform::fs::PrivateDir::prepare(root)?;
+        let mut temp = directory.tempfile(".snapshot-", "")?;
+        let mut writer = HashedWriter {
+            output: BufWriter::new(temp.as_file_mut()),
+            digest: Sha256::new(),
+            size: 0,
+        };
+        loop {
+            let count = source.read(&mut chunk)?;
+            if count == 0 {
+                break;
+            }
+            writer.write_all(&chunk[..count])?;
+        }
+        writer.flush()?;
+        let key = format!("{:x}", writer.digest.clone().finalize());
+        let size = writer.size;
+        drop(writer);
+        Ok(Contents::Object(publish(temp, root, key, size)?))
+    } else {
+        let mut bytes = Vec::new();
+        loop {
+            let count = source.read(&mut chunk)?;
+            if count == 0 {
+                break;
+            }
+            bytes.try_reserve(count).context("无法分配文件快照内存")?;
+            bytes.extend_from_slice(&chunk[..count]);
+        }
+        Ok(Contents::Legacy(bytes))
+    }
 }
 pub fn save_json(root: &Path, value: &impl Serialize) -> Result<Object> {
-    let mut temp = tempfile::NamedTempFile::new_in(root)?;
+    let directory = latte_work_platform::fs::PrivateDir::prepare(root)?;
+    let mut temp = directory.tempfile(".snapshot-", "")?;
     let mut writer = HashedWriter {
         output: BufWriter::new(temp.as_file_mut()),
         digest: Sha256::new(),
@@ -273,7 +317,8 @@ pub fn save_bytes_batched(root: &Path, bytes: &[u8]) -> Result<(Object, bool)> {
     if let Some(existing) = existing_object(root, &key, size) {
         return Ok((existing, false));
     }
-    let mut temp = tempfile::NamedTempFile::new_in(root)?;
+    let directory = latte_work_platform::fs::PrivateDir::prepare(root)?;
+    let mut temp = directory.tempfile(".snapshot-", "")?;
     temp.as_file_mut().write_all(bytes)?;
     temp.as_file_mut().flush()?;
     publish_inner(temp, root, key, size, false)
@@ -291,6 +336,7 @@ pub fn save_bytes(root: &Path, bytes: &[u8]) -> Result<Object> {
 /// Files <= 256 KiB deduplicate in memory in a single read pass. Larger files
 /// hash read-only first and check `existing_object` before touching disk, so
 /// unmodified >256 KiB files never allocate or write a temporary snapshot file.
+#[cfg(any(unix, test))]
 pub async fn save_seekable_file_batched(
     root: &Path,
     mut source: impl AsyncRead + AsyncSeek + Unpin,
@@ -328,7 +374,8 @@ pub async fn save_seekable_file_batched(
             if let Some(existing) = existing_object(&root_owned, &key, size) {
                 return Ok((existing, false));
             }
-            let mut temp = tempfile::NamedTempFile::new_in(&root_owned)?;
+            let directory = latte_work_platform::fs::PrivateDir::prepare(&root_owned)?;
+            let mut temp = directory.tempfile(".snapshot-", "")?;
             temp.as_file_mut().write_all(&buf)?;
             temp.as_file_mut().flush()?;
             publish_inner(temp, &root_owned, key, size, false)
@@ -351,7 +398,8 @@ pub async fn save_seekable_file_batched(
     let root_create = root_owned.clone();
     let created = tokio::task::spawn_blocking(
         move || -> Result<(tempfile::NamedTempFile, std::fs::File)> {
-            let temp = tempfile::NamedTempFile::new_in(&root_create)?;
+            let directory = latte_work_platform::fs::PrivateDir::prepare(&root_create)?;
+            let temp = directory.tempfile(".snapshot-", "")?;
             let reopened = temp.reopen()?;
             Ok((temp, reopened))
         },
@@ -433,7 +481,8 @@ pub async fn save_file_batched(
             if let Some(existing) = existing_object(&root_owned, &key, size) {
                 return Ok((existing, false));
             }
-            let mut temp = tempfile::NamedTempFile::new_in(&root_owned)?;
+            let directory = latte_work_platform::fs::PrivateDir::prepare(&root_owned)?;
+            let mut temp = directory.tempfile(".snapshot-", "")?;
             temp.as_file_mut().write_all(&buf)?;
             temp.as_file_mut().flush()?;
             publish_inner(temp, &root_owned, key, size, false)
@@ -558,8 +607,11 @@ impl Contents {
             Self::Object(o) => o.copy_to(path),
         }
     }
+    #[cfg(unix)]
     pub fn matches(&self, path: &Path) -> Result<bool> {
-        let mut input = std::fs::File::open(path)?;
+        self.matches_reader(std::fs::File::open(path)?)
+    }
+    pub fn matches_reader(&self, mut input: impl Read) -> Result<bool> {
         let mut digest = Sha256::new();
         let mut chunk = [0; 16 * 1024];
         let mut count = 0;
@@ -590,12 +642,12 @@ impl Contents {
             }
         }
     }
-    pub fn write_to_file(&self, file: &mut std::fs::File) -> Result<()> {
+    pub fn write_to_file(&self, mut file: impl Write) -> Result<()> {
         match self {
             Self::Legacy(bytes) => file.write_all(bytes)?,
             Self::Object(o) => {
                 let mut input = CheckedReader::new(o)?;
-                std::io::copy(&mut input, file)?;
+                std::io::copy(&mut input, &mut file)?;
                 input.finish()?;
             }
         }
@@ -633,7 +685,7 @@ mod tests {
     #[tokio::test]
     async fn corrupted_disk_objects_are_never_used_for_restoration() {
         let directory = tempfile::tempdir().unwrap();
-        let root = prepare(directory.path()).unwrap();
+        let root = prepare(&directory.path().join("objects")).unwrap();
         let object = save_file(&root, tokio::io::repeat(42).take(1024 * 1024))
             .await
             .unwrap();
@@ -644,6 +696,7 @@ mod tests {
     }
     #[tokio::test]
     async fn unmodified_large_file_deduplicates_without_creating_tempfiles() {
+        #[cfg(unix)]
         use std::os::unix::fs::PermissionsExt;
         let directory = tempfile::tempdir().unwrap();
         let root = prepare(&directory.path().join("snapshots")).unwrap();
@@ -658,18 +711,24 @@ mod tests {
         assert!(inserted_first);
         assert_eq!(first.size, payload.len() as u64);
 
-        // Make the snapshot directory read-only so any tempfile creation fails with EACCES.
-        let mut perms = std::fs::metadata(&root).unwrap().permissions();
-        perms.set_mode(0o500);
-        std::fs::set_permissions(&root, perms).unwrap();
+        // On Unix, make the snapshot directory read-only so any tempfile creation fails with EACCES.
+        #[cfg(unix)]
+        {
+            let mut perms = std::fs::metadata(&root).unwrap().permissions();
+            perms.set_mode(0o500);
+            std::fs::set_permissions(&root, perms).unwrap();
+        }
 
         let result =
             save_seekable_file_batched(&root, tokio::fs::File::open(&src_path).await.unwrap())
                 .await;
 
-        let mut restore = std::fs::metadata(&root).unwrap().permissions();
-        restore.set_mode(0o700);
-        std::fs::set_permissions(&root, restore).unwrap();
+        #[cfg(unix)]
+        {
+            let mut restore = std::fs::metadata(&root).unwrap().permissions();
+            restore.set_mode(0o700);
+            std::fs::set_permissions(&root, restore).unwrap();
+        }
 
         let (second, inserted_second) = result
             .expect("deduplicating an existing >256 KiB file must not create or write tempfiles");

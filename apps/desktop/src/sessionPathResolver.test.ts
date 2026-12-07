@@ -975,3 +975,19 @@ describe("sessionPathResolver", () => {
     ).toEqual({ kind: "projectPath", path: "README.md" });
   });
 });
+
+it("resolves drive-letter paths against a Windows project without crossing drive boundaries", async () => {
+  const { resolveDirectoryAgainst } = await import("./sessionPathResolver");
+  const root = { kind: "project", dir: "" } as const;
+  expect(
+    resolveDirectoryAgainst(root, "c:\\WORK\\app\\src", "C:/work/app"),
+  ).toEqual({ kind: "project", dir: "src" });
+  expect(resolveDirectoryAgainst(root, "lib\\..\\src", "C:/work/app")).toEqual({
+    kind: "project",
+    dir: "src",
+  });
+  expect(resolveDirectoryAgainst(root, "D:/src", "C:/work/app")).toEqual({
+    kind: "external",
+    dir: "D:/src",
+  });
+});

@@ -86,7 +86,7 @@ const SEARCH_DIR_TOOLS = new Set([
 
 const EXTENSION_RE = /\.[A-Za-z][A-Za-z0-9]{0,15}$/;
 const PATH_TOKEN_RE =
-  /(?:^|[\s"'`([<])((?:\/|\.\.?\/|[A-Za-z0-9_.-]+\/)[^\s"'`()[\]{}<>*?|$;&\\]+)/g;
+  /(?:^|[\s"'`([<])((?:[A-Za-z]:\/|\/|\.\.?\/|[A-Za-z0-9_.-]+\/)[^\s"'`()[\]{}<>*?|$;&\\]+)/g;
 const TRAILING_LINE_COL_RE = /(?:#L\d+(?:-L?\d+)?|:\d+(?:-\d+)?(?::\d+)?)$/;
 
 export function writeBoundedMap<K, V>(
@@ -104,8 +104,21 @@ export function writeBoundedMap<K, V>(
   }
 }
 
+const driveRoot = /^[A-Za-z]:[\\/]/;
+function stripDriveNamespace(path: string): string {
+  return path.startsWith("\\\\?\\") && driveRoot.test(path.slice(4))
+    ? path.slice(4)
+    : path;
+}
+
+function absolutePath(path: string) {
+  return path.startsWith("/") || driveRoot.test(stripDriveNamespace(path));
+}
+
 export function normalizeAbsolutePosix(raw: string): string {
-  const parts = raw.split("/");
+  raw = stripDriveNamespace(raw);
+  const drive = driveRoot.test(raw) ? raw.slice(0, 2) : "";
+  const parts = (drive ? raw.slice(2).replaceAll("\\", "/") : raw).split("/");
   const stack: string[] = [];
   for (const part of parts) {
     if (!part || part === ".") continue;
@@ -115,7 +128,7 @@ export function normalizeAbsolutePosix(raw: string): string {
       stack.push(part);
     }
   }
-  return `/${stack.join("/")}`;
+  return `${drive}/${stack.join("/")}`;
 }
 
 function normalizeRelativePosix(raw: string): string | null {
@@ -134,7 +147,7 @@ function normalizeRelativePosix(raw: string): string | null {
 }
 
 function normalizeProjectRoot(projectRoot?: string): string | undefined {
-  if (!projectRoot || !projectRoot.startsWith("/")) return undefined;
+  if (!projectRoot || !absolutePath(projectRoot)) return undefined;
   return normalizeAbsolutePosix(projectRoot);
 }
 
@@ -145,9 +158,11 @@ export function classifyAbsoluteDirectory(
   const abs = normalizeAbsolutePosix(rawAbsPath);
   const root = normalizeProjectRoot(projectRoot);
   if (!root) return { kind: "external", dir: abs };
-  if (abs === root) return { kind: "project", dir: "" };
-  const prefix = root === "/" ? "/" : `${root}/`;
-  if (abs.startsWith(prefix)) {
+  const compare = (value: string) =>
+    driveRoot.test(root) ? value.toLowerCase() : value;
+  if (compare(abs) === compare(root)) return { kind: "project", dir: "" };
+  const prefix = root.endsWith("/") ? root : `${root}/`;
+  if (compare(abs).startsWith(compare(prefix))) {
     return { kind: "project", dir: abs.slice(prefix.length) };
   }
   return { kind: "external", dir: abs };
@@ -166,7 +181,14 @@ export function resolveDirectoryAgainst(
   rawTarget: string,
   projectRoot?: string,
 ): DirectoryCandidate | null {
-  const trimmed = rawTarget.replace(/^[\r\n]+|[\r\n]+$/g, "");
+  rawTarget = stripDriveNamespace(rawTarget);
+  const windows =
+    driveRoot.test(stripDriveNamespace(projectRoot ?? "")) ||
+    driveRoot.test(stripDriveNamespace(base.dir)) ||
+    driveRoot.test(rawTarget);
+  const trimmed = (
+    windows ? rawTarget.replaceAll("\\", "/") : rawTarget
+  ).replace(/^[\r\n]+|[\r\n]+$/g, "");
   if (
     !trimmed ||
     trimmed.length > MAX_PATH_LEN ||
@@ -176,7 +198,7 @@ export function resolveDirectoryAgainst(
   ) {
     return null;
   }
-  if (trimmed.startsWith("/")) {
+  if (absolutePath(trimmed)) {
     return classifyAbsoluteDirectory(projectRoot, trimmed);
   }
   const root = normalizeProjectRoot(projectRoot);
@@ -727,7 +749,7 @@ export function extractShellCdOutcome(
       if (
         !alreadyMovedInThisCommand &&
         !hasExplicitToolCwd &&
-        !target.startsWith("/") &&
+        !absolutePath(target) &&
         !isProjectRootDir(currentBase)
       ) {
         const fromRoot = resolveDirectoryAgainst(
@@ -794,16 +816,23 @@ function extractObservedPathsFromText(
       : rawText;
   const results: NormalizedItemPath[] = [];
   const re = new RegExp(PATH_TOKEN_RE.source, "g");
-  for (const match of sample.matchAll(re)) {
+  const paths = driveRoot.test(stripDriveNamespace(projectRoot ?? ""))
+    ? sample.replaceAll("\\", "/")
+    : sample;
+  for (const match of paths.matchAll(re)) {
     let token = match[1];
     if (!token) continue;
     token = token.replace(/[.,;:!?)]+$/, "");
     const stripped = token.replace(TRAILING_LINE_COL_RE, "");
-    if (!stripped || /^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(stripped)) continue;
+    if (
+      !stripped ||
+      (!driveRoot.test(stripped) && /^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(stripped))
+    )
+      continue;
     const isDir = stripped.endsWith("/");
     const last = stripped.split("/").filter(Boolean).at(-1) ?? "";
     if (!isDir && !EXTENSION_RE.test(last) && !last.startsWith(".")) continue;
-    if (stripped.startsWith("/")) {
+    if (absolutePath(stripped)) {
       if (!projectRoot) continue;
       const item = resolveItemAgainst(base, stripped, projectRoot);
       if (item && item.kind === "projectPath" && item.path) {
@@ -1117,7 +1146,7 @@ export function buildSessionPathIndex(
       const recordResolvedFile = (raw: string) => {
         const item = resolveItemAgainst(activeBase, raw, root);
         if (item) recordTouch(turn, item);
-        if (!raw.startsWith("/") && !isProjectRootDir(activeBase)) {
+        if (!absolutePath(raw) && !isProjectRootDir(activeBase)) {
           const fromRoot = resolveItemAgainst(
             { kind: "project", dir: "" },
             raw,

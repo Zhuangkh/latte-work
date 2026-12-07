@@ -99,6 +99,29 @@ it("switches into an in-pane subview for adding and editing SSH hosts without ne
   );
 });
 
+it.each(["", String.raw`C:\Tools & utilities\latte-continue-server.exe`])(
+  "saves the Windows executable path %j",
+  async (binary) => {
+    const state = makeState();
+    render(<SSHSettings state={state} onBusy={() => {}} />);
+    fireEvent.click(screen.getByRole("button", { name: "编辑" }));
+    fireEvent.click(screen.getByRole("combobox", { name: "远程操作系统" }));
+    fireEvent.click(screen.getByRole("option", { name: "Windows" }));
+    const field = screen.getByLabelText(
+      "远程 Server 路径（可选）",
+    ) as HTMLInputElement;
+    expect(field.required).toBe(false);
+    fireEvent.change(field, { target: { value: binary } });
+    fireEvent.click(screen.getByRole("button", { name: "保存并连接" }));
+    await waitFor(() =>
+      expect(state.saveSshHost).toHaveBeenCalledWith(
+        expect.objectContaining({ platform: "windows", server_path: binary }),
+        undefined,
+      ),
+    );
+  },
+);
+
 it("confirms SSH host removal inline without window.confirm", async () => {
   const state = makeState();
   render(<SSHSettings state={state} onBusy={() => {}} />);

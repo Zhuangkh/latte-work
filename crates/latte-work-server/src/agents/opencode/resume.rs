@@ -81,21 +81,16 @@ async fn export(
     id: &str,
     config: &LaunchConfig,
 ) -> Result<Option<Value>> {
-    let process = crate::agent_environment::command(binary)
+    let mut command =
+        crate::agent_environment::configured_command(binary, Some(project), &config.environment);
+    command
         .envs(&config.environment.0)
         .current_dir(project)
         .args(["session", "export", "--standalone", id])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .kill_on_drop(true)
-        .process_group(0)
-        .spawn()?;
-    let pid = process.id().context("OpenCode 探测进程 PID 缺失")? as i32;
-    let mut group = Group {
-        child: process,
-        pid,
-    };
+        .stderr(Stdio::null());
+    let mut group = Group::spawn(&mut command)?;
     let stdout = group.child.stdout.take().context("OpenCode 探测输出缺失")?;
     let Ok(bytes) = bounded(stdout).await else {
         // An oversized export is dropped; kill_on_drop reaps the group.
@@ -135,11 +130,29 @@ async fn bounded(stdout: impl AsyncRead + Unpin) -> Result<Vec<u8>> {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
+    use std::os::unix::fs::symlink as test_symlink;
+    #[cfg(windows)]
+    fn test_symlink(
+        src: impl AsRef<std::path::Path>,
+        dst: impl AsRef<std::path::Path>,
+    ) -> std::io::Result<()> {
+        if src.as_ref().is_dir() {
+            std::os::windows::fs::symlink_dir(src, dst)
+        } else {
+            std::os::windows::fs::symlink_file(src, dst)
+        }
+    }
+
     use super::*;
 
     fn fixture_binary() -> String {
         std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("tests/fixtures/opencode.py")
+            .join(if cfg!(windows) {
+                "src/agents/opencode/fixtures/agent.ps1"
+            } else {
+                "tests/fixtures/opencode.py"
+            })
             .to_string_lossy()
             .into_owned()
     }
@@ -232,7 +245,7 @@ mod tests {
         // or foreign directory, `ses_former` falls back to `new_root` while genuine
         // `ses_worktree` stays in its worktree.
         std::fs::remove_dir_all(&old_root).unwrap();
-        std::os::unix::fs::symlink(&recorded, &old_root).unwrap();
+        test_symlink(&recorded, &old_root).unwrap();
         assert_eq!(
             lookup_with_former(&new_root, &former, "ses_former")
                 .await
