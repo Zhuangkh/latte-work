@@ -9,6 +9,7 @@ import {
   formatElapsed,
 } from "./TurnTranscript";
 import { MessageContent } from "./MessageContent";
+import { buildSessionPathIndex } from "./sessionPathResolver";
 import { UserMessage } from "./UserMessage";
 import { copyText } from "./clipboard";
 vi.mock("./clipboard", () => ({
@@ -116,39 +117,56 @@ it("keeps and copies the complete terminal reply across metadata instead of only
   await screen.findByRole("button", { name: "已复制" });
   expect(copyText).toHaveBeenCalledWith("完整报告与发现\n\n交付补充说明");
 });
-it("collapses all interim prose and tools into one process across background continuations", () => {
-  const rows = events(
-    user("review"),
-    text("准备分派检查"),
-    tool,
-    result,
-    text("后台检查仍在进行"),
-    state("completed"),
-    state("running"),
-    { ...tool, id: "next" },
-    { ...result, id: "next" },
-    text("最终评审结论"),
-    state("completed"),
+it("keeps completed replies visible across autonomous follow-up runs instead of folding them into tools", () => {
+  const rows: Event[] = [
+    { seq: 0, session_id: "s", at: 1_000, event: user("review") },
+    { seq: 1, session_id: "s", at: 2_000, event: text("准备分派检查") },
+    { seq: 2, session_id: "s", at: 3_000, event: tool },
+    { seq: 3, session_id: "s", at: 4_000, event: result },
+    { seq: 4, session_id: "s", at: 5_000, event: text("首轮完整结论") },
+    { seq: 5, session_id: "s", at: 6_000, event: state("completed") },
+    { seq: 6, session_id: "s", at: 600_000, event: state("running") },
+    { seq: 7, session_id: "s", at: 601_000, event: { ...tool, id: "next" } },
+    { seq: 8, session_id: "s", at: 602_000, event: { ...result, id: "next" } },
+    { seq: 9, session_id: "s", at: 605_000, event: text("定时任务进度汇报") },
+    { seq: 10, session_id: "s", at: 610_000, event: state("completed") },
+    { seq: 11, session_id: "s", at: 900_000, event: state("running") },
+    { seq: 12, session_id: "s", at: 901_000, event: { ...tool, id: "bg" } },
+    { seq: 13, session_id: "s", at: 902_000, event: { ...result, id: "bg" } },
+    { seq: 14, session_id: "s", at: 905_000, event: text("后台实验结果") },
+    { seq: 15, session_id: "s", at: 906_000, event: state("completed") },
+  ];
+  const turns = turnTranscript(rows);
+  expect(turns).toHaveLength(3);
+  expect(turns.map((turn) => turn.key)).toEqual(
+    buildSessionPathIndex(rows, "/repo").turnOrder,
   );
+  expect(turns[0].finalText).toBe("首轮完整结论");
+  expect(turns[0].durationCompact).toBe("5s");
+  expect(turns[1].user).toBeUndefined();
+  expect(turns[1].finalText).toBe("定时任务进度汇报");
+  expect(turns[1].durationCompact).toBe("10s");
+  expect(turns[2].user).toBeUndefined();
+  expect(turns[2].finalText).toBe("后台实验结果");
+  expect(turns[2].durationCompact).toBe("6s");
+
   const view = render(
     <TurnTranscript events={rows}>
       {(item) => <p>{item.type === "assistant" ? item.text : "工具记录"}</p>}
     </TurnTranscript>,
   );
   const details = view.container.querySelectorAll("details");
-  expect(details).toHaveLength(1);
-  expect(details[0].open).toBe(false);
+  expect(details).toHaveLength(3);
+  expect([...details].every((d) => !d.open)).toBe(true);
   expect(screen.queryByText("准备分派检查")).toBeNull();
-  expect(screen.queryByText("后台检查仍在进行")).toBeNull();
-  expect(screen.getByText("最终评审结论").closest("details")).toBeNull();
+  expect(screen.getByText("首轮完整结论").closest("details")).toBeNull();
+  expect(screen.getByText("定时任务进度汇报").closest("details")).toBeNull();
+  expect(screen.getByText("后台实验结果").closest("details")).toBeNull();
   details[0].open = true;
   fireEvent(details[0], new window.Event("toggle"));
   expect(screen.getByText("准备分派检查").closest("details")).toBe(details[0]);
-  expect(screen.getByText("后台检查仍在进行").closest("details")).toBe(
-    details[0],
-  );
 });
-it("restores manual expansion after a background continuation temporarily returns to running", () => {
+it("preserves an earlier turn's expansion and reply while a later autonomous run executes and completes", () => {
   const initial = events(
     user("q"),
     text("progress"),
@@ -173,8 +191,11 @@ it("restores manual expansion after a background continuation temporarily return
     text("new final"),
   ).map((event, i) => ({ ...event, seq: initial.length + i }));
   view.rerender(content([...initial, ...extra]));
-  expect(view.container.querySelector("details")).toBeNull();
-  expect(screen.getByText("progress")).toBeTruthy();
+  expect(view.container.querySelectorAll("details")).toHaveLength(1);
+  expect(first.isConnected && first.open).toBe(true);
+  expect(screen.getByText("progress").closest("details")).toBe(first);
+  expect(screen.getByText("done").closest("details")).toBeNull();
+  expect(screen.getByText("new final").closest("details")).toBeNull();
   view.rerender(
     content([
       ...initial,
@@ -182,10 +203,52 @@ it("restores manual expansion after a background continuation temporarily return
       { ...initial.at(-1)!, seq: initial.length + extra.length },
     ]),
   );
-  const restored = view.container.querySelector("details")!;
-  expect(restored.open).toBe(true);
-  expect(screen.getByText("progress").closest("details")).toBe(restored);
+  const parts = view.container.querySelectorAll("details");
+  expect(parts).toHaveLength(2);
+  expect(parts[0]).toBe(first);
+  expect(parts[0].open).toBe(true);
+  expect(parts[1].open).toBe(false);
+  expect(screen.getByText("done").closest("details")).toBeNull();
   expect(screen.getByText("new final").closest("details")).toBeNull();
+});
+it("preserves a stopped turn when an autonomous run starts afterward and invalidates cache on history prepend", () => {
+  const autonomousRun = events(
+    state("running"),
+    { ...tool, id: "cron" },
+    { ...result, id: "cron" },
+    text("cron update"),
+    state("completed"),
+  ).map((event, i) => ({ ...event, seq: 10 + i, at: 10_000 + i * 1_000 }));
+  const laterTurn = events(
+    user("later"),
+    text("later reply"),
+    state("completed"),
+  ).map((event, i) => ({ ...event, seq: 20 + i, at: 20_000 + i * 1_000 }));
+  // Leading page without a preceding settled turn does not fold (partial-page guard).
+  // Including `laterTurn` makes `autonomousRun` historical so `settledTurnCache` stores `autonomous: false`.
+  const initialTurns = turnTranscript([...autonomousRun, ...laterTurn]);
+  expect(initialTurns).toHaveLength(2);
+  expect(initialTurns[0].process).toEqual([]);
+
+  const earlierStopped = events(
+    user("stop me"),
+    text("partial answer"),
+    state("stopped"),
+  );
+  const turns = turnTranscript([
+    ...earlierStopped,
+    ...autonomousRun,
+    ...laterTurn,
+  ]);
+  expect(turns).toHaveLength(3);
+  expect(turns[0].stopped).toBe(true);
+  expect(turns[0].visible).toContainEqual(
+    expect.objectContaining({ type: "assistant", text: "partial answer" }),
+  );
+  expect(turns[1].user).toBeUndefined();
+  expect(turns[1].finalText).toBe("cron update");
+  expect(turns[1].process).toMatchObject([{ type: "tool", id: "cron" }]);
+  expect(turns[2].finalText).toBe("later reply");
 });
 it.each(["running", "completed", "failed", "stopped"] as Status[])(
   "keeps confirmed Skill loads visible outside folded process in %s turns",

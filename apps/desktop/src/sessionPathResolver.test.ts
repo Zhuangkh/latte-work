@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { referencePrompt } from "./referenceMessage";
-import type { Event, EventKind } from "./protocol";
+import type { Event, EventKind, TurnChanges } from "./protocol";
 import {
   buildSessionPathIndex,
   createSessionPathIndexReader,
@@ -973,5 +973,310 @@ describe("sessionPathResolver", () => {
         "side:6",
       ),
     ).toEqual({ kind: "projectPath", path: "README.md" });
+  });
+
+  it("aligns autonomous turn keys with TurnTranscript so later directory changes do not hijack earlier report links", async () => {
+    const probeDir = mockFilesystem({
+      "": { "README.md": "file", site: "dir" },
+      site: { "README.md": "file" },
+    });
+    const reader = createSessionPathIndexReader();
+
+    const turn0 = makeEvents(
+      "s1",
+      { kind: "user", request_id: "r1", text: "开始监控" },
+      { kind: "text", text: "已开启定时汇报" },
+      { kind: "state", status: "completed", message: null },
+    );
+    const afterTurn0 = reader(turn0, "/repo");
+
+    // Autonomous run starts at `state("running")` (seq 4), reads root README.md, and completes.
+    const autonomousStart: Event[] = [
+      ...turn0,
+      {
+        seq: 4,
+        session_id: "s1",
+        at: 10_000,
+        event: { kind: "state", status: "running", message: null },
+      },
+    ];
+    const afterAutoStart = reader(autonomousStart, "/repo");
+    expect(afterAutoStart).not.toBe(afterTurn0);
+    expect(afterAutoStart.turns.has("s1:4")).toBe(true);
+
+    const allEvents: Event[] = [
+      ...autonomousStart,
+      {
+        seq: 5,
+        session_id: "s1",
+        at: 11_000,
+        event: {
+          kind: "tool",
+          id: "t-auto-read",
+          name: "Read",
+          input: { file_path: "README.md" },
+        },
+      },
+      {
+        seq: 6,
+        session_id: "s1",
+        at: 12_000,
+        event: {
+          kind: "tool_result",
+          id: "t-auto-read",
+          content: "# Root README",
+          is_error: false,
+        },
+      },
+      {
+        seq: 7,
+        session_id: "s1",
+        at: 13_000,
+        event: { kind: "text", text: "进度汇报见 `README.md`" },
+      },
+      {
+        seq: 8,
+        session_id: "s1",
+        at: 14_000,
+        event: { kind: "state", status: "completed", message: null },
+      },
+      {
+        seq: 9,
+        session_id: "s1",
+        at: 20_000,
+        event: { kind: "user", request_id: "r2", text: "切到 site 看下" },
+      },
+      {
+        seq: 10,
+        session_id: "s1",
+        at: 21_000,
+        event: {
+          kind: "tool",
+          id: "t-cd-site",
+          name: "Bash",
+          input: { command: "cd site && ls" },
+        },
+      },
+      {
+        seq: 11,
+        session_id: "s1",
+        at: 22_000,
+        event: {
+          kind: "tool_result",
+          id: "t-cd-site",
+          content: "README.md",
+          is_error: false,
+        },
+      },
+      {
+        seq: 12,
+        session_id: "s1",
+        at: 23_000,
+        event: { kind: "text", text: "见 `README.md`" },
+      },
+      {
+        seq: 13,
+        session_id: "s1",
+        at: 24_000,
+        event: { kind: "state", status: "completed", message: null },
+      },
+    ];
+
+    const index = reader(allEvents, "/repo");
+    expect(index.turnOrder).toEqual(["s1:1", "s1:4", "s1:9"]);
+    expect(index.turns.has("s1:4")).toBe(true);
+    const resolver = createSessionPathResolver({ index, probeDir });
+
+    expect(
+      resolver.resolveSync({ kind: "projectPath", path: "README.md" }, "s1:4"),
+    ).toEqual({ kind: "projectPath", path: "README.md" });
+    expect(
+      await resolver.resolve(
+        { kind: "projectPath", path: "README.md" },
+        "s1:4",
+      ),
+    ).toEqual({ kind: "projectPath", path: "README.md" });
+    expect(
+      await resolver.resolve(
+        { kind: "projectPath", path: "README.md" },
+        "s1:9",
+      ),
+    ).toEqual({ kind: "projectPath", path: "site/README.md" });
+  });
+
+  it("does not attribute a cross-turn undo turn_changes snapshot to a later autonomous report", async () => {
+    const probeDir = mockFilesystem({
+      "": { site: "dir", docs: "dir" },
+      site: { "index.md": "file" },
+      docs: { "index.md": "file" },
+    });
+    const turn0Changes: TurnChanges = {
+      request_id: "r1",
+      summary: {
+        entries: [
+          {
+            path: "site/index.md",
+            status: "M",
+            added: 2,
+            removed: 1,
+          },
+        ],
+        added: 2,
+        removed: 1,
+        binary_files: 0,
+        truncated: false,
+        unavailable: null,
+        baseline_at: 1_000,
+      },
+      interrupted: false,
+      background_pending: false,
+      undo: "ready",
+    };
+    const beforeUndo: Event[] = [
+      {
+        seq: 1,
+        session_id: "s1",
+        at: 1_000,
+        event: { kind: "user", request_id: "r1", text: "修改 site/index.md" },
+      },
+      {
+        seq: 2,
+        session_id: "s1",
+        at: 2_000,
+        event: { kind: "text", text: "已修改 `index.md`" },
+      },
+      {
+        seq: 3,
+        session_id: "s1",
+        at: 3_000,
+        event: { kind: "turn_changes", changes: turn0Changes },
+      },
+      {
+        seq: 4,
+        session_id: "s1",
+        at: 4_000,
+        event: { kind: "state", status: "completed", message: null },
+      },
+      {
+        seq: 5,
+        session_id: "s1",
+        at: 10_000,
+        event: { kind: "state", status: "running", message: null },
+      },
+      {
+        seq: 6,
+        session_id: "s1",
+        at: 11_000,
+        event: {
+          kind: "tool",
+          id: "t-docs-read",
+          name: "Read",
+          input: { file_path: "docs/index.md" },
+        },
+      },
+      {
+        seq: 7,
+        session_id: "s1",
+        at: 12_000,
+        event: {
+          kind: "tool_result",
+          id: "t-docs-read",
+          content: "# Docs Index",
+          is_error: false,
+        },
+      },
+      {
+        seq: 8,
+        session_id: "s1",
+        at: 13_000,
+        event: { kind: "text", text: "自动报告见 `index.md`" },
+      },
+      {
+        seq: 9,
+        session_id: "s1",
+        at: 14_000,
+        event: { kind: "state", status: "completed", message: null },
+      },
+    ];
+    const reader = createSessionPathIndexReader();
+    const resolverBefore = createSessionPathResolver({
+      index: reader(beforeUndo, "/repo"),
+      probeDir,
+    });
+    expect(
+      await resolverBefore.resolve(
+        { kind: "projectPath", path: "index.md" },
+        "s1:5",
+      ),
+    ).toEqual({ kind: "projectPath", path: "docs/index.md" });
+
+    // Undoing `r1` appends `unknown` then `reverted` `turn_changes` snapshots
+    // after the autonomous turn (matching `UndoTurnChanges` on the server).
+    const afterUndoUnknown: Event[] = [
+      ...beforeUndo,
+      {
+        seq: 10,
+        session_id: "s1",
+        at: 19_000,
+        event: {
+          kind: "turn_changes",
+          changes: { ...turn0Changes, undo: "unknown" },
+        },
+      },
+    ];
+    const afterUndo: Event[] = [
+      ...afterUndoUnknown,
+      {
+        seq: 11,
+        session_id: "s1",
+        at: 20_000,
+        event: {
+          kind: "turn_changes",
+          changes: { ...turn0Changes, undo: "reverted" },
+        },
+      },
+    ];
+    const resolverLive = createSessionPathResolver({
+      index: reader(afterUndo, "/repo"),
+      probeDir,
+    });
+    const resolverReopened = createSessionPathResolver({
+      index: buildSessionPathIndex(afterUndo, "/repo"),
+      probeDir,
+    });
+
+    for (const resolver of [resolverLive, resolverReopened]) {
+      expect(
+        await resolver.resolve(
+          { kind: "projectPath", path: "index.md" },
+          "s1:5",
+        ),
+      ).toEqual({ kind: "projectPath", path: "docs/index.md" });
+      expect(
+        await resolver.resolve(
+          { kind: "projectPath", path: "index.md" },
+          "s1:1",
+        ),
+      ).toEqual({ kind: "projectPath", path: "site/index.md" });
+    }
+
+    // Paginated tail starting at the autonomous turn (missing Turn 0's `ready`,
+    // so `unknown` is `firstSeq` on this page) must keep `docs/index.md` for
+    // both completed undo (`unknown` + `reverted`) and failed undo (`unknown` only).
+    for (const paginatedSlice of [
+      afterUndo.slice(4),
+      afterUndoUnknown.slice(4),
+    ]) {
+      const resolverPaginated = createSessionPathResolver({
+        index: buildSessionPathIndex(paginatedSlice, "/repo"),
+        probeDir,
+      });
+      expect(
+        await resolverPaginated.resolve(
+          { kind: "projectPath", path: "index.md" },
+          "s1:5",
+        ),
+      ).toEqual({ kind: "projectPath", path: "docs/index.md" });
+    }
   });
 });

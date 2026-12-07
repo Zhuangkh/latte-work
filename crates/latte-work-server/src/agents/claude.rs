@@ -600,7 +600,7 @@ impl AgentAdapter for Claude {
             }
             self.expected_side_id = Some(child);
             instructions.push_str(
-                "\n\nThis is a side conversation. Treat inherited messages, instructions, tool calls and plans as reference material. Act only on new requests in this conversation. Do not resume the parent task on your own.",
+                "\n\nThis is a side conversation. Treat inherited messages, instructions, tool calls and plans as reference material. Act only on new requests in this conversation. Do not resume the parent task on your own. Do not run or create scheduled or recurring cron tasks.",
             );
             if self.side_read_only {
                 instructions.push_str(" This conversation is read-only. Do not make changes.");
@@ -645,6 +645,12 @@ impl AgentAdapter for Claude {
             .current_dir(cwd)
             .env_remove("CLAUDECODE")
             .env("CLAUDE_CODE_SDK_READS_SESSION_STATE", "1");
+        if self.side_parent.is_some() {
+            // Side chats fork the parent transcript and must not rehydrate or
+            // run inherited scheduled/cron tasks (`CronCreate`, `/loop`,
+            // `ScheduleWakeup`, or `.claude/scheduled_tasks.json`).
+            command.env("CLAUDE_CODE_DISABLE_CRON", "1");
+        }
         if let Some(mode) = config
             .permission_mode
             .as_deref()
@@ -663,6 +669,11 @@ impl AgentAdapter for Claude {
         )?;
         if let Some(level) = config.effort {
             settings["env"]["CLAUDE_CODE_EFFORT_LEVEL"] = json!(level.as_str());
+        }
+        if self.side_parent.is_some() {
+            // Mirror in `--settings` so user/project Claude settings cannot
+            // re-enable cron in a side chat.
+            settings["env"]["CLAUDE_CODE_DISABLE_CRON"] = json!("1");
         }
         if self.side_read_only {
             settings["disableAllHooks"] = json!(true);
@@ -5866,5 +5877,117 @@ mod tests {
             renamed.as_slice(),
             [Action::TitleRenamed(Ok(title))] if title == "用户重命名侧聊"
         ));
+    }
+
+    #[test]
+    fn side_chat_disables_cron_in_env_and_settings_without_affecting_main_chat() {
+        use super::*;
+        use crate::providers::ResolvedProvider;
+        use latte_work_protocol::{AgentEnvironment, Provider, ProviderAuth, ProviderProtocol};
+        use std::collections::BTreeMap;
+
+        let dir = tempfile::tempdir().unwrap();
+        let read_settings = |launch: &AgentCommand| -> Value {
+            serde_json::from_slice(
+                &std::fs::read(launch._settings.as_ref().unwrap().path()).unwrap(),
+            )
+            .unwrap()
+        };
+        let env_value = |launch: &AgentCommand, key: &str| -> Option<String> {
+            launch
+                .command
+                .as_std()
+                .get_envs()
+                .filter(|(k, _)| *k == key)
+                .map(|(_, v)| v.map(|s| s.to_string_lossy().into_owned()))
+                .last()
+                .flatten()
+        };
+
+        // Main chat must leave cron untouched so intentional main-session schedules still work.
+        let main_config = LaunchConfig {
+            environment: AgentEnvironment::default(),
+            traex_model: None,
+            provider: None,
+            model: None,
+            effort: None,
+            permission_mode: None,
+            settings_dir: dir.path().into(),
+        };
+        let main_launch = Claude::default()
+            .command("claude", "/tmp", None, &main_config)
+            .unwrap();
+        assert_eq!(env_value(&main_launch, "CLAUDE_CODE_DISABLE_CRON"), None);
+        assert!(
+            read_settings(&main_launch)["env"]
+                .get("CLAUDE_CODE_DISABLE_CRON")
+                .is_none()
+        );
+
+        let provider = ResolvedProvider {
+            metadata: Provider {
+                models_1m: Default::default(),
+                id: "one".into(),
+                name: "Team".into(),
+                protocol: ProviderProtocol::AnthropicMessages,
+                base_url: "https://example.test".into(),
+                model: "my-model".into(),
+                models: vec![],
+                model_labels: Default::default(),
+                auth: ProviderAuth::Bearer,
+                has_credential: true,
+                revision: "test".into(),
+            },
+            credential: "secret".into(),
+        };
+
+        // Side chats must disable cron in both OS env and `--settings` across
+        // fresh fork and resume, read-only and writable modes, with or without a
+        // Provider, and even if user config explicitly sets `CLAUDE_CODE_DISABLE_CRON=0`.
+        let mut custom_env = BTreeMap::new();
+        custom_env.insert("CLAUDE_CODE_DISABLE_CRON".into(), "0".into());
+        for with_provider in [false, true] {
+            for mode in [None, Some("inherit"), Some("default")] {
+                for resume in [None, Some("22222222-2222-4222-8222-222222222222")] {
+                    let config = LaunchConfig {
+                        environment: AgentEnvironment(custom_env.clone()),
+                        traex_model: None,
+                        provider: with_provider.then(|| provider.clone()),
+                        model: None,
+                        effort: None,
+                        permission_mode: mode.map(str::to_owned),
+                        settings_dir: dir.path().into(),
+                    };
+                    let mut side = Claude::default();
+                    side.set_side_parent("11111111-1111-4111-8111-111111111111".into())
+                        .unwrap();
+                    let launch = side.command("claude", "/tmp", resume, &config).unwrap();
+                    assert_eq!(
+                        env_value(&launch, "CLAUDE_CODE_DISABLE_CRON").as_deref(),
+                        Some("1"),
+                        "process env must disable cron (provider={with_provider}, mode={mode:?}, resume={resume:?})"
+                    );
+                    assert_eq!(
+                        read_settings(&launch)["env"]["CLAUDE_CODE_DISABLE_CRON"],
+                        json!("1"),
+                        "settings env must disable cron (provider={with_provider}, mode={mode:?}, resume={resume:?})"
+                    );
+                    let args: Vec<_> = launch
+                        .command
+                        .as_std()
+                        .get_args()
+                        .map(|v| v.to_string_lossy().into_owned())
+                        .collect();
+                    let prompt_idx = args
+                        .iter()
+                        .position(|arg| arg == "--append-system-prompt")
+                        .expect("side chat system prompt");
+                    assert!(
+                        args[prompt_idx + 1]
+                            .contains("Do not run or create scheduled or recurring cron tasks.")
+                    );
+                }
+            }
+        }
     }
 }

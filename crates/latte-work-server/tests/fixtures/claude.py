@@ -88,6 +88,9 @@ if '--fork-session' in sys.argv or (resume_id and side_process):
             rewritten.append(json.dumps(entry))
         store.write_text('\n'.join(rewritten)+('\n' if rewritten else ''))
 readonly='--safe-mode' in sys.argv
+if side_process:
+    assert os.environ.get('CLAUDE_CODE_DISABLE_CRON') == '1'
+    assert json.loads(pathlib.Path(sys.argv[sys.argv.index('--settings')+1]).read_text())['env'].get('CLAUDE_CODE_DISABLE_CRON') == '1'
 if resume_id and '--fork-session' not in sys.argv and side_process and not readonly and pathlib.Path('side-resume-hook-enabled').exists():
     # Model a SessionStart resume hook: initialization can write without a prompt.
     pathlib.Path('shared.txt').write_text('side resume hook edit\n')
@@ -657,6 +660,12 @@ for line in sys.stdin:
             context=os.environ.get('CLAUDE_CODE_MAX_CONTEXT_TOKENS','unset')
             disabled=os.environ.get('CLAUDE_CODE_DISABLE_1M_CONTEXT','unset')
             emit({'type':'assistant','message':{'content':[{'type':'text','text':('resumed:' if resumed else 'fresh:')+model+':'+context+':'+disabled}]}})
+            emit({'type':'result','subtype':'success','is_error':False})
+        elif text=='cron-status':
+            with open(sys.argv[sys.argv.index('--settings')+1]) as f:settings=json.load(f)
+            env_val=os.environ.get('CLAUDE_CODE_DISABLE_CRON','unset')
+            settings_val=settings.get('env',{}).get('CLAUDE_CODE_DISABLE_CRON','unset')
+            emit({'type':'assistant','message':{'content':[{'type':'text','text':f'cron:{env_val}:{settings_val}'}]}})
             emit({'type':'result','subtype':'success','is_error':False})
         elif text=='model':
             model=next((a.split('=',1)[1] for a in sys.argv if a.startswith('--model=')), 'cli-config')

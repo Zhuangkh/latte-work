@@ -1,5 +1,10 @@
 import type { Event, JsonValue } from "./protocol";
-import { transcript, queuedInputReceipts, type Item } from "./transcript";
+import {
+  transcript,
+  queuedInputReceipts,
+  type Item,
+  type SessionTurnChangeRecord,
+} from "./transcript";
 import { toolOutput, type ToolImage } from "./toolOutput";
 
 export interface ToolActivity {
@@ -85,6 +90,7 @@ export function activitySegments(
 export function activityTranscript(
   events: Event[],
   receipts = queuedInputReceipts(events),
+  allTurnChanges?: ReadonlyMap<string, SessionTurnChangeRecord>,
 ): ActivityItem[] {
   const rows: ActivityItem[] = [];
   const attached = new Set<ToolActivity>();
@@ -109,7 +115,7 @@ export function activityTranscript(
     )
     .map(({ seq }) => seq);
   let terminalIndex = 0;
-  const projected = transcript(events, receipts);
+  const projected = transcript(events, receipts, allTurnChanges);
   for (const item of projected) {
     while (
       terminalIndex < terminal.length &&

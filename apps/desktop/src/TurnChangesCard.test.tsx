@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import { cleanup, fireEvent, screen, waitFor } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
-import type { EventKind, TurnChanges } from "./protocol";
+import type { Event, EventKind, TurnChanges } from "./protocol";
 import { renderWithStatus as render } from "./test/renderWithStatus";
 import { TurnChangesCard } from "./TurnChangesCard";
 import { TurnTranscript, turnTranscript } from "./TurnTranscript";
@@ -58,8 +58,6 @@ it.each([
       },
       { kind: "text", text: "后台分支已启动" },
       { kind: "turn_changes", changes: snapshot },
-      { kind: "state", status: "completed", message: null },
-      { kind: "state", status: "running", message: null },
       { kind: "text", text: "分支返回，继续核对" },
       { kind: "tool", id: "second", name: "Read", input: {} },
       {
@@ -571,4 +569,114 @@ it("delegates blocking side-chat navigation to the owning session handler instea
   );
   expect(readWorkspace("ws-project-b").tabs).toEqual([]);
   clearSideWriteConfirmation("local", "side-cross");
+});
+
+it("updates the original turn change card in place when undo arrives after an autonomous turn", () => {
+  const beforeUndo: Event[] = [
+    {
+      seq: 0,
+      session_id: "s1",
+      at: 1_000,
+      event: { kind: "user", text: "修改文件", request_id: "r1" },
+    },
+    {
+      seq: 1,
+      session_id: "s1",
+      at: 2_000,
+      event: { kind: "tool", id: "e1", name: "Edit", input: {} },
+    },
+    {
+      seq: 2,
+      session_id: "s1",
+      at: 3_000,
+      event: {
+        kind: "tool_result",
+        id: "e1",
+        content: "changed",
+        is_error: false,
+      },
+    },
+    {
+      seq: 3,
+      session_id: "s1",
+      at: 4_000,
+      event: { kind: "text", text: "已修改" },
+    },
+    {
+      seq: 4,
+      session_id: "s1",
+      at: 5_000,
+      event: { kind: "turn_changes", changes },
+    },
+    {
+      seq: 5,
+      session_id: "s1",
+      at: 6_000,
+      event: { kind: "state", status: "completed", message: null },
+    },
+    {
+      seq: 6,
+      session_id: "s1",
+      at: 10_000,
+      event: { kind: "state", status: "running", message: null },
+    },
+    {
+      seq: 7,
+      session_id: "s1",
+      at: 11_000,
+      event: { kind: "text", text: "只读进度汇报" },
+    },
+    {
+      seq: 8,
+      session_id: "s1",
+      at: 12_000,
+      event: { kind: "state", status: "completed", message: null },
+    },
+  ];
+  // Warm `settledTurnCache` for turn 0 before the cross-turn undo event arrives.
+  const initialTurns = turnTranscript(beforeUndo);
+  expect(initialTurns).toHaveLength(2);
+  expect(initialTurns[0].confirmedDiff).toEqual({ added: 2, removed: 1 });
+
+  const afterUndo: Event[] = [
+    ...beforeUndo,
+    {
+      seq: 9,
+      session_id: "s1",
+      at: 15_000,
+      event: {
+        kind: "turn_changes",
+        changes: { ...changes, undo: "reverted" },
+      },
+    },
+  ];
+  const updatedTurns = turnTranscript(afterUndo);
+  expect(updatedTurns).toHaveLength(2);
+  expect(updatedTurns[0].confirmedDiff).toBeUndefined();
+  expect(
+    updatedTurns[1].visible.some(
+      (item) => item.type === "event" && item.value.kind === "turn_changes",
+    ),
+  ).toBe(false);
+
+  render(
+    <TurnTranscript events={afterUndo}>
+      {(item) =>
+        item.type === "event" && item.value.kind === "turn_changes" ? (
+          <TurnChangesCard {...props} changes={item.value.changes} />
+        ) : (
+          <p>
+            {item.type === "assistant" || item.type === "user"
+              ? item.text
+              : "工具记录"}
+          </p>
+        )
+      }
+    </TurnTranscript>,
+  );
+  expect(screen.getAllByRole("region", { name: "本轮文件变更" })).toHaveLength(
+    1,
+  );
+  expect(screen.queryByRole("button", { name: "撤销" })).toBeNull();
+  expect(screen.getByText("已撤销")).toBeTruthy();
 });
