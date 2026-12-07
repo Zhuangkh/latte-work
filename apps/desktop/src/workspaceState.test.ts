@@ -633,3 +633,45 @@ it("stamps transient Markdown preview requests for conversation file opens witho
     sessionId: undefined,
   });
 });
+
+it("does not cache or persist untouched draft workspaces and prunes stale draft entries", async () => {
+  vi.resetModules();
+  const state = await import("./workspaceState");
+  for (let index = 0; index < 40; index += 1) {
+    expect(state.readWorkspace(`draft:ephemeral-${index}`)).toMatchObject({
+      tabs: [],
+      visible: false,
+    });
+  }
+  expect(state.workspaceCacheSizeForTests()).toBe(0);
+  expect(localStorage.length).toBe(0);
+
+  // Copying an untouched default draft into a new session writes nothing to storage.
+  state.copyWorkspace("draft:untouched", "session-empty");
+  expect(
+    localStorage.getItem("latte-work.conversation-workspace.v1:session-empty"),
+  ).toBeNull();
+  expect(state.workspaceCacheSizeForTests()).toBe(0);
+
+  // Stale draft:* entries are pruned while the active draft and real sessions survive.
+  state.updateWorkspace("draft:stale", { visible: true });
+  state.updateWorkspace("draft:active", { visible: true });
+  state.updateWorkspace("session-kept", {
+    tabs: [{ id: "files", kind: "files", file: "src/lib.rs" }],
+    current: "files",
+    visible: true,
+  });
+  state.pruneDraftWorkspaces("draft:active");
+  expect(
+    localStorage.getItem("latte-work.conversation-workspace.v1:draft:stale"),
+  ).toBeNull();
+  expect(state.readWorkspace("draft:stale").visible).toBe(false);
+  expect(state.readWorkspace("draft:active").visible).toBe(true);
+  expect(state.readWorkspace("session-kept").tabs).toHaveLength(1);
+
+  state.removeWorkspace("draft:active");
+  expect(
+    localStorage.getItem("latte-work.conversation-workspace.v1:draft:active"),
+  ).toBeNull();
+  expect(state.readWorkspace("draft:active").visible).toBe(false);
+});

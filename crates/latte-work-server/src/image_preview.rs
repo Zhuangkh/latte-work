@@ -35,6 +35,7 @@ pub fn chunk(
     );
     Ok(ImagePreviewChunk {
         data,
+        data_base64: None,
         mime_type: mime.into(),
         size,
         next,

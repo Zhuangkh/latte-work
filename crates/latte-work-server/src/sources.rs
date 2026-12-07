@@ -145,6 +145,7 @@ pub async fn preview(target: &Path, offset: u64) -> Result<latte_work_protocol::
         let next = offset + data.len() as u64;
         Ok(latte_work_protocol::Response::SourcePreview {
             data,
+            data_base64: None,
             mime_type,
             size: metadata.len(),
             next,
@@ -245,6 +246,7 @@ mod tests {
                 has_more,
                 mime_type,
                 size,
+                ..
             } => {
                 assert_eq!(data.len(), 65536);
                 assert_eq!(next, 65536);

@@ -9,7 +9,7 @@ import {
 } from "@testing-library/react";
 import { renderWithStatus as render } from "./test/renderWithStatus";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import { Workspace } from "./Workspace";
+import { MAX_RETAINED_IDLE_WORKSPACE_PAGES, Workspace } from "./Workspace";
 import { useState } from "react";
 import { useSidebarPreview } from "./useSidebarPreview";
 import { StatusCenter } from "./StatusCenter";
@@ -1469,4 +1469,77 @@ it("surfaces an explicit notice when a legacy Host ignores create_terminal.cwd a
   expect(
     screen.getByRole("dialog", { name: "状态提示" }).textContent,
   ).toContain("未切换到目标目录 /one/logs（实际目录：/one）");
+});
+
+it("evicts abandoned empty draft workspaces and caps idle mounted pages while restoring evicted tabs", async () => {
+  const view = render(<Workspace {...props} workspaceId="draft:0" />);
+  await act(async () => {});
+  for (let index = 1; index <= 20; index += 1) {
+    view.rerender(<Workspace {...props} workspaceId={`draft:${index}`} />);
+    await act(async () => {});
+  }
+  expect(view.container.querySelectorAll(".workspace-page")).toHaveLength(1);
+
+  const sideId = crypto.randomUUID();
+  const evictedWorkspace = "ws-evicted-with-draft-side";
+  updateWorkspace(evictedWorkspace, {
+    tabs: [
+      { id: "files", kind: "files", file: "README.md" },
+      { id: `sideChat:${sideId}`, kind: "sideChat", draft: true },
+    ],
+    current: `sideChat:${sideId}`,
+    visible: true,
+  });
+  const totalIdle = MAX_RETAINED_IDLE_WORKSPACE_PAGES + 4;
+  for (let index = 0; index < totalIdle; index += 1) {
+    updateWorkspace(`ws-idle-${index}`, {
+      tabs: [{ id: "files", kind: "files", file: `file-${index}.ts` }],
+      current: "files",
+      visible: true,
+    });
+  }
+
+  const renderSideChat = vi.fn((tab: { id: string }, active: boolean) => (
+    <div data-testid={`side-${tab.id}`} data-active={String(active)}>
+      Restored draft side chat
+    </div>
+  ));
+  view.rerender(
+    <Workspace
+      {...props}
+      workspaceId={evictedWorkspace}
+      canOpenSideChat
+      renderSideChat={renderSideChat}
+    />,
+  );
+  await act(async () => {});
+
+  for (let index = 0; index < totalIdle; index += 1) {
+    view.rerender(
+      <Workspace
+        {...props}
+        workspaceId={`ws-idle-${index}`}
+        canOpenSideChat
+        renderSideChat={renderSideChat}
+      />,
+    );
+    await act(async () => {});
+  }
+  // Only the active workspace plus the bounded MRU idle window stay mounted.
+  expect(view.container.querySelectorAll(".workspace-page")).toHaveLength(
+    1 + MAX_RETAINED_IDLE_WORKSPACE_PAGES,
+  );
+
+  // Switching back to the evicted conversation restores every persisted tab and draft side chat.
+  view.rerender(
+    <Workspace
+      {...props}
+      workspaceId={evictedWorkspace}
+      canOpenSideChat
+      renderSideChat={renderSideChat}
+    />,
+  );
+  await act(async () => {});
+  expect(screen.getAllByRole("tab")).toHaveLength(2);
+  expect(screen.getByText("Restored draft side chat")).toBeTruthy();
 });

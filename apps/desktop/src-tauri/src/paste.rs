@@ -142,6 +142,7 @@ pub async fn paste_stage(
         request,
         Request::BeginAttachment { .. }
             | Request::AttachmentChunk { .. }
+            | Request::AttachmentChunkBase64 { .. }
             | Request::AbortAttachment { .. }
     ) {
         return Err("无效的附件暂存请求".into());

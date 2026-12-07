@@ -15,6 +15,11 @@ import { useSidebarPreview } from "./useSidebarPreview";
 import { SidebarToggle } from "./SidebarToggle";
 import type { Workbench } from "./useWorkbench";
 import type { Session } from "./protocol";
+import {
+  HOST_SESSION_STATES_EVENT,
+  SESSION_STATES_RESET_LIMIT,
+} from "./sessionStateSync";
+import { projectOrderKey } from "./projectOrder";
 const mocks = vi.hoisted(() => ({ request: vi.fn() }));
 vi.mock("./api", () => ({ request: mocks.request, message: String }));
 const session = (status: Session["status"], unread = false): Session => ({
@@ -1395,4 +1400,380 @@ it("shows background-running and waiting indicators on conversations and collaps
       name: "项目中有后台任务执行中",
     }),
   ).toBeNull();
+});
+
+it("reconciles background project sessions on truncated 200-item reset snapshots even with incremental sync", async () => {
+  localStorage.setItem(
+    "latte-work.project-expansion.v1",
+    JSON.stringify({
+      [projectOrderKey({ hostId: "local", id: "p-bg" })]: true,
+    }),
+  );
+  const bgA: Session = {
+    ...session("completed"),
+    id: "bg-archived-a",
+    project_id: "p-bg",
+    title: "Background Archived A",
+  };
+  const bgB: Session = {
+    ...session("completed"),
+    id: "bg-live-b",
+    project_id: "p-bg",
+    title: "Background Live B",
+  };
+  let bgSessions: Session[] = [bgA, bgB];
+  let bgSessionsCalls = 0;
+
+  mocks.request.mockImplementation(
+    (_host, req: { method: string; project_id?: string }) => {
+      if (req.method === "sessions" && req.project_id === "p-bg") {
+        bgSessionsCalls += 1;
+        return Promise.resolve({ kind: "sessions", sessions: bgSessions });
+      }
+      if (req.method === "recent_sessions") {
+        return Promise.resolve({
+          kind: "recent_sessions",
+          sessions: [],
+          next: null,
+        });
+      }
+      return Promise.resolve({ kind: "sessions", sessions: [] });
+    },
+  );
+
+  const base: Workbench = {
+    ...state([session("completed")]),
+    projects: [
+      { hostId: "local", id: "p", name: "Active Project", path: "/active" },
+      { hostId: "local", id: "p-bg", name: "Background Project", path: "/bg" },
+    ],
+    supportsIncrementalSync: () => true,
+  };
+  render(<Sidebar state={base} />);
+
+  await waitFor(() => {
+    expect(
+      screen.getByRole("button", { name: "Background Archived A" }),
+    ).toBeTruthy();
+    expect(
+      screen.getByRole("button", { name: "Background Live B" }),
+    ).toBeTruthy();
+  });
+  const initialCalls = bgSessionsCalls;
+
+  // 1. A truncated reset snapshot (200 upserts, none of them bgA) must issue a
+  //    background project `sessions` reconcile RPC even when `supportsIncrementalSync`
+  //    is true, pruning archived bgA once the RPC resolves.
+  bgSessions = [bgB];
+  const twoHundredUpserts = [
+    { session: bgB, updated_at: 200, last_event_seq: 1 },
+    ...Array.from({ length: SESSION_STATES_RESET_LIMIT - 1 }, (_, idx) => ({
+      session: {
+        ...session("completed"),
+        id: `other-${idx}`,
+        project_id: "p-other",
+        title: `Other ${idx}`,
+      },
+      updated_at: 199 - idx,
+      last_event_seq: 1,
+    })),
+  ];
+  await act(async () => {
+    window.dispatchEvent(
+      new CustomEvent(HOST_SESSION_STATES_EVENT, {
+        detail: {
+          hostId: "local",
+          frame: {
+            kind: "session_states",
+            server_id: "srv-bg",
+            state_seq: 10,
+            runtime_seq: 1,
+            reset: true,
+            patches: [],
+            upserts: twoHundredUpserts,
+          },
+        },
+      }),
+    );
+  });
+
+  await waitFor(() => {
+    expect(bgSessionsCalls).toBe(initialCalls + 1);
+    expect(
+      screen.queryByRole("button", { name: "Background Archived A" }),
+    ).toBeNull();
+    expect(
+      screen.getByRole("button", { name: "Background Live B" }),
+    ).toBeTruthy();
+  });
+
+  // 2. A non-truncated 199-item reset snapshot prunes absent sessions immediately
+  //    with 0 extra `sessions` reconcile RPCs.
+  const callsBefore199 = bgSessionsCalls;
+  await act(async () => {
+    window.dispatchEvent(
+      new CustomEvent(HOST_SESSION_STATES_EVENT, {
+        detail: {
+          hostId: "local",
+          frame: {
+            kind: "session_states",
+            server_id: "srv-bg",
+            state_seq: 11,
+            runtime_seq: 1,
+            reset: true,
+            patches: [],
+            upserts: twoHundredUpserts.slice(1), // 199 items, omits bgB
+          },
+        },
+      }),
+    );
+  });
+  expect(bgSessionsCalls).toBe(callsBefore199);
+  expect(
+    screen.queryByRole("button", { name: "Background Live B" }),
+  ).toBeNull();
+});
+
+it("does not resurrect an archived background session when a stale sessions RPC resolves late", async () => {
+  localStorage.setItem(
+    "latte-work.project-expansion.v1",
+    JSON.stringify({
+      [projectOrderKey({ hostId: "local", id: "p-bg" })]: true,
+    }),
+  );
+  const bgA: Session = {
+    ...session("completed"),
+    id: "bg-race-a",
+    project_id: "p-bg",
+    title: "Background Race A",
+  };
+  const bgB: Session = {
+    ...session("completed"),
+    id: "bg-race-b",
+    project_id: "p-bg",
+    title: "Background Race B",
+  };
+  let resolveBgSessions:
+    ((r: { kind: "sessions"; sessions: Session[] }) => void) | undefined;
+
+  mocks.request.mockImplementation(
+    (_host, req: { method: string; project_id?: string }) => {
+      if (req.method === "sessions" && req.project_id === "p-bg") {
+        return new Promise((resolve) => {
+          resolveBgSessions = resolve;
+        });
+      }
+      if (req.method === "recent_sessions") {
+        return Promise.resolve({
+          kind: "recent_sessions",
+          sessions: [],
+          next: null,
+        });
+      }
+      return Promise.resolve({ kind: "sessions", sessions: [] });
+    },
+  );
+
+  const base: Workbench = {
+    ...state([session("completed")]),
+    projects: [
+      { hostId: "local", id: "p", name: "Active Project", path: "/active" },
+      { hostId: "local", id: "p-bg", name: "Background Project", path: "/bg" },
+    ],
+    supportsIncrementalSync: () => true,
+  };
+  render(<Sidebar state={base} />);
+
+  // While initial background `sessions` RPC is in flight, incremental archive delta arrives for A.
+  await act(async () => {
+    window.dispatchEvent(
+      new CustomEvent(HOST_SESSION_STATES_EVENT, {
+        detail: {
+          hostId: "local",
+          frame: {
+            kind: "session_states",
+            server_id: "srv-bg-race",
+            state_seq: 5,
+            runtime_seq: 1,
+            reset: false,
+            patches: [],
+            upserts: [
+              {
+                session: { ...bgA, archived: true },
+                updated_at: 5,
+                last_event_seq: 1,
+              },
+            ],
+          },
+        },
+      }),
+    );
+  });
+
+  // Stale `sessions` RPC resolves containing unarchived A and B; replaying the
+  // in-flight archive frame must keep A hidden and show only B.
+  await act(async () => {
+    resolveBgSessions?.({ kind: "sessions", sessions: [bgA, bgB] });
+  });
+
+  await waitFor(() => {
+    expect(
+      screen.queryByRole("button", { name: "Background Race A" }),
+    ).toBeNull();
+    expect(
+      screen.getByRole("button", { name: "Background Race B" }),
+    ).toBeTruthy();
+  });
+});
+
+it("commits each background project reconcile before releasing its tracker so archiving project A while project B fetches never resurrects A", async () => {
+  localStorage.setItem(
+    "latte-work.project-expansion.v1",
+    JSON.stringify({
+      [projectOrderKey({ hostId: "local", id: "p-bg-a" })]: true,
+      [projectOrderKey({ hostId: "local", id: "p-bg-b" })]: true,
+    }),
+  );
+  const bgA1: Session = {
+    ...session("completed"),
+    id: "bg-a-1",
+    project_id: "p-bg-a",
+    title: "Project A Archived Target",
+  };
+  const bgA2: Session = {
+    ...session("completed"),
+    id: "bg-a-2",
+    project_id: "p-bg-a",
+    title: "Project A Live",
+  };
+  const bgB1: Session = {
+    ...session("completed"),
+    id: "bg-b-1",
+    project_id: "p-bg-b",
+    title: "Project B Live",
+  };
+
+  let bgBCalls = 0;
+  let resolveSecondBgB:
+    ((r: { kind: "sessions"; sessions: Session[] }) => void) | undefined;
+
+  mocks.request.mockImplementation(
+    (_host, req: { method: string; project_id?: string }) => {
+      if (req.method === "sessions" && req.project_id === "p-bg-a") {
+        return Promise.resolve({ kind: "sessions", sessions: [bgA1, bgA2] });
+      }
+      if (req.method === "sessions" && req.project_id === "p-bg-b") {
+        bgBCalls += 1;
+        if (bgBCalls === 2) {
+          return new Promise((resolve) => {
+            resolveSecondBgB = resolve;
+          });
+        }
+        return Promise.resolve({ kind: "sessions", sessions: [bgB1] });
+      }
+      if (req.method === "recent_sessions") {
+        return Promise.resolve({
+          kind: "recent_sessions",
+          sessions: [],
+          next: null,
+        });
+      }
+      return Promise.resolve({ kind: "sessions", sessions: [] });
+    },
+  );
+
+  const base: Workbench = {
+    ...state([session("completed")]),
+    projects: [
+      { hostId: "local", id: "p", name: "Active Project", path: "/active" },
+      { hostId: "local", id: "p-bg-a", name: "Bg Project A", path: "/bg-a" },
+      { hostId: "local", id: "p-bg-b", name: "Bg Project B", path: "/bg-b" },
+    ],
+    supportsIncrementalSync: () => true,
+  };
+  render(<Sidebar state={base} />);
+
+  await waitFor(() => {
+    expect(
+      screen.getByRole("button", { name: "Project A Archived Target" }),
+    ).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Project B Live" })).toBeTruthy();
+  });
+
+  // Trigger a 200-item reset snapshot so both p-bg-a and p-bg-b reconcile.
+  const twoHundredUpserts = Array.from(
+    { length: SESSION_STATES_RESET_LIMIT },
+    (_, idx) => ({
+      session: {
+        ...session("completed"),
+        id: `other-${idx}`,
+        project_id: "p-other",
+        title: `Other ${idx}`,
+      },
+      updated_at: 200 - idx,
+      last_event_seq: 1,
+    }),
+  );
+  await act(async () => {
+    window.dispatchEvent(
+      new CustomEvent(HOST_SESSION_STATES_EVENT, {
+        detail: {
+          hostId: "local",
+          frame: {
+            kind: "session_states",
+            server_id: "srv-two-bg",
+            state_seq: 20,
+            runtime_seq: 1,
+            reset: true,
+            patches: [],
+            upserts: twoHundredUpserts,
+          },
+        },
+      }),
+    );
+  });
+
+  // Wait until p-bg-a's reconcile has finished and p-bg-b's second fetch is pending.
+  await waitFor(() => {
+    expect(resolveSecondBgB).toBeDefined();
+  });
+
+  // Archive bgA1 while p-bg-b's reconcile RPC is still pending.
+  await act(async () => {
+    window.dispatchEvent(
+      new CustomEvent(HOST_SESSION_STATES_EVENT, {
+        detail: {
+          hostId: "local",
+          frame: {
+            kind: "session_states",
+            server_id: "srv-two-bg",
+            state_seq: 21,
+            runtime_seq: 1,
+            reset: false,
+            patches: [],
+            upserts: [
+              {
+                session: { ...bgA1, archived: true },
+                updated_at: 21,
+                last_event_seq: 1,
+              },
+            ],
+          },
+        },
+      }),
+    );
+  });
+  expect(
+    screen.queryByRole("button", { name: "Project A Archived Target" }),
+  ).toBeNull();
+
+  // Now resolve p-bg-b's reconcile RPC; bgA1 MUST stay hidden.
+  await act(async () => {
+    resolveSecondBgB?.({ kind: "sessions", sessions: [bgB1] });
+  });
+  expect(
+    screen.queryByRole("button", { name: "Project A Archived Target" }),
+  ).toBeNull();
+  expect(screen.getByRole("button", { name: "Project A Live" })).toBeTruthy();
+  expect(screen.getByRole("button", { name: "Project B Live" })).toBeTruthy();
 });

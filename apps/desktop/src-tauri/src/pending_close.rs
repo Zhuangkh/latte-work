@@ -367,9 +367,10 @@ async fn close_local_record(
         }
         for (resource, error) in blocked {
             if has_unconfirmed_close(client, &resource).await? {
-                eprintln!(
-                    "本机会话 {} 关闭待核对，保留恢复记录：{error}",
-                    resource.id()
+                tracing::warn!(
+                    target: "latte_work_desktop::pending_close",
+                    resource_id = %resource.id(),
+                    "local session close pending verification; retaining recovery record: {error}"
                 );
             } else {
                 first_error.get_or_insert_with(|| format!("{}：{error}", resource.id()));

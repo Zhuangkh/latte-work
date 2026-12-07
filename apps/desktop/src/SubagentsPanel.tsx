@@ -94,6 +94,26 @@ export function subagentCounts(tasks: Subagent[]) {
     ).length,
   };
 }
+function SubagentAge({
+  task,
+  panelActive,
+}: {
+  task: Subagent;
+  panelActive: boolean;
+}) {
+  const isLive = task.status === "running" || task.status === "paused";
+  const [now, setNow] = useState(() => Date.now());
+  useEffect(() => {
+    if (!panelActive || !isLive || task.started_at === null) return;
+    setNow(Date.now());
+    const timer = setInterval(() => setNow(Date.now()), 1000);
+    return () => clearInterval(timer);
+  }, [panelActive, isLive, task.started_at]);
+  if (task.started_at === null) return null;
+  const end = isLive ? now : task.updated_at;
+  return <>{formatSubagentDuration(end - task.started_at)}</>;
+}
+
 export function SubagentsPanel({
   state,
   onOpen,
@@ -119,13 +139,6 @@ export function SubagentsPanel({
   active?: boolean;
   connected?: boolean;
 }) {
-  const [now, setNow] = useState(Date.now());
-  const counts = subagentCounts(state.tasks);
-  useEffect(() => {
-    if (!active || !counts.active) return;
-    const timer = setInterval(() => setNow(Date.now()), 1000);
-    return () => clearInterval(timer);
-  }, [counts.active, active]);
   const selected = state.tasks.find((task) => task.id === taskId);
   const transcript = useSubagentTranscript(
     hostId,
@@ -212,12 +225,10 @@ export function SubagentsPanel({
         ]
       : [],
   );
-  const age = (task: Subagent) => {
+  const settledElapsed = (task: Subagent) => {
     if (task.started_at === null) return "";
-    const end = ["running", "paused"].includes(task.status)
-      ? now
-      : task.updated_at;
-    return formatSubagentDuration(end - task.started_at);
+    if (["running", "paused"].includes(task.status)) return "";
+    return formatSubagentDuration(task.updated_at - task.started_at);
   };
   if (selected) {
     const working = subagentExecutionStatus(
@@ -268,7 +279,7 @@ export function SubagentsPanel({
                       events={transcript.events}
                       prompt={transcript.prompt}
                       projectPath={projectPath}
-                      elapsed={age(selected)}
+                      elapsed={settledElapsed(selected)}
                       incomplete={transcript.incomplete}
                       readingMore={transcript.readingMore}
                       truncatedEvents={transcript.truncatedEvents}
@@ -413,7 +424,9 @@ export function SubagentsPanel({
                         </span>
                       </span>
                     </span>
-                    <span className="subagent-age">{age(task)}</span>
+                    <span className="subagent-age">
+                      <SubagentAge task={task} panelActive={active} />
+                    </span>
                   </button>
                 ))}
               </CardList>

@@ -36,7 +36,11 @@ async fn read_chunks(mut input: impl AsyncRead + Unpin) -> Result<Vec<u8>> {
     }
 }
 
-async fn git_paths(root: &Path, excluded: Option<&Path>) -> Result<Vec<u8>> {
+async fn git_paths(
+    root: &Path,
+    excluded: Option<&Path>,
+    target_path: Option<&str>,
+) -> Result<Vec<u8>> {
     let mut command = Command::new("git");
     command.args([
         "--literal-pathspecs",
@@ -68,7 +72,7 @@ async fn git_paths(root: &Path, excluded: Option<&Path>) -> Result<Vec<u8>> {
         command.arg(pattern);
     }
     let mut child = command
-        .args(["--", "."])
+        .args(["--", target_path.unwrap_or(".")])
         .current_dir(root)
         .env("GIT_OPTIONAL_LOCKS", "0")
         .env("LC_ALL", "C")
@@ -187,8 +191,10 @@ async fn inventory_with(root: &Path, excluded: Option<&Path>) -> Result<(Vec<Str
         Err(error) => return Err(error),
     };
     if inside.trim() == "true" && !truncated {
-        let (prefix, a) = files::git(root, &["rev-parse", "--show-prefix"]).await?;
-        let paths = git_paths(&canonical, excluded).await?;
+        let ((prefix, a), paths) = tokio::try_join!(
+            files::git(root, &["rev-parse", "--show-prefix"]),
+            git_paths(&canonical, excluded, None),
+        )?;
         let (paths, partial) =
             decode_git_paths(&paths, prefix.trim_end_matches('\n'), &canonical, excluded);
         return Ok((paths, a || partial));
@@ -253,6 +259,1259 @@ async fn inventory_with(root: &Path, excluded: Option<&Path>) -> Result<(Vec<Str
     paths.sort();
     Ok((paths, truncated))
 }
+fn is_excluded_ordinary_component(name: &str) -> bool {
+    matches!(
+        name,
+        ".git"
+            | "node_modules"
+            | "target"
+            | ".DS_Store"
+            | ".venv"
+            | "venv"
+            | "__pycache__"
+            | "dist"
+    )
+}
+
+async fn path_eligible_in_snapshot(
+    root: &Path,
+    canonical_root: &Path,
+    path: &str,
+    excluded: Option<&Path>,
+) -> Result<bool> {
+    validate_path(path)?;
+    if excluded.is_some_and(|ex| canonical_root.join(path).starts_with(ex)) {
+        return Ok(false);
+    }
+    let (inside, truncated) = match files::git(root, &["rev-parse", "--is-inside-work-tree"]).await
+    {
+        Ok(result) => result,
+        Err(error) if error.is::<files::NotGitRepository>() => (String::new(), false),
+        Err(error) => return Err(error),
+    };
+    if inside.trim() == "true" && !truncated {
+        let ((prefix, _), raw) = tokio::try_join!(
+            files::git(root, &["rev-parse", "--show-prefix"]),
+            git_paths(canonical_root, excluded, Some(path)),
+        )?;
+        let (paths, _) = decode_git_paths(
+            &raw,
+            prefix.trim_end_matches('\n'),
+            canonical_root,
+            excluded,
+        );
+        return Ok(paths.iter().any(|candidate| candidate == path));
+    }
+    for component in Path::new(path).components() {
+        let std::path::Component::Normal(part) = component else {
+            return Ok(false);
+        };
+        let Some(name) = part.to_str() else {
+            return Ok(false);
+        };
+        if is_excluded_ordinary_component(name) {
+            return Ok(false);
+        }
+    }
+    let target = root.join(path);
+    if target.symlink_metadata().is_ok() {
+        no_symlink_ancestors(root, Path::new(path))?;
+        files::resolve(root, path)?;
+    }
+    Ok(true)
+}
+
+const BINARY_SNIFF_BYTES: usize = 8000;
+const MAX_DIFF_LINES: usize = 2_000_000;
+const MAX_MYERS_DISTANCE: usize = 4096;
+
+struct StreamedFileSummary {
+    size: u64,
+    sha256: String,
+    is_binary: bool,
+    line_count: u32,
+    line_hashes: Option<Vec<u64>>,
+}
+
+struct LineDigestAccumulator {
+    size: u64,
+    sha: sha2::Sha256,
+    binary_checked: usize,
+    is_binary: bool,
+    line_count: u32,
+    line_hashes: Option<Vec<u64>>,
+    cur_hash: u64,
+    cur_len: u64,
+}
+
+impl LineDigestAccumulator {
+    fn new(collect_lines: bool) -> Self {
+        use sha2::Digest;
+        Self {
+            size: 0,
+            sha: sha2::Sha256::new(),
+            binary_checked: 0,
+            is_binary: false,
+            line_count: 0,
+            line_hashes: collect_lines.then(Vec::new),
+            cur_hash: 0xcbf29ce484222325,
+            cur_len: 0,
+        }
+    }
+
+    fn update(&mut self, chunk: &[u8]) {
+        use sha2::Digest;
+        if chunk.is_empty() {
+            return;
+        }
+        self.size = self.size.saturating_add(chunk.len() as u64);
+        self.sha.update(chunk);
+        if !self.is_binary && self.binary_checked < BINARY_SNIFF_BYTES {
+            let inspect = chunk.len().min(BINARY_SNIFF_BYTES - self.binary_checked);
+            if chunk[..inspect].contains(&0) {
+                self.is_binary = true;
+                self.line_hashes = None;
+            }
+            self.binary_checked += inspect;
+        }
+        if self.is_binary {
+            return;
+        }
+        for &byte in chunk {
+            self.cur_hash ^= u64::from(byte);
+            self.cur_hash = self.cur_hash.wrapping_mul(0x100000001b3);
+            self.cur_len = self.cur_len.saturating_add(1);
+            if byte == b'\n' {
+                self.finish_line();
+            }
+        }
+    }
+
+    fn finish_line(&mut self) {
+        self.line_count = self.line_count.saturating_add(1);
+        let finalized = self.cur_hash ^ self.cur_len.rotate_left(17);
+        if let Some(hashes) = self.line_hashes.as_mut() {
+            if hashes.len() < MAX_DIFF_LINES {
+                hashes.push(finalized);
+            } else {
+                self.line_hashes = None;
+            }
+        }
+        self.cur_hash = 0xcbf29ce484222325;
+        self.cur_len = 0;
+    }
+
+    fn finish(mut self) -> StreamedFileSummary {
+        use sha2::Digest;
+        if !self.is_binary && self.cur_len > 0 {
+            self.finish_line();
+        }
+        StreamedFileSummary {
+            size: self.size,
+            sha256: format!("{:x}", self.sha.finalize()),
+            is_binary: self.is_binary,
+            line_count: self.line_count,
+            line_hashes: self.line_hashes,
+        }
+    }
+}
+
+fn stream_contents_summary(
+    contents: &Contents,
+    collect_lines: bool,
+) -> Result<StreamedFileSummary> {
+    let mut acc = LineDigestAccumulator::new(collect_lines);
+    contents.stream_chunks(|chunk| {
+        acc.update(chunk);
+        Ok(())
+    })?;
+    Ok(acc.finish())
+}
+
+async fn stream_disk_file_summary(
+    mut file: tokio::fs::File,
+    collect_lines: bool,
+) -> Result<StreamedFileSummary> {
+    let mut acc = LineDigestAccumulator::new(collect_lines);
+    let mut chunk = vec![0u8; 64 * 1024];
+    loop {
+        let n = file.read(&mut chunk).await?;
+        if n == 0 {
+            break;
+        }
+        acc.update(&chunk[..n]);
+        tokio::task::yield_now().await;
+    }
+    Ok(acc.finish())
+}
+
+fn myers_bounded(a: &[u64], b: &[u64], max_d: usize) -> Option<(usize, usize)> {
+    let n = a.len();
+    let m = b.len();
+    if n.abs_diff(m) > max_d {
+        return None;
+    }
+    let offset = max_d as isize;
+    let mut v = vec![0isize; 2 * max_d + 1];
+    for d in 0..=max_d {
+        let d_i = d as isize;
+        let mut k = -d_i;
+        while k <= d_i {
+            let idx = (k + offset) as usize;
+            let mut x = if k == -d_i || (k != d_i && v[idx - 1] < v[idx + 1]) {
+                v[idx + 1]
+            } else {
+                v[idx - 1] + 1
+            };
+            let mut y = x - k;
+            while (x as usize) < n && (y as usize) < m && a[x as usize] == b[y as usize] {
+                x += 1;
+                y += 1;
+            }
+            v[idx] = x;
+            if (x as usize) >= n && (y as usize) >= m {
+                let added = (d + m).saturating_sub(n) / 2;
+                let removed = (d + n).saturating_sub(m) / 2;
+                return Some((added, removed));
+            }
+            k += 2;
+        }
+    }
+    None
+}
+
+fn patience_anchors(
+    a: &[u64],
+    counts_a: &std::collections::HashMap<u64, (u32, usize)>,
+    counts_b: &std::collections::HashMap<u64, (u32, usize)>,
+) -> Vec<(usize, usize)> {
+    let mut pairs: Vec<(usize, usize)> = Vec::new();
+    for (ia, &h) in a.iter().enumerate() {
+        if let (Some(&(1, _)), Some(&(1, ib))) = (counts_a.get(&h), counts_b.get(&h)) {
+            pairs.push((ia, ib));
+        }
+    }
+    if pairs.is_empty() {
+        return Vec::new();
+    }
+    let mut tails: Vec<usize> = Vec::new();
+    let mut prev: Vec<Option<usize>> = vec![None; pairs.len()];
+    for (idx, &(_, ib)) in pairs.iter().enumerate() {
+        let pos = tails.partition_point(|&tail_idx| pairs[tail_idx].1 < ib);
+        if pos > 0 {
+            prev[idx] = Some(tails[pos - 1]);
+        }
+        if pos == tails.len() {
+            tails.push(idx);
+        } else {
+            tails[pos] = idx;
+        }
+    }
+    let mut out = Vec::with_capacity(tails.len());
+    let mut cur = tails.last().copied();
+    while let Some(idx) = cur {
+        out.push(pairs[idx]);
+        cur = prev[idx];
+    }
+    out.reverse();
+    out
+}
+
+const MAX_MIDDLE_SNAKE_SUM: usize = 16_384;
+const MAX_MINIMAL_BYTES: u64 = 32 * 1024 * 1024;
+const MAX_DIFF_WORK_SPLITS: usize = 2_048;
+
+fn downsample_positions(positions: Vec<usize>, limit: usize) -> Vec<usize> {
+    if positions.len() <= limit || limit < 2 {
+        return positions;
+    }
+    let total = positions.len();
+    let mut out = Vec::with_capacity(limit);
+    // Always retain both endpoints (`0` and `total - 1`) so shifted periodic blocks
+    // align at their exact boundaries instead of leaving a partial-period overhang.
+    for i in 0..limit {
+        let idx = if i + 1 == limit {
+            total - 1
+        } else {
+            i * (total - 1) / (limit - 1)
+        };
+        if out.last().copied() != Some(positions[idx]) {
+            out.push(positions[idx]);
+        }
+    }
+    out
+}
+
+fn patience_coverage(a: &[u64], b: &[u64], anchors: &[(usize, usize)]) -> usize {
+    if anchors.is_empty() {
+        return 0;
+    }
+    let mut covered = 0usize;
+    let mut prev_a = 0usize;
+    let mut prev_b = 0usize;
+    for &(ia, ib) in anchors {
+        if ia < prev_a || ib < prev_b {
+            continue;
+        }
+        let mut lo_a = ia;
+        let mut lo_b = ib;
+        while lo_a > prev_a && lo_b > prev_b && a[lo_a - 1] == b[lo_b - 1] {
+            lo_a -= 1;
+            lo_b -= 1;
+        }
+        let mut hi_a = ia + 1;
+        let mut hi_b = ib + 1;
+        while hi_a < a.len() && hi_b < b.len() && a[hi_a] == b[hi_b] {
+            hi_a += 1;
+            hi_b += 1;
+        }
+        covered = covered.saturating_add(hi_a - lo_a);
+        prev_a = hi_a;
+        prev_b = hi_b;
+    }
+    covered.min(a.len()).min(b.len())
+}
+
+fn overlap_len(a_start: usize, a_len: usize, b_start: usize, b_len: usize) -> usize {
+    let lo = a_start.max(b_start);
+    let hi = a_start
+        .saturating_add(a_len)
+        .min(b_start.saturating_add(b_len));
+    hi.saturating_sub(lo)
+}
+
+#[derive(Clone, Copy)]
+struct DiffRun {
+    lo_a: usize,
+    lo_b: usize,
+    len: usize,
+}
+
+struct DiffRunChain {
+    runs: Vec<DiffRun>,
+    weight: usize,
+}
+
+fn histogram_best_chain(
+    a: &[u64],
+    b: &[u64],
+    counts_a: &std::collections::HashMap<u64, (u32, usize)>,
+    counts_b: &std::collections::HashMap<u64, (u32, usize)>,
+) -> Option<DiffRunChain> {
+    const POSITION_SAMPLES: usize = 64;
+    const MAX_POSITIONS_PER_HASH: usize = 32;
+    const MIN_RUN_LEN: usize = 16;
+    const MAX_RUNS_PER_HASH: usize = 16;
+    const MAX_CHAIN_RUNS: usize = 128;
+    const MAX_HASH_EXPAND_STEPS: usize = 250_000;
+    const MAX_TOTAL_EXPAND_STEPS: usize = 4_000_000;
+
+    let n = a.len();
+    let m = b.len();
+    let mut rare: Vec<(u32, u64)> = Vec::new();
+    for (&h, &(ca, _)) in counts_a {
+        if let Some(&(cb, _)) = counts_b.get(&h) {
+            let score = ca.saturating_add(cb);
+            rare.push((score, h));
+        }
+    }
+    if rare.is_empty() {
+        return None;
+    }
+    let inspect = rare.len().min(8);
+    rare.select_nth_unstable(inspect - 1);
+    rare.truncate(inspect);
+    rare.sort_unstable();
+
+    // Combine lowest-frequency shared hashes with evenly-spaced position samples across `a`
+    // so every large reordered/repeated block is discovered even when unique decoy lines
+    // occupy every low-frequency slot.
+    let mut candidate_hashes: Vec<(u32, u64)> = Vec::with_capacity(inspect + POSITION_SAMPLES);
+    let mut seen: std::collections::HashSet<u64> =
+        std::collections::HashSet::with_capacity(inspect + POSITION_SAMPLES + 8);
+    for (score, h) in rare {
+        if seen.insert(h) {
+            candidate_hashes.push((score, h));
+        }
+    }
+    if n > 0 {
+        let sample_count = n.min(POSITION_SAMPLES);
+        for i in 0..sample_count {
+            let idx = if sample_count == 1 {
+                0
+            } else {
+                i * (n - 1) / (sample_count - 1)
+            };
+            let h = a[idx];
+            if let (Some(&(ca, _)), Some(&(cb, _))) = (counts_a.get(&h), counts_b.get(&h))
+                && seen.insert(h)
+            {
+                candidate_hashes.push((ca.saturating_add(cb), h));
+            }
+        }
+    }
+    // Expand rarer block-specific hashes before file-wide separators.
+    candidate_hashes.sort_unstable();
+
+    let mut map_a: std::collections::HashMap<u64, Vec<usize>> =
+        std::collections::HashMap::with_capacity(candidate_hashes.len());
+    let mut map_b: std::collections::HashMap<u64, Vec<usize>> =
+        std::collections::HashMap::with_capacity(candidate_hashes.len());
+    for (i, &h) in a.iter().enumerate() {
+        if seen.contains(&h) {
+            map_a.entry(h).or_default().push(i);
+        }
+    }
+    for (i, &h) in b.iter().enumerate() {
+        if seen.contains(&h) {
+            map_b.entry(h).or_default().push(i);
+        }
+    }
+
+    let mut discovered: std::collections::HashMap<isize, Vec<(usize, usize)>> =
+        std::collections::HashMap::new();
+    let mut all_runs: Vec<DiffRun> = Vec::new();
+    let mut total_steps = 0usize;
+
+    for (_, pivot_hash) in candidate_hashes {
+        if total_steps >= MAX_TOTAL_EXPAND_STEPS {
+            break;
+        }
+        let Some(raw_a) = map_a.remove(&pivot_hash) else {
+            continue;
+        };
+        let Some(raw_b) = map_b.remove(&pivot_hash) else {
+            continue;
+        };
+        let pos_a = downsample_positions(raw_a, MAX_POSITIONS_PER_HASH);
+        let pos_b = downsample_positions(raw_b, MAX_POSITIONS_PER_HASH);
+        let mut hash_runs: Vec<DiffRun> = Vec::new();
+        let mut hash_steps = 0usize;
+
+        'outer: for &pa in &pos_a {
+            for &pb in &pos_b {
+                if hash_steps >= MAX_HASH_EXPAND_STEPS || total_steps >= MAX_TOTAL_EXPAND_STEPS {
+                    break 'outer;
+                }
+                let diag = pa as isize - pb as isize;
+                if let Some(intervals) = discovered.get(&diag)
+                    && intervals.iter().any(|&(lo, hi)| pa >= lo && pa < hi)
+                {
+                    continue;
+                }
+                let mut lo_a = pa;
+                let mut lo_b = pb;
+                while lo_a > 0 && lo_b > 0 && a[lo_a - 1] == b[lo_b - 1] {
+                    lo_a -= 1;
+                    lo_b -= 1;
+                }
+                let mut hi_a = pa + 1;
+                let mut hi_b = pb + 1;
+                while hi_a < n && hi_b < m && a[hi_a] == b[hi_b] {
+                    hi_a += 1;
+                    hi_b += 1;
+                }
+                let run_len = hi_a - lo_a;
+                hash_steps = hash_steps.saturating_add(run_len);
+                total_steps = total_steps.saturating_add(run_len);
+                discovered.entry(diag).or_default().push((lo_a, hi_a));
+                if run_len >= MIN_RUN_LEN {
+                    hash_runs.push(DiffRun {
+                        lo_a,
+                        lo_b,
+                        len: run_len,
+                    });
+                }
+            }
+        }
+
+        // Deduplicate shifted diagonals within a periodic block so one large block
+        // cannot crowd out smaller blocks in the global chain DP.
+        hash_runs.sort_unstable_by(|x, y| {
+            y.len
+                .cmp(&x.len)
+                .then(x.lo_a.cmp(&y.lo_a))
+                .then(x.lo_b.cmp(&y.lo_b))
+        });
+        let mut kept_for_hash: Vec<DiffRun> = Vec::new();
+        for run in hash_runs {
+            if kept_for_hash.len() >= MAX_RUNS_PER_HASH {
+                break;
+            }
+            let shadowed = kept_for_hash.iter().any(|kept| {
+                overlap_len(run.lo_a, run.len, kept.lo_a, kept.len) * 2 >= run.len
+                    && overlap_len(run.lo_b, run.len, kept.lo_b, kept.len) * 2 >= run.len
+            });
+            if !shadowed {
+                kept_for_hash.push(run);
+            }
+        }
+        all_runs.extend(kept_for_hash);
+    }
+
+    if all_runs.is_empty() {
+        return None;
+    }
+
+    all_runs.sort_unstable_by(|x, y| {
+        y.len
+            .cmp(&x.len)
+            .then(x.lo_a.cmp(&y.lo_a))
+            .then(x.lo_b.cmp(&y.lo_b))
+    });
+    let mut runs: Vec<DiffRun> = Vec::with_capacity(all_runs.len().min(MAX_CHAIN_RUNS));
+    for run in all_runs {
+        if runs.len() >= MAX_CHAIN_RUNS {
+            break;
+        }
+        let shadowed = runs.iter().any(|kept| {
+            overlap_len(run.lo_a, run.len, kept.lo_a, kept.len) * 4 >= run.len * 3
+                && overlap_len(run.lo_b, run.len, kept.lo_b, kept.len) * 4 >= run.len * 3
+        });
+        if !shadowed {
+            runs.push(run);
+        }
+    }
+    if runs.is_empty() {
+        return None;
+    }
+
+    // Solve exact maximum-weight non-overlapping increasing chain DP over candidate runs
+    // so multi-block reorders (e.g. [A, B, C, D] -> [B, D, C, A]) select the highest-weight
+    // combination of blocks rather than greedily anchoring on one slightly larger block.
+    runs.sort_unstable_by(|x, y| {
+        x.lo_a
+            .cmp(&y.lo_a)
+            .then(x.lo_b.cmp(&y.lo_b))
+            .then(y.len.cmp(&x.len))
+    });
+    let k = runs.len();
+    let run_skew = |run: DiffRun| -> u128 {
+        let mid_a = (run.lo_a + run.len / 2) as u128;
+        let mid_b = (run.lo_b + run.len / 2) as u128;
+        (mid_a * m as u128).abs_diff(mid_b * n as u128)
+    };
+    let mut dp_weight: Vec<usize> = vec![0; k];
+    let mut dp_skew: Vec<u128> = vec![0; k];
+    let mut prev: Vec<Option<usize>> = vec![None; k];
+    let mut best_end = 0usize;
+
+    for i in 0..k {
+        let skew_i = run_skew(runs[i]);
+        let mut best_w = runs[i].len;
+        let mut best_s = skew_i;
+        let mut best_p = None;
+        for j in 0..i {
+            if runs[j].lo_a + runs[j].len <= runs[i].lo_a
+                && runs[j].lo_b + runs[j].len <= runs[i].lo_b
+            {
+                let cand_w = dp_weight[j].saturating_add(runs[i].len);
+                let cand_s = dp_skew[j].saturating_add(skew_i);
+                if cand_w > best_w || (cand_w == best_w && cand_s < best_s) {
+                    best_w = cand_w;
+                    best_s = cand_s;
+                    best_p = Some(j);
+                }
+            }
+        }
+        dp_weight[i] = best_w;
+        dp_skew[i] = best_s;
+        prev[i] = best_p;
+        if best_w > dp_weight[best_end]
+            || (best_w == dp_weight[best_end] && best_s < dp_skew[best_end])
+        {
+            best_end = i;
+        }
+    }
+
+    let total_weight = dp_weight[best_end];
+    if total_weight < MIN_RUN_LEN {
+        return None;
+    }
+    let mut chain = Vec::new();
+    let mut cur = Some(best_end);
+    while let Some(idx) = cur {
+        chain.push(runs[idx]);
+        cur = prev[idx];
+    }
+    chain.reverse();
+    Some(DiffRunChain {
+        runs: chain,
+        weight: total_weight,
+    })
+}
+
+/// Linear-space Myers (1986) middle-snake divide point for exact LCS splitting.
+fn myers_middle_snake(a: &[u64], b: &[u64]) -> Option<(usize, usize, usize, usize)> {
+    const NEG_INF: isize = isize::MIN / 4;
+    let n = a.len();
+    let m = b.len();
+    if n == 0 || m == 0 {
+        return None;
+    }
+    let n_i = n as isize;
+    let m_i = m as isize;
+    let delta = n_i - m_i;
+    let odd = (delta & 1) != 0;
+    let max_d = (n + m).div_ceil(2);
+    let offset = max_d as isize + 1;
+    let size = 2 * max_d + 3;
+    let mut vf = vec![NEG_INF; size];
+    let mut vb = vec![NEG_INF; size];
+
+    let mut x0_init = 0usize;
+    while x0_init < n && x0_init < m && a[x0_init] == b[x0_init] {
+        x0_init += 1;
+    }
+    vf[offset as usize] = x0_init as isize;
+    if x0_init == n && x0_init == m {
+        return Some((0, 0, n, m));
+    }
+
+    let mut u0_init = 0usize;
+    while u0_init < n && u0_init < m && a[n - 1 - u0_init] == b[m - 1 - u0_init] {
+        u0_init += 1;
+    }
+    vb[offset as usize] = u0_init as isize;
+    if !odd && delta == 0 && vf[offset as usize] + vb[offset as usize] >= n_i {
+        return Some((n - u0_init, m - u0_init, n, m));
+    }
+
+    for d in 1..=max_d {
+        let d_i = d as isize;
+
+        // Forward sweep on diagonal k = x - y.
+        let mut k = -d_i;
+        while k <= d_i {
+            let idx = (k + offset) as usize;
+            let from_down = if k < d_i && vf[idx + 1] >= 0 && vf[idx + 1] - k <= m_i {
+                vf[idx + 1]
+            } else {
+                NEG_INF
+            };
+            let from_right = if k > -d_i && vf[idx - 1] >= 0 && vf[idx - 1] < n_i {
+                vf[idx - 1] + 1
+            } else {
+                NEG_INF
+            };
+            let mut x = from_down.max(from_right);
+            if x < 0 {
+                vf[idx] = NEG_INF;
+                k += 2;
+                continue;
+            }
+            let mut y = x - k;
+            let x_start = x;
+            let y_start = y;
+            while (x as usize) < n && (y as usize) < m && a[x as usize] == b[y as usize] {
+                x += 1;
+                y += 1;
+            }
+            vf[idx] = x;
+            if odd && k >= delta - (d_i - 1) && k <= delta + (d_i - 1) {
+                let c = delta - k;
+                let rev_idx = (c + offset) as usize;
+                if vb[rev_idx] >= 0 && x + vb[rev_idx] >= n_i {
+                    let sx = x_start as usize;
+                    let sy = y_start as usize;
+                    let ex = x as usize;
+                    let ey = y as usize;
+                    if sx + sy < n + m && (ex > 0 || ey > 0) {
+                        return Some((sx, sy, ex, ey));
+                    }
+                }
+            }
+            k += 2;
+        }
+
+        // Backward sweep on reverse diagonal c = u - v (u = n - x, v = m - y).
+        let mut c = -d_i;
+        while c <= d_i {
+            let rev_idx = (c + offset) as usize;
+            let from_up = if c < d_i && vb[rev_idx + 1] >= 0 && vb[rev_idx + 1] - c <= m_i {
+                vb[rev_idx + 1]
+            } else {
+                NEG_INF
+            };
+            let from_left = if c > -d_i && vb[rev_idx - 1] >= 0 && vb[rev_idx - 1] < n_i {
+                vb[rev_idx - 1] + 1
+            } else {
+                NEG_INF
+            };
+            let mut u = from_up.max(from_left);
+            if u < 0 {
+                vb[rev_idx] = NEG_INF;
+                c += 2;
+                continue;
+            }
+            let mut v = u - c;
+            let u_start = u;
+            let v_start = v;
+            while (u as usize) < n
+                && (v as usize) < m
+                && a[n - 1 - u as usize] == b[m - 1 - v as usize]
+            {
+                u += 1;
+                v += 1;
+            }
+            vb[rev_idx] = u;
+            if !odd && c >= delta - d_i && c <= delta + d_i {
+                let k_fwd = delta - c;
+                let fwd_idx = (k_fwd + offset) as usize;
+                if vf[fwd_idx] >= 0 && vf[fwd_idx] + u >= n_i {
+                    let sx = (n_i - u) as usize;
+                    let sy = (m_i - v) as usize;
+                    let ex = (n_i - u_start) as usize;
+                    let ey = (m_i - v_start) as usize;
+                    if sx + sy < n + m && (ex > 0 || ey > 0) {
+                        return Some((sx, sy, ex, ey));
+                    }
+                }
+            }
+            c += 2;
+        }
+    }
+    None
+}
+
+enum DiffWork<'a> {
+    Borrowed(&'a [u64], &'a [u64]),
+    Owned(Vec<u64>, Vec<u64>),
+}
+
+impl DiffWork<'_> {
+    fn slices(&self) -> (&[u64], &[u64]) {
+        match self {
+            Self::Borrowed(a, b) => (a, b),
+            Self::Owned(a, b) => (a.as_slice(), b.as_slice()),
+        }
+    }
+}
+
+fn trim_common_ends<'a>(old: &'a [u64], new: &'a [u64]) -> (&'a [u64], &'a [u64]) {
+    let mut start = 0usize;
+    let min_len = old.len().min(new.len());
+    while start < min_len && old[start] == new[start] {
+        start += 1;
+    }
+    let mut old_end = old.len();
+    let mut new_end = new.len();
+    while old_end > start && new_end > start && old[old_end - 1] == new[new_end - 1] {
+        old_end -= 1;
+        new_end -= 1;
+    }
+    (&old[start..old_end], &new[start..new_end])
+}
+
+fn strip_disjoint_slices(
+    a: &[u64],
+    b: &[u64],
+    counts_a: &std::collections::HashMap<u64, (u32, usize)>,
+    counts_b: &std::collections::HashMap<u64, (u32, usize)>,
+) -> Option<(Vec<u64>, Vec<u64>)> {
+    let has_disjoint_a = counts_a.keys().any(|h| !counts_b.contains_key(h));
+    let has_disjoint_b = counts_b.keys().any(|h| !counts_a.contains_key(h));
+    if !has_disjoint_a && !has_disjoint_b {
+        return None;
+    }
+    let shared_a = a
+        .iter()
+        .copied()
+        .filter(|h| counts_b.contains_key(h))
+        .collect();
+    let shared_b = b
+        .iter()
+        .copied()
+        .filter(|h| counts_a.contains_key(h))
+        .collect();
+    Some((shared_a, shared_b))
+}
+
+fn is_within_exact_myers_budget(old: &[u64], new: &[u64]) -> bool {
+    let (a0, b0) = trim_common_ends(old, new);
+    if a0.is_empty() || b0.is_empty() || a0.len() + b0.len() <= MAX_MIDDLE_SNAKE_SUM {
+        return true;
+    }
+    if myers_bounded(a0, b0, MAX_MYERS_DISTANCE).is_some() {
+        return true;
+    }
+    let mut counts_a: std::collections::HashMap<u64, (u32, usize)> =
+        std::collections::HashMap::with_capacity(a0.len().min(65_536));
+    for (i, &h) in a0.iter().enumerate() {
+        counts_a
+            .entry(h)
+            .and_modify(|(c, _)| *c = c.saturating_add(1))
+            .or_insert((1, i));
+    }
+    let mut counts_b: std::collections::HashMap<u64, (u32, usize)> =
+        std::collections::HashMap::with_capacity(b0.len().min(65_536));
+    for (i, &h) in b0.iter().enumerate() {
+        counts_b
+            .entry(h)
+            .and_modify(|(c, _)| *c = c.saturating_add(1))
+            .or_insert((1, i));
+    }
+    let Some((shared_a, shared_b)) = strip_disjoint_slices(a0, b0, &counts_a, &counts_b) else {
+        return false;
+    };
+    let (core_a, core_b) = trim_common_ends(&shared_a, &shared_b);
+    core_a.is_empty()
+        || core_b.is_empty()
+        || core_a.len() + core_b.len() <= MAX_MIDDLE_SNAKE_SUM
+        || myers_bounded(core_a, core_b, MAX_MYERS_DISTANCE).is_some()
+}
+
+/// Compute provably globally-minimal LCS `(added, removed)` counts whenever the
+/// reduced diff fits within the shared exact-Myers budget (matching `git diff --minimal`).
+/// Returns `None` when the file pair exceeds that budget so both summary and patch
+/// delegate to standard `git diff --no-index` with identical flags.
+fn try_exact_myers_counts(old: &[u64], new: &[u64]) -> Option<(u32, u32)> {
+    let mut total_added = 0usize;
+    let mut total_removed = 0usize;
+    let (a0, b0) = trim_common_ends(old, new);
+    if a0.is_empty() {
+        return Some((u32::try_from(b0.len()).unwrap_or(u32::MAX), 0));
+    }
+    if b0.is_empty() {
+        return Some((0, u32::try_from(a0.len()).unwrap_or(u32::MAX)));
+    }
+    if let Some((add, rem)) = myers_bounded(a0, b0, (a0.len() + b0.len()).min(MAX_MYERS_DISTANCE)) {
+        return Some((
+            u32::try_from(add).unwrap_or(u32::MAX),
+            u32::try_from(rem).unwrap_or(u32::MAX),
+        ));
+    }
+    let mut counts_a: std::collections::HashMap<u64, (u32, usize)> =
+        std::collections::HashMap::with_capacity(a0.len().min(65_536));
+    for (i, &h) in a0.iter().enumerate() {
+        counts_a
+            .entry(h)
+            .and_modify(|(c, _)| *c = c.saturating_add(1))
+            .or_insert((1, i));
+    }
+    let mut counts_b: std::collections::HashMap<u64, (u32, usize)> =
+        std::collections::HashMap::with_capacity(b0.len().min(65_536));
+    for (i, &h) in b0.iter().enumerate() {
+        counts_b
+            .entry(h)
+            .and_modify(|(c, _)| *c = c.saturating_add(1))
+            .or_insert((1, i));
+    }
+    let reduced_owned = strip_disjoint_slices(a0, b0, &counts_a, &counts_b);
+    let (core_a, core_b) = if let Some((ref shared_a, ref shared_b)) = reduced_owned {
+        total_removed = total_removed.saturating_add(a0.len().saturating_sub(shared_a.len()));
+        total_added = total_added.saturating_add(b0.len().saturating_sub(shared_b.len()));
+        trim_common_ends(shared_a, shared_b)
+    } else {
+        (a0, b0)
+    };
+    if core_a.is_empty() {
+        total_added = total_added.saturating_add(core_b.len());
+        return Some((
+            u32::try_from(total_added).unwrap_or(u32::MAX),
+            u32::try_from(total_removed).unwrap_or(u32::MAX),
+        ));
+    }
+    if core_b.is_empty() {
+        total_removed = total_removed.saturating_add(core_a.len());
+        return Some((
+            u32::try_from(total_added).unwrap_or(u32::MAX),
+            u32::try_from(total_removed).unwrap_or(u32::MAX),
+        ));
+    }
+    if let Some((add, rem)) = myers_bounded(
+        core_a,
+        core_b,
+        (core_a.len() + core_b.len()).min(MAX_MYERS_DISTANCE),
+    ) {
+        total_added = total_added.saturating_add(add);
+        total_removed = total_removed.saturating_add(rem);
+        return Some((
+            u32::try_from(total_added).unwrap_or(u32::MAX),
+            u32::try_from(total_removed).unwrap_or(u32::MAX),
+        ));
+    }
+    if core_a.len() + core_b.len() > MAX_MIDDLE_SNAKE_SUM {
+        return None;
+    }
+    let mut stack: Vec<DiffWork<'_>> = vec![DiffWork::Borrowed(core_a, core_b)];
+    while let Some(item) = stack.pop() {
+        let (a_raw, b_raw) = item.slices();
+        let (a, b) = trim_common_ends(a_raw, b_raw);
+        let n = a.len();
+        let m = b.len();
+        if n == 0 {
+            total_added = total_added.saturating_add(m);
+            continue;
+        }
+        if m == 0 {
+            total_removed = total_removed.saturating_add(n);
+            continue;
+        }
+        if let Some((add, rem)) = myers_bounded(a, b, (n + m).min(MAX_MYERS_DISTANCE)) {
+            total_added = total_added.saturating_add(add);
+            total_removed = total_removed.saturating_add(rem);
+            continue;
+        }
+        let (sx, sy, ex, ey) = myers_middle_snake(a, b)?;
+        if ex < n || ey < m {
+            stack.push(DiffWork::Owned(a[ex..].to_vec(), b[ey..].to_vec()));
+        }
+        if sx > 0 || sy > 0 {
+            stack.push(DiffWork::Owned(a[..sx].to_vec(), b[..sy].to_vec()));
+        }
+    }
+    Some((
+        u32::try_from(total_added).unwrap_or(u32::MAX),
+        u32::try_from(total_removed).unwrap_or(u32::MAX),
+    ))
+}
+
+fn try_exact_pair_line_stats(
+    old: &StreamedFileSummary,
+    new: &StreamedFileSummary,
+) -> Option<(Option<u32>, Option<u32>)> {
+    if old.is_binary || new.is_binary {
+        return Some((None, None));
+    }
+    if old.size.saturating_add(new.size) > MAX_MINIMAL_BYTES {
+        return None;
+    }
+    let (Some(oh), Some(nh)) = (&old.line_hashes, &new.line_hashes) else {
+        return None;
+    };
+    let (a, r) = try_exact_myers_counts(oh, nh)?;
+    Some((Some(a), Some(r)))
+}
+
+fn parse_git_numstat(output: &str) -> Result<(Option<u32>, Option<u32>)> {
+    if output.is_empty() {
+        return Ok((Some(0), Some(0)));
+    }
+    let mut parts = output.split('\t');
+    let added_raw = parts.next().context("missing numstat added column")?;
+    let removed_raw = parts.next().context("missing numstat removed column")?;
+    if added_raw == "-" || removed_raw == "-" {
+        return Ok((None, None));
+    }
+    let added = added_raw
+        .parse::<u64>()
+        .context("invalid numstat added count")?;
+    let removed = removed_raw
+        .parse::<u64>()
+        .context("invalid numstat removed count")?;
+    Ok((
+        Some(u32::try_from(added).unwrap_or(u32::MAX)),
+        Some(u32::try_from(removed).unwrap_or(u32::MAX)),
+    ))
+}
+
+async fn git_numstat_contents_and_file(
+    old: &Contents,
+    new_target: &Path,
+) -> Result<(Option<u32>, Option<u32>)> {
+    let temp = tempfile::tempdir()?;
+    let before = temp.path().join("before");
+    let after = temp.path().join("after");
+    let old_clone = old.clone();
+    let before_write = before.clone();
+    tokio::task::spawn_blocking(move || old_clone.write_to(&before_write))
+        .await
+        .context("写入旧文件临时快照失败")??;
+    let mut src = tokio::fs::File::open(new_target).await?;
+    let mut dst = tokio::fs::File::create(&after).await?;
+    tokio::io::copy(&mut src, &mut dst).await?;
+    drop(dst);
+    let (out, _) = no_index_with_mode(&before, &after, true, false).await?;
+    parse_git_numstat(&out)
+}
+
+async fn git_numstat_contents_pair(
+    old: &Contents,
+    new: &Contents,
+) -> Result<(Option<u32>, Option<u32>)> {
+    let temp = tempfile::tempdir()?;
+    let before = temp.path().join("before");
+    let after = temp.path().join("after");
+    let old_clone = old.clone();
+    let new_clone = new.clone();
+    let before_write = before.clone();
+    let after_write = after.clone();
+    tokio::task::spawn_blocking(move || -> Result<()> {
+        old_clone.write_to(&before_write)?;
+        new_clone.write_to(&after_write)?;
+        Ok(())
+    })
+    .await
+    .context("写入文件临时快照失败")??;
+    let (out, _) = no_index_with_mode(&before, &after, true, false).await?;
+    parse_git_numstat(&out)
+}
+
+fn diff_counts_with_distance(old: &[u64], new: &[u64], max_myers: usize) -> (usize, usize) {
+    let mut total_added = 0usize;
+    let mut total_removed = 0usize;
+    let mut stack: Vec<DiffWork<'_>> = vec![DiffWork::Borrowed(old, new)];
+    let mut splits = 0usize;
+
+    while let Some(item) = stack.pop() {
+        let (a_raw, b_raw) = item.slices();
+        let (a, b) = trim_common_ends(a_raw, b_raw);
+        let n = a.len();
+        let m = b.len();
+        if n == 0 {
+            total_added = total_added.saturating_add(m);
+            continue;
+        }
+        if m == 0 {
+            total_removed = total_removed.saturating_add(n);
+            continue;
+        }
+        let max_d = (n + m).min(max_myers);
+        if let Some((add, rem)) = myers_bounded(a, b, max_d) {
+            total_added = total_added.saturating_add(add);
+            total_removed = total_removed.saturating_add(rem);
+            continue;
+        }
+
+        // Large edit (> max_myers): first build frequency tables and strip lines that
+        // exist only on one side. Because disjoint lines can never participate in any
+        // common subsequence, stripping them preserves the exact LCS length while
+        // immediately aligning repeated unchanged separators/blocks.
+        let mut counts_a: std::collections::HashMap<u64, (u32, usize)> =
+            std::collections::HashMap::with_capacity(n.min(65_536));
+        for (i, &h) in a.iter().enumerate() {
+            counts_a
+                .entry(h)
+                .and_modify(|(c, _)| *c = c.saturating_add(1))
+                .or_insert((1, i));
+        }
+        let mut counts_b: std::collections::HashMap<u64, (u32, usize)> =
+            std::collections::HashMap::with_capacity(m.min(65_536));
+        for (i, &h) in b.iter().enumerate() {
+            counts_b
+                .entry(h)
+                .and_modify(|(c, _)| *c = c.saturating_add(1))
+                .or_insert((1, i));
+        }
+
+        if let Some((shared_a, shared_b)) = strip_disjoint_slices(a, b, &counts_a, &counts_b) {
+            total_removed = total_removed.saturating_add(n.saturating_sub(shared_a.len()));
+            total_added = total_added.saturating_add(m.saturating_sub(shared_b.len()));
+            if !shared_a.is_empty() && !shared_b.is_empty() {
+                stack.push(DiffWork::Owned(shared_a, shared_b));
+            } else {
+                total_removed = total_removed.saturating_add(shared_a.len());
+                total_added = total_added.saturating_add(shared_b.len());
+            }
+            continue;
+        }
+
+        // At this point every line hash in `a` and `b` appears on both sides.
+        // Prefer exact linear-space Myers middle-snake for all subproblems within budget
+        // so multi-block reorders, unique dividers, and repeated separators always match
+        // the globally optimal LCS (`git diff --no-index`).
+        if n + m <= MAX_MIDDLE_SNAKE_SUM
+            && let Some((sx, sy, ex, ey)) = myers_middle_snake(a, b)
+        {
+            if ex < n || ey < m {
+                stack.push(DiffWork::Owned(a[ex..].to_vec(), b[ey..].to_vec()));
+            }
+            if sx > 0 || sy > 0 {
+                stack.push(DiffWork::Owned(a[..sx].to_vec(), b[..sy].to_vec()));
+            }
+            continue;
+        }
+
+        // Gigantic slice (> MAX_MIDDLE_SNAKE_SUM): compare the Patience unique-line
+        // backbone against the maximum-weight non-overlapping chain of contiguous
+        // shared blocks so neither a small unique divider nor a single greedy block
+        // can override a higher-weight multi-block alignment.
+        if splits < MAX_DIFF_WORK_SPLITS {
+            let anchors = patience_anchors(a, &counts_a, &counts_b);
+            let patience_cov = patience_coverage(a, b, &anchors);
+            let hist_chain = histogram_best_chain(a, b, &counts_a, &counts_b);
+            if let Some(chain) = hist_chain
+                && chain.weight > patience_cov
+            {
+                splits = splits.saturating_add(1);
+                let mut subproblems: Vec<(Vec<u64>, Vec<u64>)> =
+                    Vec::with_capacity(chain.runs.len() + 1);
+                let mut cur_a = 0usize;
+                let mut cur_b = 0usize;
+                for run in chain.runs {
+                    if run.lo_a > cur_a || run.lo_b > cur_b {
+                        subproblems
+                            .push((a[cur_a..run.lo_a].to_vec(), b[cur_b..run.lo_b].to_vec()));
+                    }
+                    cur_a = run.lo_a + run.len;
+                    cur_b = run.lo_b + run.len;
+                }
+                if cur_a < n || cur_b < m {
+                    subproblems.push((a[cur_a..].to_vec(), b[cur_b..].to_vec()));
+                }
+                for (sa, sb) in subproblems.into_iter().rev() {
+                    stack.push(DiffWork::Owned(sa, sb));
+                }
+                continue;
+            }
+
+            if !anchors.is_empty() {
+                splits = splits.saturating_add(1);
+                let mut subproblems: Vec<(Vec<u64>, Vec<u64>)> =
+                    Vec::with_capacity(anchors.len() + 1);
+                let mut cur_a = 0usize;
+                let mut cur_b = 0usize;
+                for (ia, ib) in anchors {
+                    if ia > cur_a || ib > cur_b {
+                        subproblems.push((a[cur_a..ia].to_vec(), b[cur_b..ib].to_vec()));
+                    }
+                    cur_a = ia + 1;
+                    cur_b = ib + 1;
+                }
+                if cur_a < n || cur_b < m {
+                    subproblems.push((a[cur_a..].to_vec(), b[cur_b..].to_vec()));
+                }
+                for (sa, sb) in subproblems.into_iter().rev() {
+                    stack.push(DiffWork::Owned(sa, sb));
+                }
+                continue;
+            }
+
+            // Gigantic repeated-pattern slice with no unique lines or >=16-line blocks:
+            // bisect proportionally so subproblems converge geometrically into exact Myers.
+            if n >= 2 && m >= 2 {
+                splits = splits.saturating_add(1);
+                let mid_a = n / 2;
+                let mid_b = m / 2;
+                stack.push(DiffWork::Owned(a[mid_a..].to_vec(), b[mid_b..].to_vec()));
+                stack.push(DiffWork::Owned(a[..mid_a].to_vec(), b[..mid_b].to_vec()));
+                continue;
+            }
+        }
+
+        total_added = total_added.saturating_add(m);
+        total_removed = total_removed.saturating_add(n);
+    }
+
+    (total_added, total_removed)
+}
+
+fn myers_diff_counts(old: &[u64], new: &[u64]) -> (u32, u32) {
+    let (added, removed) = diff_counts_with_distance(old, new, MAX_MYERS_DISTANCE);
+    (
+        u32::try_from(added).unwrap_or(u32::MAX),
+        u32::try_from(removed).unwrap_or(u32::MAX),
+    )
+}
+
+fn compute_line_stats(
+    old: Option<&StreamedFileSummary>,
+    new: Option<&StreamedFileSummary>,
+) -> (Option<u32>, Option<u32>) {
+    match (old, new) {
+        (None, Some(n)) => {
+            if n.is_binary {
+                (None, None)
+            } else {
+                (Some(n.line_count), Some(0))
+            }
+        }
+        (Some(o), None) => {
+            if o.is_binary {
+                (None, None)
+            } else {
+                (Some(0), Some(o.line_count))
+            }
+        }
+        (Some(o), Some(n)) => {
+            if o.is_binary || n.is_binary {
+                return (None, None);
+            }
+            match (&o.line_hashes, &n.line_hashes) {
+                (Some(oh), Some(nh)) => {
+                    let (a, r) = myers_diff_counts(oh, nh);
+                    (Some(a), Some(r))
+                }
+                _ => (Some(n.line_count), Some(o.line_count)),
+            }
+        }
+        (None, None) => (Some(0), Some(0)),
+    }
+}
+
+fn verify_contained_regular_parent(
+    root: &Path,
+    canonical_root: &Path,
+    relative: &str,
+    checked_dirs: &mut std::collections::HashMap<PathBuf, bool>,
+) -> Result<bool> {
+    validate_path(relative)?;
+    let rel_path = Path::new(relative);
+    if let Some(parent) = rel_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        let mut cur = PathBuf::new();
+        for component in parent.components() {
+            if !matches!(component, std::path::Component::Normal(_)) {
+                bail!("路径必须位于项目目录内");
+            }
+            cur.push(component);
+            if let Some(&ok) = checked_dirs.get(&cur) {
+                if !ok {
+                    return Ok(false);
+                }
+                continue;
+            }
+            let candidate = root.join(&cur);
+            let meta = match candidate.symlink_metadata() {
+                Ok(meta) => meta,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                    checked_dirs.insert(cur, false);
+                    return Ok(false);
+                }
+                Err(err) => return Err(err.into()),
+            };
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                checked_dirs.insert(cur, false);
+                bail!("拒绝访问指向项目外部的路径");
+            }
+            let resolved = match candidate.canonicalize() {
+                Ok(resolved) => resolved,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                    checked_dirs.insert(cur, false);
+                    return Ok(false);
+                }
+                Err(err) => return Err(err.into()),
+            };
+            if !resolved.starts_with(canonical_root) {
+                checked_dirs.insert(cur, false);
+                bail!("拒绝访问指向项目外部的路径");
+            }
+            checked_dirs.insert(cur.clone(), true);
+        }
+    }
+    Ok(true)
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+struct DeltaManifestRef {
+    base: Object,
+    patch: Object,
+}
+
+#[derive(Serialize, Deserialize)]
+struct SnapshotDelta {
+    at: f64,
+    root_identity: Option<(u64, u64)>,
+    upserted_files: BTreeMap<String, Option<Contents>>,
+    deleted_files: Vec<String>,
+    upserted_modes: BTreeMap<String, u32>,
+    deleted_modes: Vec<String>,
+    truncated: bool,
+    unavailable: Option<String>,
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Snapshot {
     pub at: f64,
@@ -261,6 +1520,8 @@ pub struct Snapshot {
     files: BTreeMap<String, Option<Contents>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     manifest: Option<Object>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    delta_manifest: Option<DeltaManifestRef>,
     #[serde(skip)]
     storage: Option<PathBuf>,
     #[serde(default)]
@@ -311,6 +1572,7 @@ impl Snapshot {
             root_identity: None,
             files: BTreeMap::new(),
             manifest: None,
+            delta_manifest: None,
             storage: None,
             modes: BTreeMap::new(),
             truncated: false,
@@ -319,7 +1581,7 @@ impl Snapshot {
     }
     pub fn migrate_legacy(mut self, storage: &Path) -> Result<Self> {
         self.attach(storage);
-        if self.manifest.is_some() {
+        if self.manifest.is_some() || self.delta_manifest.is_some() {
             self.materialized()?;
             return Ok(self);
         }
@@ -334,6 +1596,10 @@ impl Snapshot {
         if let Some(manifest) = &self.manifest {
             keys.insert(manifest.key().to_owned());
         }
+        if let Some(delta) = &self.delta_manifest {
+            keys.insert(delta.base.key().to_owned());
+            keys.insert(delta.patch.key().to_owned());
+        }
         for contents in self.materialized()?.files.values().flatten() {
             if let Some(object) = contents.object() {
                 keys.insert(object.key().to_owned());
@@ -346,11 +1612,41 @@ impl Snapshot {
         if let Some(object) = &mut self.manifest {
             object.attach(storage)
         }
+        if let Some(delta) = &mut self.delta_manifest {
+            delta.base.attach(storage);
+            delta.patch.attach(storage);
+        }
         for contents in self.files.values_mut().flatten() {
             contents.attach(storage)
         }
     }
     fn materialized(&self) -> Result<Self> {
+        if let Some(delta) = &self.delta_manifest {
+            let mut result: Self = delta.base.read()?;
+            let patch: SnapshotDelta = delta.patch.read()?;
+            for key in patch.deleted_files {
+                result.files.remove(&key);
+            }
+            for (key, value) in patch.upserted_files {
+                result.files.insert(key, value);
+            }
+            for key in patch.deleted_modes {
+                result.modes.remove(&key);
+            }
+            for (key, mode) in patch.upserted_modes {
+                result.modes.insert(key, mode);
+            }
+            result.at = patch.at;
+            result.root_identity = patch.root_identity;
+            result.truncated = patch.truncated;
+            result.unavailable = patch.unavailable;
+            result.manifest = None;
+            result.delta_manifest = None;
+            if let Some(storage) = &self.storage {
+                result.attach(storage);
+            }
+            return Ok(result);
+        }
         let Some(manifest) = &self.manifest else {
             return Ok(self.clone());
         };
@@ -359,10 +1655,11 @@ impl Snapshot {
             result.attach(storage)
         }
         result.manifest = None;
+        result.delta_manifest = None;
         Ok(result)
     }
     fn persist(mut self) -> Result<Self> {
-        if self.manifest.is_some() {
+        if self.manifest.is_some() || self.delta_manifest.is_some() {
             return Ok(self);
         }
         if let Some(storage) = &self.storage {
@@ -378,36 +1675,125 @@ impl Snapshot {
         }
         Ok(self)
     }
+    fn persist_with_base(mut self, base: Option<&Self>) -> Result<Self> {
+        if self.manifest.is_some() || self.delta_manifest.is_some() {
+            return Ok(self);
+        }
+        if let Some(storage) = &self.storage
+            && let Some(base_snap) = base
+            && let Some(base_obj) = &base_snap.manifest
+            && let Ok(base_loaded) = base_snap.materialized()
+            && base_loaded.unavailable.is_none()
+            && base_loaded.root_identity == self.root_identity
+        {
+            let mut upserted_files = BTreeMap::new();
+            let mut deleted_files = Vec::new();
+            for (path, cur_val) in &self.files {
+                if base_loaded.files.get(path) != Some(cur_val) {
+                    upserted_files.insert(path.clone(), cur_val.clone());
+                }
+            }
+            for path in base_loaded.files.keys() {
+                if !self.files.contains_key(path) {
+                    deleted_files.push(path.clone());
+                }
+            }
+            let mut upserted_modes = BTreeMap::new();
+            let mut deleted_modes = Vec::new();
+            for (path, &mode) in &self.modes {
+                if base_loaded.modes.get(path) != Some(&mode) {
+                    upserted_modes.insert(path.clone(), mode);
+                }
+            }
+            for path in base_loaded.modes.keys() {
+                if !self.modes.contains_key(path) {
+                    deleted_modes.push(path.clone());
+                }
+            }
+            // Only emit a DeltaManifest when it touches fewer entries than a full tree.
+            if upserted_files.len().saturating_add(deleted_files.len()) * 2
+                <= base_loaded.files.len()
+            {
+                let delta = SnapshotDelta {
+                    at: self.at,
+                    root_identity: self.root_identity,
+                    upserted_files,
+                    deleted_files,
+                    upserted_modes,
+                    deleted_modes,
+                    truncated: self.truncated,
+                    unavailable: self.unavailable.clone(),
+                };
+                let patch = snapshot_storage::save_json(storage, &delta)?;
+                let mut base_ref = base_obj.clone();
+                base_ref.attach(storage);
+                self.files.clear();
+                self.modes.clear();
+                self.delta_manifest = Some(DeltaManifestRef {
+                    base: base_ref,
+                    patch,
+                });
+                self.unavailable = Some("快照使用独立存储，请使用新版 Server 读取。".into());
+                self.root_identity = None;
+                return Ok(self);
+            }
+        }
+        self.persist()
+    }
+    #[cfg(test)]
     pub async fn capture_stored(root: &Path, storage: &Path) -> Result<Self> {
-        Self::capture_with(root, Some(storage)).await
+        Self::capture_core(root, Some(storage), true, None).await
+    }
+    pub async fn capture_stored_with_base(
+        root: &Path,
+        storage: &Path,
+        base: Option<&Self>,
+    ) -> Result<Self> {
+        Self::capture_core(root, Some(storage), true, base).await
+    }
+    pub async fn capture_ephemeral_stored(root: &Path, storage: &Path) -> Result<Self> {
+        Self::capture_core(root, Some(storage), false, None).await
     }
     #[cfg(test)]
     pub async fn capture(root: &Path) -> Result<Self> {
-        Self::capture_with(root, None).await
+        Self::capture_core(root, None, false, None).await
     }
-    async fn capture_with(root: &Path, storage: Option<&Path>) -> Result<Self> {
-        tokio::time::timeout(Duration::from_secs(12), async {
+    async fn capture_core(
+        root: &Path,
+        storage: Option<&Path>,
+        persist_manifest: bool,
+        base_for_delta: Option<&Self>,
+    ) -> Result<Self> {
+        let capture_started = std::time::Instant::now();
+        let captured = tokio::time::timeout(Duration::from_secs(12), async {
             // Git keeps its tracked/ignored-file semantics. Ordinary directories
             // use a symlink-free inventory. Both retain every readable file.
             let excluded = storage.and_then(Path::parent);
+            let canonical_root = root.canonicalize()?;
             anyhow::ensure!(
-                !excluded.is_some_and(|state| root
-                    .canonicalize()
-                    .is_ok_and(|root| root.starts_with(state))),
+                !excluded.is_some_and(|state| canonical_root.starts_with(state)),
                 "项目目录位于 Server 状态目录内，无法安全采集文件快照"
             );
             let (paths, inventory_truncated) = inventory_with(root, excluded).await?;
+            let scanned_files = paths.len();
             let root_metadata = std::fs::metadata(root)?;
             let mut snapshot = Self {
                 at: now(),
                 root_identity: Some((root_metadata.dev(), root_metadata.ino())),
                 files: BTreeMap::new(),
                 manifest: None,
+                delta_manifest: None,
                 storage: storage.map(Path::to_owned),
                 modes: BTreeMap::new(),
                 truncated: inventory_truncated,
                 unavailable: None,
             };
+            let mut checked_dirs: std::collections::HashMap<PathBuf, bool> =
+                std::collections::HashMap::new();
+            let mut cache_hits = 0usize;
+            let mut new_objects = 0usize;
+            let mut any_dir_sync_needed = false;
+
             for path in &paths {
                 let path = path.as_str();
                 if snapshot.files.contains_key(path) {
@@ -426,22 +1812,34 @@ impl Snapshot {
                     snapshot.truncated = true;
                     continue;
                 }
-                let Some(target) = if_present(files::resolve(root, path))? else {
+                if !verify_contained_regular_parent(root, &canonical_root, path, &mut checked_dirs)?
+                {
                     snapshot.files.insert(path.into(), None);
                     continue;
-                };
-                if !target.is_file() {
+                }
+                if !metadata.is_file() {
                     snapshot.truncated = true;
                     continue;
                 }
+
+                // Authoritative Undo baselines always verify actual content bytes
+                // (never trusting mtime/size alone against same-size in-place edits).
                 let Some(file) =
-                    if_present(tokio::fs::File::open(target).await.map_err(Into::into))?
+                    if_present(tokio::fs::File::open(&target).await.map_err(Into::into))?
                 else {
                     snapshot.files.insert(path.into(), None);
                     continue;
                 };
-                let bytes = if let Some(storage) = storage {
-                    Contents::Object(snapshot_storage::save_file(storage, file).await?)
+                let bytes = if let Some(storage_dir) = storage {
+                    let (object, inserted) =
+                        snapshot_storage::save_seekable_file_batched(storage_dir, file).await?;
+                    if inserted {
+                        new_objects += 1;
+                        any_dir_sync_needed = true;
+                    } else {
+                        cache_hits += 1;
+                    }
+                    Contents::Object(object)
                 } else {
                     Contents::Legacy(read_chunks(file).await?)
                 };
@@ -452,33 +1850,288 @@ impl Snapshot {
             if snapshot.root_identity != Some((root_metadata.dev(), root_metadata.ino())) {
                 bail!("项目目录在采集时已改变，请核对工作区");
             }
-            tokio::task::spawn_blocking(move || snapshot.persist())
-                .await
-                .context("保存快照对象失败")?
+            if let Some(storage_dir) = storage
+                && any_dir_sync_needed
+            {
+                let dir_owned = storage_dir.to_owned();
+                tokio::task::spawn_blocking(move || snapshot_storage::sync_dir(&dir_owned))
+                    .await
+                    .context("同步快照目录失败")??;
+            }
+            let persisted = if persist_manifest {
+                let base_clone = base_for_delta.cloned();
+                tokio::task::spawn_blocking(move || snapshot.persist_with_base(base_clone.as_ref()))
+                    .await
+                    .context("保存快照对象失败")??
+            } else {
+                snapshot
+            };
+            Ok::<_, anyhow::Error>((persisted, scanned_files, cache_hits, new_objects))
         })
-        .await
-        .context("读取任务变更基线超时")?
+        .await;
+        let elapsed_ms = capture_started.elapsed().as_millis() as u64;
+        match captured {
+            Ok(Ok((snapshot, scanned_files, cache_hits, new_objects))) => {
+                if elapsed_ms >= 1_000 {
+                    tracing::warn!(
+                        target: "latte_work_server::snapshot",
+                        duration_ms = elapsed_ms,
+                        scanned_files = scanned_files,
+                        cache_hits = cache_hits,
+                        new_objects = new_objects,
+                        stored = storage.is_some(),
+                        "slow workspace snapshot capture"
+                    );
+                }
+                Ok(snapshot)
+            }
+            Ok(Err(err)) => {
+                tracing::error!(
+                    target: "latte_work_server::snapshot",
+                    duration_ms = elapsed_ms,
+                    stored = storage.is_some(),
+                    "workspace snapshot capture failed: {err:#}"
+                );
+                Err(err)
+            }
+            Err(_) => {
+                tracing::error!(
+                    target: "latte_work_server::snapshot",
+                    duration_ms = elapsed_ms,
+                    stored = storage.is_some(),
+                    "workspace snapshot capture timed out after 12s"
+                );
+                bail!("读取任务变更基线超时")
+            }
+        }
     }
     pub async fn summary(&self, root: &Path) -> Result<ChangeSummary> {
-        if self.manifest.is_none() && self.unavailable.is_some() {
+        if self.manifest.is_none() && self.delta_manifest.is_none() && self.unavailable.is_some() {
             return Ok(self.empty_summary());
         }
-        let current = Self::capture_with(root, self.storage.as_deref()).await?;
-        self.compare(&current).await
-    }
-    pub async fn compare(&self, current: &Self) -> Result<ChangeSummary> {
-        let before = self.clone();
-        let after = current.clone();
-        tokio::task::spawn_blocking(move || {
-            tokio::runtime::Handle::current().block_on(async move {
-                before
-                    .materialized()?
-                    .compare_loaded(&after.materialized()?)
-                    .await
-            })
+        let baseline_clone = self.clone();
+        let before = tokio::task::spawn_blocking(move || baseline_clone.materialized())
+            .await
+            .context("读取快照基线失败")??;
+        if before.unavailable.is_some() {
+            return Ok(before.empty_summary());
+        }
+        let excluded = self.storage.as_deref().and_then(Path::parent);
+        let canonical_root = root.canonicalize()?;
+        anyhow::ensure!(
+            !excluded.is_some_and(|state| canonical_root.starts_with(state)),
+            "项目目录位于 Server 状态目录内，无法安全采集文件快照"
+        );
+        let root_meta = std::fs::metadata(root)?;
+        if before.root_identity.is_some()
+            && before.root_identity != Some((root_meta.dev(), root_meta.ino()))
+        {
+            bail!("项目目录已改变，无法确认本轮变更");
+        }
+        let summary_started = std::time::Instant::now();
+        let outcome = tokio::time::timeout(Duration::from_secs(12), async {
+            let (current_list, mut current_truncated) = inventory_with(root, excluded).await?;
+            let current_set: std::collections::BTreeSet<String> =
+                current_list.into_iter().collect();
+            let mut all_paths: Vec<String> = before
+                .files
+                .keys()
+                .chain(current_set.iter())
+                .cloned()
+                .collect();
+            all_paths.sort();
+            all_paths.dedup();
+
+            let mut result = before.empty_summary();
+            let mut rev_digests: Vec<String> = Vec::new();
+            let mut checked_dirs: std::collections::HashMap<PathBuf, bool> =
+                std::collections::HashMap::new();
+
+            for path in all_paths {
+                let old = before.files.get(&path).and_then(Option::as_ref);
+                let mut live_summary: Option<StreamedFileSummary> = None;
+                let mut present_in_current = false;
+                if current_set.contains(&path) {
+                    let target = root.join(&path);
+                    match target.symlink_metadata() {
+                        Ok(meta) => {
+                            if meta.file_type().is_symlink() || !meta.is_file() {
+                                current_truncated = true;
+                                continue;
+                            }
+                            if verify_contained_regular_parent(
+                                root,
+                                &canonical_root,
+                                &path,
+                                &mut checked_dirs,
+                            )? {
+                                if let Some(file) = if_present(
+                                    tokio::fs::File::open(&target).await.map_err(Into::into),
+                                )? {
+                                    present_in_current = true;
+                                    // Pass 1 streams hash/size/line count with zero line-hash
+                                    // buffering so unchanged and newly added files stay O(1) RAM.
+                                    live_summary =
+                                        Some(stream_disk_file_summary(file, false).await?);
+                                } else {
+                                    present_in_current = true;
+                                }
+                            } else {
+                                present_in_current = true;
+                            }
+                        }
+                        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                            present_in_current = true;
+                        }
+                        Err(err) => return Err(err.into()),
+                    }
+                }
+
+                match (old, live_summary.as_ref()) {
+                    (None, None) => continue,
+                    (Some(old_contents), Some(new_sum))
+                        if old_contents.len() as u64 == new_sum.size
+                            && old_contents.digest() == new_sum.sha256 =>
+                    {
+                        continue;
+                    }
+                    (Some(_), None) if !present_in_current && current_truncated => {
+                        result.truncated = true;
+                        continue;
+                    }
+                    (None, Some(_)) if !before.files.contains_key(&path) && before.truncated => {
+                        result.truncated = true;
+                        continue;
+                    }
+                    (Some(old_contents), Some(new_sum)) => {
+                        let (added, removed, old_sha) = if new_sum.is_binary {
+                            (None, None, old_contents.digest())
+                        } else {
+                            let old_clone = old_contents.clone();
+                            let old_sum = tokio::task::spawn_blocking(move || {
+                                stream_contents_summary(&old_clone, true)
+                            })
+                            .await??;
+                            if old_sum.is_binary {
+                                (None, None, old_sum.sha256)
+                            } else {
+                                let target = root.join(&path);
+                                let new_with_lines = if let Some(file) = if_present(
+                                    tokio::fs::File::open(&target).await.map_err(Into::into),
+                                )? {
+                                    stream_disk_file_summary(file, true).await?
+                                } else {
+                                    stream_disk_file_summary(
+                                        tokio::fs::File::open(&target).await?,
+                                        true,
+                                    )
+                                    .await?
+                                };
+                                let (a, r) = if let Some(exact) =
+                                    try_exact_pair_line_stats(&old_sum, &new_with_lines)
+                                {
+                                    exact
+                                } else {
+                                    match git_numstat_contents_and_file(old_contents, &target).await
+                                    {
+                                        Ok(stats) => stats,
+                                        Err(_) => compute_line_stats(
+                                            Some(&old_sum),
+                                            Some(&new_with_lines),
+                                        ),
+                                    }
+                                };
+                                (a, r, old_sum.sha256)
+                            }
+                        };
+                        match (added, removed) {
+                            (Some(a), Some(r)) => {
+                                result.added = result.added.saturating_add(a);
+                                result.removed = result.removed.saturating_add(r);
+                            }
+                            _ => result.binary_files = result.binary_files.saturating_add(1),
+                        }
+                        rev_digests.push(format!("{}:{}", old_sha, new_sum.sha256));
+                        result.entries.push(TaskChange {
+                            path,
+                            status: "M".into(),
+                            added,
+                            removed,
+                            // Live workspace entries compare against mutable disk state and
+                            // must never advertise an immutable diff cache key.
+                            diff_key: None,
+                        });
+                    }
+                    (None, Some(new_sum)) => {
+                        let (added, removed) = compute_line_stats(None, Some(new_sum));
+                        match (added, removed) {
+                            (Some(a), Some(r)) => {
+                                result.added = result.added.saturating_add(a);
+                                result.removed = result.removed.saturating_add(r);
+                            }
+                            _ => result.binary_files = result.binary_files.saturating_add(1),
+                        }
+                        rev_digests.push(format!(":{}", new_sum.sha256));
+                        result.entries.push(TaskChange {
+                            path,
+                            status: "A".into(),
+                            added,
+                            removed,
+                            diff_key: None,
+                        });
+                    }
+                    (Some(old_contents), None) => {
+                        let old_clone = old_contents.clone();
+                        let old_sum = tokio::task::spawn_blocking(move || {
+                            stream_contents_summary(&old_clone, false)
+                        })
+                        .await??;
+                        let (added, removed) = compute_line_stats(Some(&old_sum), None);
+                        match (added, removed) {
+                            (Some(a), Some(r)) => {
+                                result.added = result.added.saturating_add(a);
+                                result.removed = result.removed.saturating_add(r);
+                            }
+                            _ => result.binary_files = result.binary_files.saturating_add(1),
+                        }
+                        rev_digests.push(format!("{}:", old_sum.sha256));
+                        result.entries.push(TaskChange {
+                            path,
+                            status: "D".into(),
+                            added,
+                            removed,
+                            diff_key: None,
+                        });
+                    }
+                }
+            }
+            let after_meta = std::fs::metadata(root)?;
+            if before.root_identity.is_some()
+                && before.root_identity != Some((after_meta.dev(), after_meta.ino()))
+            {
+                bail!("项目目录在采集时已改变，请核对工作区");
+            }
+            result.truncated |= current_truncated;
+            result.rev = Some(compute_summary_rev_with_digests(&result, &rev_digests));
+            Ok::<_, anyhow::Error>(result)
         })
-        .await
-        .context("比较快照失败")?
+        .await;
+        match outcome {
+            Ok(Ok(summary)) => {
+                let elapsed_ms = summary_started.elapsed().as_millis() as u64;
+                if elapsed_ms >= 1_000 {
+                    tracing::warn!(
+                        target: "latte_work_server::snapshot",
+                        duration_ms = elapsed_ms,
+                        changed_files = summary.entries.len(),
+                        "slow read-only streaming change summary"
+                    );
+                }
+                Ok(summary)
+            }
+            Ok(Err(err)) => Err(err),
+            Err(_) => bail!("读取任务变更摘要超时"),
+        }
     }
     async fn compare_loaded(&self, current: &Self) -> Result<ChangeSummary> {
         if self.root_identity.is_some()
@@ -496,11 +2149,6 @@ impl Snapshot {
                 .or_else(|| current.unavailable.clone());
             return Ok(result);
         }
-        let temp = tempfile::tempdir()?;
-        let before = temp.path().join("before");
-        let after = temp.path().join("after");
-        std::fs::create_dir(&before)?;
-        std::fs::create_dir(&after)?;
         let mut paths: Vec<_> = self
             .files
             .keys()
@@ -522,13 +2170,39 @@ impl Snapshot {
                 result.truncated = true;
                 continue;
             }
-            let index = result.entries.len();
-            if let Some(bytes) = old {
-                bytes.write_to(&before.join(index.to_string()))?;
+            let both_present = old.is_some() && new.is_some();
+            let old_sum = old
+                .map(|c| stream_contents_summary(c, both_present))
+                .transpose()?;
+            let new_sum = new
+                .map(|c| stream_contents_summary(c, both_present))
+                .transpose()?;
+            let (added, removed) = match (old, new, old_sum.as_ref(), new_sum.as_ref()) {
+                (Some(old_c), Some(new_c), Some(os), Some(ns)) => {
+                    if let Some(exact) = try_exact_pair_line_stats(os, ns) {
+                        exact
+                    } else {
+                        match git_numstat_contents_pair(old_c, new_c).await {
+                            Ok(stats) => stats,
+                            Err(_) => compute_line_stats(Some(os), Some(ns)),
+                        }
+                    }
+                }
+                _ => compute_line_stats(old_sum.as_ref(), new_sum.as_ref()),
+            };
+            match (added, removed) {
+                (Some(a), Some(r)) => {
+                    result.added = result.added.saturating_add(a);
+                    result.removed = result.removed.saturating_add(r);
+                }
+                _ => result.binary_files = result.binary_files.saturating_add(1),
             }
-            if let Some(bytes) = new {
-                bytes.write_to(&after.join(index.to_string()))?;
-            }
+            let diff_key = Some(format!(
+                "frozen:{}:{}:{}",
+                path,
+                old_sum.as_ref().map(|s| s.sha256.as_str()).unwrap_or(""),
+                new_sum.as_ref().map(|s| s.sha256.as_str()).unwrap_or("")
+            ));
             result.entries.push(TaskChange {
                 path,
                 status: if old.is_none() {
@@ -539,52 +2213,12 @@ impl Snapshot {
                     "M"
                 }
                 .into(),
-                added: None,
-                removed: None,
+                added,
+                removed,
+                diff_key,
             });
         }
-        if result.entries.is_empty() {
-            return Ok(result);
-        }
-        let (stats, truncated) = no_index(&before, &after, true).await?;
-        result.truncated |= truncated;
-        let mut records = stats.split('\0');
-        while let Some(line) = records.next().filter(|line| !line.is_empty()) {
-            let mut fields = line.splitn(3, '\t');
-            let (Some(added), Some(removed), Some(path)) =
-                (fields.next(), fields.next(), fields.next())
-            else {
-                result.truncated = true;
-                break;
-            };
-            let path = if path.is_empty() {
-                let (Some(old), Some(new)) = (records.next(), records.next()) else {
-                    result.truncated = true;
-                    break;
-                };
-                if new == "/dev/null" { old } else { new }
-            } else {
-                path
-            };
-            let Some(entry) = path
-                .rsplit('/')
-                .next()
-                .and_then(|p| p.parse::<usize>().ok())
-                .and_then(|i| result.entries.get_mut(i))
-            else {
-                result.truncated = true;
-                continue;
-            };
-            entry.added = added.parse().ok();
-            entry.removed = removed.parse().ok();
-            match (entry.added, entry.removed) {
-                (Some(a), Some(r)) => {
-                    result.added += a;
-                    result.removed += r;
-                }
-                _ => result.binary_files += 1,
-            }
-        }
+        result.rev = Some(compute_summary_rev(&result));
         Ok(result)
     }
     fn empty_summary(&self) -> ChangeSummary {
@@ -599,11 +2233,81 @@ impl Snapshot {
             truncated: self.truncated,
             baseline_at: Some(self.at),
             unavailable: self.unavailable.clone(),
+            rev: None,
+            unchanged: None,
         }
     }
     pub async fn patch(&self, root: &Path, path: &str) -> Result<(String, bool)> {
-        let current = Self::capture_with(root, self.storage.as_deref()).await?;
-        self.patch_between(&current, path).await
+        validate_path(path)?;
+        let baseline_clone = self.clone();
+        let before = tokio::task::spawn_blocking(move || baseline_clone.materialized())
+            .await
+            .context("读取快照基线失败")??;
+        if let Some(error) = &before.unavailable {
+            bail!("{error}");
+        }
+        let excluded = self.storage.as_deref().and_then(Path::parent);
+        let canonical_root = root.canonicalize()?;
+        anyhow::ensure!(
+            !excluded.is_some_and(|state| canonical_root.starts_with(state)),
+            "项目目录位于 Server 状态目录内，无法安全采集文件快照"
+        );
+        let root_meta = std::fs::metadata(root)?;
+        if before.root_identity.is_some()
+            && before.root_identity != Some((root_meta.dev(), root_meta.ino()))
+        {
+            bail!("项目目录已改变，无法确认本轮变更");
+        }
+        let mut single_current = Self {
+            at: now(),
+            root_identity: Some((root_meta.dev(), root_meta.ino())),
+            files: BTreeMap::new(),
+            manifest: None,
+            delta_manifest: None,
+            storage: None,
+            modes: BTreeMap::new(),
+            truncated: false,
+            unavailable: None,
+        };
+        // Enforce the exact snapshot inclusion rules (.gitignore, excluded dirs,
+        // nested subprojects, and state-dir exclusions) before reading live bytes.
+        let eligible = path_eligible_in_snapshot(root, &canonical_root, path, excluded).await?;
+        if eligible {
+            let target = root.join(path);
+            let mut checked_dirs = std::collections::HashMap::new();
+            match target.symlink_metadata() {
+                Ok(meta)
+                    if !meta.file_type().is_symlink()
+                        && meta.is_file()
+                        && verify_contained_regular_parent(
+                            root,
+                            &canonical_root,
+                            path,
+                            &mut checked_dirs,
+                        )? =>
+                {
+                    if let Some(file) =
+                        if_present(tokio::fs::File::open(&target).await.map_err(Into::into))?
+                    {
+                        let live_bytes = Contents::Legacy(read_chunks(file).await?);
+                        single_current
+                            .files
+                            .insert(path.to_owned(), Some(live_bytes));
+                        single_current.modes.insert(path.to_owned(), meta.mode());
+                    } else {
+                        single_current.files.insert(path.to_owned(), None);
+                    }
+                }
+                Ok(_) => {
+                    single_current.truncated = true;
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                    single_current.files.insert(path.to_owned(), None);
+                }
+                Err(err) => return Err(err.into()),
+            }
+        }
+        before.patch_between(&single_current, path).await
     }
     pub async fn patch_between(&self, current: &Self, path: &str) -> Result<(String, bool)> {
         let before = self.clone();
@@ -701,6 +2405,35 @@ impl SummaryData {
         }
     }
 }
+fn compute_summary_rev(summary: &ChangeSummary) -> String {
+    compute_summary_rev_with_digests(summary, &[])
+}
+
+fn compute_summary_rev_with_digests(summary: &ChangeSummary, digests: &[String]) -> String {
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    hasher.update(summary.added.to_le_bytes());
+    hasher.update(summary.removed.to_le_bytes());
+    hasher.update(summary.binary_files.to_le_bytes());
+    hasher.update([u8::from(summary.truncated)]);
+    if let Some(unavail) = &summary.unavailable {
+        hasher.update(unavail.as_bytes());
+    }
+    for (idx, entry) in summary.entries.iter().enumerate() {
+        hasher.update(entry.path.as_bytes());
+        hasher.update([0]);
+        hasher.update(entry.status.as_bytes());
+        hasher.update([0]);
+        if let Some(dk) = &entry.diff_key {
+            hasher.update(dk.as_bytes());
+        } else if let Some(digest) = digests.get(idx) {
+            hasher.update(digest.as_bytes());
+        }
+        hasher.update([0]);
+    }
+    format!("{:x}", hasher.finalize())
+}
+
 /// Presentation pages are independent of complete capture and undo state.
 pub fn summary_page(summary: &ChangeSummary, offset: u32) -> Result<ChangeSummary> {
     let offset = offset as usize;
@@ -716,6 +2449,8 @@ pub fn summary_page(summary: &ChangeSummary, offset: u32) -> Result<ChangeSummar
         truncated: summary.truncated,
         baseline_at: summary.baseline_at,
         unavailable: summary.unavailable.clone(),
+        rev: summary.rev.clone(),
+        unchanged: None,
     };
     let mut bytes = 0;
     for entry in summary.entries.iter().skip(offset).take(64) {
@@ -1070,7 +2805,52 @@ impl FrozenTurn {
         before.patch_loaded(&after, path).await
     }
 }
+async fn within_minimal_diff_budget(before: &Path, after: &Path) -> bool {
+    let Ok(meta_a) = tokio::fs::metadata(before).await else {
+        return false;
+    };
+    let Ok(meta_b) = tokio::fs::metadata(after).await else {
+        return false;
+    };
+    if meta_a.len().saturating_add(meta_b.len()) > MAX_MINIMAL_BYTES {
+        return false;
+    }
+    let Ok(file_a) = tokio::fs::File::open(before).await else {
+        return false;
+    };
+    let Ok(file_b) = tokio::fs::File::open(after).await else {
+        return false;
+    };
+    let Ok((sum_a, sum_b)) = tokio::try_join!(
+        stream_disk_file_summary(file_a, true),
+        stream_disk_file_summary(file_b, true),
+    ) else {
+        return false;
+    };
+    if sum_a.is_binary || sum_b.is_binary {
+        return false;
+    }
+    let (Some(lines_a), Some(lines_b)) =
+        (sum_a.line_hashes.as_deref(), sum_b.line_hashes.as_deref())
+    else {
+        return false;
+    };
+    // Share the exact same Myers budget predicate as `try_exact_pair_line_stats`
+    // so summary counts and expanded patches never diverge across any threshold.
+    is_within_exact_myers_budget(lines_a, lines_b)
+}
+
 async fn no_index(before: &Path, after: &Path, stats: bool) -> Result<(String, bool)> {
+    let use_minimal = within_minimal_diff_budget(before, after).await;
+    no_index_with_mode(before, after, stats, use_minimal).await
+}
+
+async fn no_index_with_mode(
+    before: &Path,
+    after: &Path,
+    stats: bool,
+    use_minimal: bool,
+) -> Result<(String, bool)> {
     let mut command = Command::new("git");
     command.args([
         "diff",
@@ -1080,6 +2860,11 @@ async fn no_index(before: &Path, after: &Path, stats: bool) -> Result<(String, b
         "--no-color",
         "--no-renames",
     ]);
+    // Align patch generation with the exact LCS summary budget so reordered repeated
+    // blocks never diverge from summary line counts due to libxdiff's greedy cutoff.
+    if use_minimal {
+        command.arg("--minimal");
+    }
     if stats {
         command.args(["--numstat", "-z"]);
     }
@@ -1135,6 +2920,8 @@ pub async fn workspace_summary(root: &Path) -> Result<ChangeSummary> {
         truncated,
         baseline_at: None,
         unavailable: None,
+        rev: None,
+        unchanged: None,
     };
     // Count the net HEAD-to-worktree diff once, including both staged and unstaged
     // edits. An unborn repository has no HEAD, so compare against its empty index.
@@ -1220,9 +3007,11 @@ pub async fn workspace_summary(root: &Path) -> Result<ChangeSummary> {
                 status: entry.status,
                 added: None,
                 removed: None,
+                diff_key: None,
             });
         }
     }
+    result.rev = Some(compute_summary_rev(&result));
     Ok(result)
 }
 
@@ -1354,6 +3143,7 @@ mod tests {
                     status: "A".into(),
                     added: Some(1),
                     removed: Some(0),
+                    diff_key: None,
                 })
                 .collect(),
             total_files: None,
@@ -1365,6 +3155,8 @@ mod tests {
             truncated: false,
             baseline_at: Some(1.0),
             unavailable: None,
+            rev: None,
+            unchanged: None,
         };
         assert!(serde_json::to_vec(&full).unwrap().len() > latte_work_protocol::MAX_FRAME);
         let object = snapshot_storage::save_json(&root, &full).unwrap();
@@ -1847,5 +3639,597 @@ mod tests {
                 .0
                 .contains("+edited in a")
         );
+    }
+    #[tokio::test]
+    async fn readonly_summary_and_patch_never_write_snapshot_objects() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("state");
+        let storage = snapshot_storage::prepare(&state.join("snapshots")).unwrap();
+        let root = dir.path().join("project");
+        std::fs::create_dir(&root).unwrap();
+        repository(&root);
+
+        let baseline = Snapshot::capture_stored(&root, &storage).await.unwrap();
+        let count_objects = || std::fs::read_dir(&storage).unwrap().count();
+        let before_count = count_objects();
+
+        std::fs::write(root.join("dirty.txt"), "changed withoutturn\n").unwrap();
+        std::fs::write(root.join("added.txt"), "brand new content\n").unwrap();
+
+        let summary = baseline.summary(&root).await.unwrap();
+        assert_eq!(summary.entries.len(), 2);
+        assert_eq!(
+            count_objects(),
+            before_count,
+            "read-only summary must not write new objects to snapshot storage"
+        );
+
+        let (patch, _) = baseline.patch(&root, "dirty.txt").await.unwrap();
+        assert!(patch.contains("+changed withoutturn"));
+        assert_eq!(
+            count_objects(),
+            before_count,
+            "read-only patch must not write new objects to snapshot storage"
+        );
+    }
+    #[tokio::test]
+    async fn delta_manifest_and_racy_git_preserve_exact_diffs_and_undo() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("state");
+        let storage = snapshot_storage::prepare(&state.join("snapshots")).unwrap();
+        let root = dir.path().join("project");
+        std::fs::create_dir(&root).unwrap();
+        repository(&root);
+        for idx in 0..20 {
+            std::fs::write(root.join(format!("f{idx}.txt")), format!("base-{idx}\n")).unwrap();
+        }
+
+        let task_baseline = Snapshot::capture_stored(&root, &storage).await.unwrap();
+        assert!(task_baseline.manifest.is_some());
+
+        // Same-second in-place edit of equal byte length exercises the racy-git guard.
+        std::fs::write(root.join("f0.txt"), "turn-0\n").unwrap();
+        let turn_before = Snapshot::capture_stored_with_base(&root, &storage, Some(&task_baseline))
+            .await
+            .unwrap();
+        assert!(
+            turn_before.delta_manifest.is_some(),
+            "follow-up turn baseline should persist as a compact DeltaManifest"
+        );
+
+        // Round-trip through JSON + reattach to verify GC object accounting and materialization.
+        let encoded = serde_json::to_string(&turn_before).unwrap();
+        let mut reloaded: Snapshot = serde_json::from_str(&encoded).unwrap();
+        reloaded.attach(&storage);
+        let mut referenced = std::collections::HashSet::new();
+        reloaded.referenced_objects(&mut referenced).unwrap();
+        assert!(referenced.len() >= 3);
+
+        std::fs::write(root.join("f0.txt"), "after0\n").unwrap();
+        let turn_after = Snapshot::capture_ephemeral_stored(&root, &storage)
+            .await
+            .unwrap();
+        let turn = FrozenTurn::freeze("turn-delta".into(), reloaded, turn_after, false, false)
+            .await
+            .unwrap();
+        assert_eq!(turn.changes.summary.entries.len(), 1);
+        assert_eq!(turn.changes.summary.entries[0].path, "f0.txt");
+
+        turn.validate_undo(&root).unwrap();
+        turn.restore(&root).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(root.join("f0.txt")).unwrap(),
+            "turn-0\n"
+        );
+    }
+    #[tokio::test]
+    async fn undo_baseline_detects_same_size_mtime_preserving_edit() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("state");
+        let storage = snapshot_storage::prepare(&state.join("snapshots")).unwrap();
+        let root = dir.path().join("project");
+        std::fs::create_dir(&root).unwrap();
+        repository(&root);
+        let file_path = root.join("doc.txt");
+        std::fs::write(&file_path, "AAAA\n").unwrap();
+        let old_mtime = std::time::SystemTime::now() - Duration::from_secs(10);
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&file_path)
+            .unwrap()
+            .set_modified(old_mtime)
+            .unwrap();
+
+        let task_baseline = Snapshot::capture_stored(&root, &storage).await.unwrap();
+
+        // In-place equal-length rewrite while explicitly restoring identical mtime.
+        {
+            use std::io::{Seek, Write};
+            let mut f = std::fs::OpenOptions::new()
+                .write(true)
+                .open(&file_path)
+                .unwrap();
+            f.seek(std::io::SeekFrom::Start(0)).unwrap();
+            f.write_all(b"BBBB\n").unwrap();
+            f.sync_all().unwrap();
+            f.set_modified(old_mtime).unwrap();
+        }
+        let turn_before = Snapshot::capture_stored_with_base(&root, &storage, Some(&task_baseline))
+            .await
+            .unwrap();
+        std::fs::write(&file_path, "CCCC\n").unwrap();
+        let turn_after = Snapshot::capture_ephemeral_stored(&root, &storage)
+            .await
+            .unwrap();
+        let turn = FrozenTurn::freeze("turn-mtime".into(), turn_before, turn_after, false, false)
+            .await
+            .unwrap();
+        turn.validate_undo(&root).unwrap();
+        turn.restore(&root).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&file_path).unwrap(),
+            "BBBB\n",
+            "Undo must restore the user's same-size mtime-preserved edit, never the stale earlier baseline"
+        );
+    }
+    #[tokio::test]
+    async fn single_file_patch_enforces_gitignore_and_excluded_snapshot_filters() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("state");
+        let storage = snapshot_storage::prepare(&state.join("snapshots")).unwrap();
+        let root = dir.path().join("git-project");
+        std::fs::create_dir(&root).unwrap();
+        repository(&root);
+        std::fs::write(root.join(".gitignore"), ".env\nignored.secret\n").unwrap();
+        git(&root, &["add", ".gitignore"]);
+        git(
+            &root,
+            &[
+                "-c",
+                "user.name=Fixture",
+                "-c",
+                "user.email=fixture@example.test",
+                "commit",
+                "-qm",
+                "add gitignore",
+            ],
+        );
+
+        let baseline = Snapshot::capture_stored(&root, &storage).await.unwrap();
+        std::fs::write(root.join(".env"), "TOKEN=super-secret\n").unwrap();
+        std::fs::write(root.join("ignored.secret"), "private\n").unwrap();
+        std::fs::create_dir_all(root.join("dist")).unwrap();
+        std::fs::write(root.join("dist/bundle.js"), "console.log(1)\n").unwrap();
+        std::fs::write(root.join("dirty.txt"), "tracked edit\n").unwrap();
+
+        assert!(baseline.patch(&root, ".env").await.is_err());
+        assert!(baseline.patch(&root, "ignored.secret").await.is_err());
+        assert!(baseline.patch(&root, "dist/bundle.js").await.is_err());
+        assert!(baseline.patch(&root, ".git/HEAD").await.is_err());
+        assert!(
+            baseline
+                .patch(&root, "dirty.txt")
+                .await
+                .unwrap()
+                .0
+                .contains("+tracked edit")
+        );
+
+        let ordinary = dir.path().join("ordinary-project");
+        std::fs::create_dir_all(ordinary.join("node_modules")).unwrap();
+        std::fs::create_dir_all(ordinary.join("target")).unwrap();
+        std::fs::write(ordinary.join("main.txt"), "v1\n").unwrap();
+        let ord_base = Snapshot::capture_stored(&ordinary, &storage).await.unwrap();
+        std::fs::write(ordinary.join("node_modules/lib.js"), "secret\n").unwrap();
+        std::fs::write(ordinary.join("target/bin.out"), "artifact\n").unwrap();
+        std::fs::write(ordinary.join("main.txt"), "v2\n").unwrap();
+        assert!(
+            ord_base
+                .patch(&ordinary, "node_modules/lib.js")
+                .await
+                .is_err()
+        );
+        assert!(ord_base.patch(&ordinary, "target/bin.out").await.is_err());
+        assert!(
+            ord_base
+                .patch(&ordinary, "main.txt")
+                .await
+                .unwrap()
+                .0
+                .contains("+v2")
+        );
+    }
+
+    #[test]
+    fn large_multi_hunk_diff_counts_never_overcount_unchanged_interior_lines() {
+        // 1. Unique-line interior (Patience LIS path): > 4096 edit distance split across top & bottom.
+        let mut old_unique: Vec<u64> = (1..=20_000).collect();
+        let mut new_unique = old_unique.clone();
+        for i in 0..2_500 {
+            new_unique[i] = 100_000 + i as u64;
+            new_unique[17_500 + i] = 200_000 + i as u64;
+        }
+        assert_eq!(myers_diff_counts(&old_unique, &new_unique), (5_000, 5_000));
+
+        // 2. Repeated-line interior with zero unique lines (Histogram longest-run path).
+        old_unique.clear();
+        new_unique.clear();
+        for i in 0..2_500u64 {
+            old_unique.push(10 + (i % 5));
+            new_unique.push(20 + (i % 5));
+        }
+        for i in 0..10_000u64 {
+            let val = 100 + (i % 7);
+            old_unique.push(val);
+            new_unique.push(val);
+        }
+        for i in 0..2_500u64 {
+            old_unique.push(30 + (i % 5));
+            new_unique.push(40 + (i % 5));
+        }
+        assert_eq!(myers_diff_counts(&old_unique, &new_unique), (5_000, 5_000));
+    }
+
+    #[test]
+    fn large_diff_with_repeated_separators_never_overcounts_unchanged_lines() {
+        // 1. Interleaved repeated separator lines (disjoint changed lines + 5,000 repeated separators).
+        let sep = 0xDEAD_BEEF_u64;
+        let mut old_sep = Vec::with_capacity(10_000);
+        let mut new_sep = Vec::with_capacity(10_000);
+        for i in 0..5_000u64 {
+            old_sep.push(10_000 + i);
+            old_sep.push(sep);
+            new_sep.push(20_000 + i);
+            new_sep.push(sep);
+        }
+        assert_eq!(myers_diff_counts(&old_sep, &new_sep), (5_000, 5_000));
+
+        // 2. > 64 identical repeated unchanged blocks separated by edits (no unique lines,
+        //    previously exhausted depth >= 32 and counted remaining blocks as deleted + added).
+        let mut old_blocks = Vec::new();
+        let mut new_blocks = Vec::new();
+        for b in 0..80u64 {
+            for k in 0..60u64 {
+                old_blocks.push(1_000 + (b % 4) * 100 + k);
+                new_blocks.push(2_000 + (b % 4) * 100 + k);
+            }
+            for k in 0..40u64 {
+                old_blocks.push(500 + (k % 10));
+                new_blocks.push(500 + (k % 10));
+            }
+        }
+        assert_eq!(myers_diff_counts(&old_blocks, &new_blocks), (4_800, 4_800));
+
+        // 3. Adversarial zero-disjoint, zero-unique alternating repeated separator pattern
+        //    where both changed tokens also appear on the opposite side (middle-snake exact path).
+        let a_tok = 1u64;
+        let b_tok = 2u64;
+        let sep_tok = 3u64;
+        let mut old_adv = Vec::with_capacity(6_001);
+        let mut new_adv = Vec::with_capacity(6_001);
+        for _ in 0..3_000 {
+            old_adv.push(a_tok);
+            old_adv.push(sep_tok);
+            new_adv.push(b_tok);
+            new_adv.push(sep_tok);
+        }
+        old_adv.push(b_tok);
+        new_adv.push(a_tok);
+        assert_eq!(myers_diff_counts(&old_adv, &new_adv), (3_001, 3_001));
+
+        // 4. Verify large-diff pipeline (with small Myers threshold = 4) matches exact O(N*M) DP
+        //    across repeated-separator, shifted-block, and pseudo-random small-alphabet inputs.
+        fn exact_dp_counts(a: &[u64], b: &[u64]) -> (usize, usize) {
+            let n = a.len();
+            let m = b.len();
+            let mut prev = vec![0usize; m + 1];
+            let mut curr = vec![0usize; m + 1];
+            for &av in a {
+                curr[0] = 0;
+                for (j, &bv) in b.iter().enumerate() {
+                    curr[j + 1] = if av == bv {
+                        prev[j] + 1
+                    } else {
+                        prev[j + 1].max(curr[j])
+                    };
+                }
+                std::mem::swap(&mut prev, &mut curr);
+            }
+            let lcs = prev[m];
+            (m - lcs, n - lcs)
+        }
+
+        let mut seed = 0x9E37_79B9_7F4A_7C15_u64;
+        let mut next_u64 = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        for case in 0..24 {
+            let n = 30 + (case * 7) % 60;
+            let m = 25 + (case * 11) % 65;
+            let alphabet = 2 + (case % 5) as u64;
+            let a: Vec<u64> = (0..n).map(|_| next_u64() % alphabet).collect();
+            let b: Vec<u64> = (0..m).map(|_| next_u64() % alphabet).collect();
+            let expected = exact_dp_counts(&a, &b);
+            let actual = diff_counts_with_distance(&a, &b, 4);
+            assert_eq!(
+                actual, expected,
+                "case {case}: diff mismatch actual={actual:?} expected={expected:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn swapped_repeated_blocks_match_actual_patch_counts() {
+        // 1. Two swapped 5,000-line repeated blocks separated by 20 unique lines in the middle:
+        //    Patience unique lines must not override the 5,000-line unchanged repeated block
+        //    (which used to report +10,000 / -10,000 instead of +5,020 / -5,020).
+        let block_a: Vec<u64> = (0..5_000u64).map(|i| 100 + (i % 5)).collect();
+        let unique_mid: Vec<u64> = (1..=20u64).map(|i| 900_000 + i).collect();
+        let block_b: Vec<u64> = (0..5_000u64).map(|i| 200 + (i % 5)).collect();
+        let mut old_mid = Vec::new();
+        old_mid.extend_from_slice(&block_a);
+        old_mid.extend_from_slice(&unique_mid);
+        old_mid.extend_from_slice(&block_b);
+        let mut new_mid = Vec::new();
+        new_mid.extend_from_slice(&block_b);
+        new_mid.extend_from_slice(&unique_mid);
+        new_mid.extend_from_slice(&block_a);
+        assert_eq!(myers_diff_counts(&old_mid, &new_mid), (5_020, 5_020));
+
+        // 2. Small unique block swapped with a 10,000-line repeated block.
+        let small_unique: Vec<u64> = (1..=30u64).map(|i| 800_000 + i).collect();
+        let big_repeated: Vec<u64> = (0..10_000u64).map(|i| 300 + (i % 7)).collect();
+        let mut old_small = Vec::new();
+        old_small.extend_from_slice(&small_unique);
+        old_small.extend_from_slice(&big_repeated);
+        let mut new_small = Vec::new();
+        new_small.extend_from_slice(&big_repeated);
+        new_small.extend_from_slice(&small_unique);
+        assert_eq!(myers_diff_counts(&old_small, &new_small), (30, 30));
+
+        // 3. Two giant 10,000-line repeated blocks swapped with zero unique lines
+        //    (n + m = 40,000 > MAX_MIDDLE_SNAKE_SUM).
+        let giant_a: Vec<u64> = (0..10_000u64).map(|i| 400 + (i % 5)).collect();
+        let giant_b: Vec<u64> = (0..10_000u64).map(|i| 500 + (i % 5)).collect();
+        let mut old_giant = Vec::new();
+        old_giant.extend_from_slice(&giant_a);
+        old_giant.extend_from_slice(&giant_b);
+        let mut new_giant = Vec::new();
+        new_giant.extend_from_slice(&giant_b);
+        new_giant.extend_from_slice(&giant_a);
+        assert_eq!(myers_diff_counts(&old_giant, &new_giant), (10_000, 10_000));
+
+        // 4. Four reordered repeated blocks BOTH within MAX_MIDDLE_SNAKE_SUM
+        //    (exact Myers middle-snake) and above MAX_MIDDLE_SNAKE_SUM
+        //    (maximum-weight non-overlapping block chain DP).
+        //    Greedy single-run anchoring on the slightly larger block A would report
+        //    +3,000/-3,000 or +15,000/-15,000 instead of preserving B + C (+ D).
+        for (a_len, other_len) in [(1_500usize, 1_000usize), (6_000usize, 5_000usize)] {
+            let blk_a: Vec<u64> = (0..a_len as u64).map(|i| 1_100 + (i % 5)).collect();
+            let blk_b: Vec<u64> = (0..other_len as u64).map(|i| 1_200 + (i % 5)).collect();
+            let blk_c: Vec<u64> = (0..other_len as u64).map(|i| 1_300 + (i % 5)).collect();
+            let blk_d: Vec<u64> = (0..other_len as u64).map(|i| 1_400 + (i % 5)).collect();
+
+            let mut old_4 = Vec::new();
+            old_4.extend_from_slice(&blk_a);
+            old_4.extend_from_slice(&blk_b);
+            old_4.extend_from_slice(&blk_c);
+            old_4.extend_from_slice(&blk_d);
+
+            // [A, B, C, D] -> [B, D, C, A]: optimal LCS preserves B + C (or B + D) = 2 * other_len.
+            let mut new_bdca = Vec::new();
+            new_bdca.extend_from_slice(&blk_b);
+            new_bdca.extend_from_slice(&blk_d);
+            new_bdca.extend_from_slice(&blk_c);
+            new_bdca.extend_from_slice(&blk_a);
+            let expected_bdca = (a_len + other_len) as u32;
+            assert_eq!(
+                myers_diff_counts(&old_4, &new_bdca),
+                (expected_bdca, expected_bdca)
+            );
+
+            // [A, B, C, D] -> [B, C, D, A]: optimal LCS preserves B + C + D = 3 * other_len.
+            let mut new_bcda = Vec::new();
+            new_bcda.extend_from_slice(&blk_b);
+            new_bcda.extend_from_slice(&blk_c);
+            new_bcda.extend_from_slice(&blk_d);
+            new_bcda.extend_from_slice(&blk_a);
+            let expected_bcda = a_len as u32;
+            assert_eq!(
+                myers_diff_counts(&old_4, &new_bcda),
+                (expected_bcda, expected_bcda)
+            );
+        }
+
+        // 5. End-to-end check against real `git diff --no-index` via Snapshot::summary vs patch
+        //    for both a 2-block swap with a unique divider and a 4-block reorder.
+        let state_dir = tempfile::tempdir().unwrap();
+        let storage = snapshot_storage::prepare(&state_dir.path().join("objects")).unwrap();
+        let repo_dir = tempfile::tempdir().unwrap();
+        let repo = repo_dir.path();
+
+        let make_block = |prefix: &str, lines: usize| -> String {
+            let mut out = String::new();
+            for i in 0..lines {
+                out.push_str(&format!("{prefix}-{}\n", i % 5));
+            }
+            out
+        };
+        let a_text = make_block("alpha", 3_000);
+        let b_text = make_block("beta", 3_000);
+        let mut mid_text = String::new();
+        for i in 0..20 {
+            mid_text.push_str(&format!("unique-divider-{i}\n"));
+        }
+        let f_a = make_block("blockA", 1_500);
+        let f_b = make_block("blockB", 1_000);
+        let f_c = make_block("blockC", 1_000);
+        let f_d = make_block("blockD", 1_000);
+
+        // Common prefix pushing raw combined lines to 16,386 (> MAX_MIDDLE_SNAKE_SUM)
+        // while the trimmed core remains 13,200 (<= MAX_MIDDLE_SNAKE_SUM).
+        let mut prefix_1593 = String::new();
+        for i in 0..1_593 {
+            prefix_1593.push_str(&format!("shared-prefix-{i}\n"));
+        }
+        let p_a = make_block("prefA", 2_100);
+        let p_b = make_block("prefB", 1_500);
+        let p_c = make_block("prefC", 1_500);
+        let p_d = make_block("prefD", 1_500);
+
+        // Larger 4-block reorders crossing MAX_MIDDLE_SNAKE_SUM (16,384) and the
+        // old 65,536 threshold (65,536 and 65,538 combined lines) using short lines
+        // so the full unified patch stays under DIFF_PREVIEW_LIMIT without truncation.
+        let make_short_block = |tag: char, lines: usize| -> String {
+            let mut out = String::with_capacity(lines * 3);
+            for i in 0..lines {
+                out.push(tag);
+                out.push((b'0' + (i % 5) as u8) as char);
+                out.push('\n');
+            }
+            out
+        };
+        let s16_a = make_short_block('a', 2_593);
+        let s16_b = make_short_block('b', 1_867);
+        let s16_c = make_short_block('c', 1_867);
+        let s16_d = make_short_block('d', 1_866);
+        let l_a = make_short_block('A', 4_500);
+        let l_b = make_short_block('B', 3_500);
+        let l_c = make_short_block('C', 3_500);
+        let l_d = make_short_block('D', 3_500);
+        let c65536_a = make_short_block('e', 10_268);
+        let c65536_b = make_short_block('f', 7_500);
+        let c65536_c = make_short_block('g', 7_500);
+        let c65536_d = make_short_block('h', 7_500);
+        let c65538_a = make_short_block('i', 10_269);
+        let c65538_b = make_short_block('j', 7_500);
+        let c65538_c = make_short_block('k', 7_500);
+        let c65538_d = make_short_block('l', 7_500);
+
+        let swapped_file = repo.join("swapped.txt");
+        let four_bdca_file = repo.join("four_blocks_bdca.txt");
+        let four_bcda_file = repo.join("four_blocks_bcda.txt");
+        let prefixed_four_file = repo.join("prefixed_four_blocks_bdca.txt");
+        let above_16384_file = repo.join("above_middle_snake_16386.txt");
+        let large_four_file = repo.join("large_four_blocks_bdca.txt");
+        let four_65536_file = repo.join("four_blocks_65536.txt");
+        let four_65538_file = repo.join("four_blocks_65538.txt");
+        std::fs::write(&swapped_file, format!("{a_text}{mid_text}{b_text}")).unwrap();
+        std::fs::write(&four_bdca_file, format!("{f_a}{f_b}{f_c}{f_d}")).unwrap();
+        std::fs::write(&four_bcda_file, format!("{f_a}{f_b}{f_c}{f_d}")).unwrap();
+        std::fs::write(
+            &prefixed_four_file,
+            format!("{prefix_1593}{p_a}{p_b}{p_c}{p_d}"),
+        )
+        .unwrap();
+        std::fs::write(&above_16384_file, format!("{s16_a}{s16_b}{s16_c}{s16_d}")).unwrap();
+        std::fs::write(&large_four_file, format!("{l_a}{l_b}{l_c}{l_d}")).unwrap();
+        std::fs::write(
+            &four_65536_file,
+            format!("{c65536_a}{c65536_b}{c65536_c}{c65536_d}"),
+        )
+        .unwrap();
+        std::fs::write(
+            &four_65538_file,
+            format!("{c65538_a}{c65538_b}{c65538_c}{c65538_d}"),
+        )
+        .unwrap();
+
+        let base = Snapshot::capture_stored(repo, &storage).await.unwrap();
+
+        std::fs::write(&swapped_file, format!("{b_text}{mid_text}{a_text}")).unwrap();
+        std::fs::write(&four_bdca_file, format!("{f_b}{f_d}{f_c}{f_a}")).unwrap();
+        std::fs::write(&four_bcda_file, format!("{f_b}{f_c}{f_d}{f_a}")).unwrap();
+        std::fs::write(
+            &prefixed_four_file,
+            format!("{prefix_1593}{p_b}{p_d}{p_c}{p_a}"),
+        )
+        .unwrap();
+        std::fs::write(&above_16384_file, format!("{s16_b}{s16_d}{s16_c}{s16_a}")).unwrap();
+        std::fs::write(&large_four_file, format!("{l_b}{l_d}{l_c}{l_a}")).unwrap();
+        std::fs::write(
+            &four_65536_file,
+            format!("{c65536_b}{c65536_d}{c65536_c}{c65536_a}"),
+        )
+        .unwrap();
+        std::fs::write(
+            &four_65538_file,
+            format!("{c65538_b}{c65538_d}{c65538_c}{c65538_a}"),
+        )
+        .unwrap();
+
+        let summary = base.summary(repo).await.unwrap();
+        let after = Snapshot::capture_stored(repo, &storage).await.unwrap();
+        let frozen_summary = base
+            .materialized()
+            .unwrap()
+            .compare_loaded(&after.materialized().unwrap())
+            .await
+            .unwrap();
+        assert_eq!(summary.entries.len(), 8);
+        assert_eq!(frozen_summary.entries.len(), 8);
+
+        for (name, exact_expected) in [
+            ("swapped.txt", Some(3_020u32)),
+            ("four_blocks_bdca.txt", Some(2_500u32)),
+            ("four_blocks_bcda.txt", Some(1_500u32)),
+            ("prefixed_four_blocks_bdca.txt", Some(3_600u32)),
+            ("above_middle_snake_16386.txt", None),
+            ("large_four_blocks_bdca.txt", None),
+            ("four_blocks_65536.txt", None),
+            ("four_blocks_65538.txt", None),
+        ] {
+            let entry = summary
+                .entries
+                .iter()
+                .find(|e| e.path == name)
+                .expect("summary entry present");
+            let frozen_entry = frozen_summary
+                .entries
+                .iter()
+                .find(|e| e.path == name)
+                .expect("frozen summary entry present");
+            if let Some(expected) = exact_expected {
+                assert_eq!(entry.added, Some(expected), "{name} added");
+                assert_eq!(entry.removed, Some(expected), "{name} removed");
+            }
+            let (patch, truncated) = base.patch(repo, name).await.unwrap();
+            assert!(!truncated, "{name} patch should fit preview budget");
+            let patch_added = patch
+                .lines()
+                .filter(|l| l.starts_with('+') && !l.starts_with("+++"))
+                .count() as u32;
+            let patch_removed = patch
+                .lines()
+                .filter(|l| l.starts_with('-') && !l.starts_with("---"))
+                .count() as u32;
+            assert!(
+                patch_added > 0 && patch_removed > 0,
+                "{name} non-empty patch"
+            );
+            assert_eq!(
+                entry.added,
+                Some(patch_added),
+                "{name} live summary vs patch +"
+            );
+            assert_eq!(
+                entry.removed,
+                Some(patch_removed),
+                "{name} live summary vs patch -"
+            );
+            assert_eq!(
+                frozen_entry.added,
+                Some(patch_added),
+                "{name} frozen summary vs patch +"
+            );
+            assert_eq!(
+                frozen_entry.removed,
+                Some(patch_removed),
+                "{name} frozen summary vs patch -"
+            );
+        }
     }
 }

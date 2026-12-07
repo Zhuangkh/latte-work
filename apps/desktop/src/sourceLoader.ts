@@ -1,5 +1,6 @@
 import { invoke } from "@tauri-apps/api/core";
 import { request } from "./api";
+import { decodeWireBytes } from "./binary";
 import type { FileEntry } from "./protocol";
 export interface SourceData {
   bytes: Uint8Array;
@@ -52,13 +53,19 @@ export async function loadSource(
       };
     if (response.kind !== "source_preview")
       throw new Error("Server 不支持来源预览，请更新后重试");
+    let chunkBytes: Uint8Array;
+    try {
+      chunkBytes = decodeWireBytes(response.data, response.data_base64);
+    } catch {
+      throw new Error("来源文件在读取期间发生变化，请刷新");
+    }
     if (
-      response.data.length > 65536 ||
+      chunkBytes.length > 65536 ||
       !Number.isSafeInteger(response.size) ||
       response.size < 0 ||
       response.next > response.size ||
-      response.next !== offset + response.data.length ||
-      (response.has_more && !response.data.length) ||
+      response.next !== offset + chunkBytes.length ||
+      (response.has_more && !chunkBytes.length) ||
       (offset && (response.mime_type !== mime || response.size !== size))
     )
       throw new Error("来源文件在读取期间发生变化，请刷新");
@@ -75,7 +82,7 @@ export async function loadSource(
     if ((full || media) && size > limit)
       throw new Error(`来源超过 ${limit / 1024 / 1024} MiB 预览上限`);
     if (response.next > limit) throw new Error("来源预览超出读取上限");
-    chunks.push(new Uint8Array(response.data));
+    chunks.push(chunkBytes);
     offset = response.next;
     if (!response.has_more || offset >= limit) {
       const bytes = new Uint8Array(offset);

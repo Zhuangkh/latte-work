@@ -505,6 +505,9 @@ impl ProviderStore {
                 provider.as_ref().map(|s| s.provider.clone())
             }
             Some(TurnProvider::Cli) => None,
+            Some(TurnProvider::Cached { .. }) => {
+                bail!("连接级 Provider 缓存未命中，请重新连接后重试")
+            }
             None => self.launch_config(agent).provider.map(|p| p.metadata),
         };
         let Response::Models {
@@ -538,6 +541,9 @@ impl ProviderStore {
                 latte_work_config::validate_agent_environment(&environment)?;
                 config.environment = environment;
                 provider
+            }
+            TurnProvider::Cached { .. } => {
+                bail!("连接级 Provider 缓存未命中，请重新连接后重试")
             }
         };
         config.provider = match snapshot {
@@ -634,6 +640,9 @@ fn validate_host_id(host_id: &str) -> Result<()> {
 /// Only a digest reaches the durable request ledger; never persist a snapshot or credential.
 pub fn turn_fingerprint(provider: Option<&TurnProvider>) -> Result<Option<String>> {
     use sha2::{Digest, Sha256};
+    if matches!(provider, Some(TurnProvider::Cached { .. })) {
+        bail!("连接级 Provider 缓存未命中，请重新连接后重试");
+    }
     provider
         .map(|value| Ok(format!("{:x}", Sha256::digest(serde_json::to_vec(value)?))))
         .transpose()

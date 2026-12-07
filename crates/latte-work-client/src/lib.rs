@@ -6,18 +6,25 @@ use futures_util::{StreamExt, future::BoxFuture};
 use latte_work_protocol::lifecycle::{RESOURCE_BATCH_LIMIT, Resource};
 use latte_work_protocol::{MAX_FRAME, Request, Response, VERSION};
 use std::{
+    collections::HashMap,
     path::Path,
     process::Stdio,
-    sync::{Arc, Mutex as StdMutex},
+    sync::{
+        Arc, Mutex as StdMutex,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+    },
     time::Duration,
 };
 use tokio::{
     io::AsyncWriteExt,
     process::{Child, ChildStdin, ChildStdout, Command},
-    sync::{Semaphore, mpsc, oneshot},
+    sync::{Semaphore, broadcast, mpsc, oneshot},
     task::JoinHandle,
 };
 use tokio_util::codec::{FramedRead, LinesCodec};
+
+const MAX_CONFIRMED_PROVIDER_DIGESTS: usize = 16;
+const MAX_BUFFERED_PUSH_EVENTS: usize = 256;
 
 #[derive(Debug, Clone)]
 pub struct PeerRequestEnvelope {
@@ -31,34 +38,22 @@ pub type PeerHandler = Arc<
         + Sync,
 >;
 
-struct DuplexTransport {
-    writer: mpsc::Sender<Vec<u8>>,
-    pending: Arc<StdMutex<Option<oneshot::Sender<Result<String>>>>>,
-    reader_task: JoinHandle<()>,
-    writer_task: JoinHandle<()>,
+type PeerAnchor = (tokio::time::Instant, std::time::SystemTime);
+type SharedPeerHandler = Arc<StdMutex<Option<(PeerHandler, PeerAnchor)>>>;
+
+/// Asynchronous push item delivered by a multiplexed host connection.
+#[derive(Debug, Clone)]
+pub enum TransportEvent {
+    /// Unsolicited event pushed by `latte-continue-server` (`Hello.event_stream`).
+    Server(latte_work_protocol::ServerEvent),
+    /// Emitted immediately when the underlying local/SSH bridge transport closes.
+    Disconnected(String),
 }
 
-impl Drop for DuplexTransport {
-    fn drop(&mut self) {
-        self.reader_task.abort();
-        self.writer_task.abort();
-    }
-}
-
-enum Transport {
-    Direct {
-        input: ChildStdin,
-        output: FramedRead<ChildStdout, LinesCodec>,
-    },
-    Duplex(DuplexTransport),
-    Broken,
-}
-
-async fn send_peer_reply(
-    writer: &mpsc::Sender<Vec<u8>>,
+fn encode_peer_reply(
     peer_reply_id: String,
     result: latte_work_protocol::peer::QueryResult,
-) {
+) -> Option<Vec<u8>> {
     let reply = latte_work_protocol::peer::WireReply {
         peer_reply_id: peer_reply_id.clone(),
         result,
@@ -73,14 +68,11 @@ async fn send_peer_reply(
                     message: "跨设备会话响应超出限制".into(),
                 },
             };
-            let Ok(bytes) = serde_json::to_vec(&fallback) else {
-                return;
-            };
-            bytes
+            serde_json::to_vec(&fallback).ok()?
         }
     };
     bytes.push(b'\n');
-    let _ = writer.send(bytes).await;
+    Some(bytes)
 }
 
 fn elapsed_since_anchor(
@@ -94,12 +86,88 @@ fn elapsed_since_anchor(
     mono.max(wall)
 }
 
+fn compute_peer_envelope(
+    wire: latte_work_protocol::peer::WireRequest,
+    (established_instant, established_wall): PeerAnchor,
+) -> std::result::Result<
+    (String, PeerRequestEnvelope),
+    (String, latte_work_protocol::peer::QueryResult),
+> {
+    let is_mutation = matches!(
+        wire.query,
+        latte_work_protocol::peer::Query::DeliverMessage { .. }
+            | latte_work_protocol::peer::Query::DeliverNotice { .. }
+            | latte_work_protocol::peer::Query::Watch { .. }
+    );
+    let budget = wire
+        .budget_ms
+        .map_or(crate::peer_router::PEER_MUTATION_START_BUDGET, |ms| {
+            Duration::from_millis(ms).min(crate::peer_router::PEER_MUTATION_START_BUDGET)
+        });
+    let effective_budget = if is_mutation || wire.budget_ms.is_some() {
+        let in_transit = wire.sent_offset_ms.map_or(Duration::ZERO, |off| {
+            elapsed_since_anchor(established_instant, established_wall)
+                .saturating_sub(Duration::from_millis(off))
+        });
+        match budget.checked_sub(in_transit).filter(|d| !d.is_zero()) {
+            Some(rem) => rem,
+            None => {
+                return Err((
+                    wire.peer_request_id,
+                    latte_work_protocol::peer::QueryResult::Error {
+                        code: "peer_timeout".into(),
+                        message: "跨会话请求在桥接通道等待超时，请求未执行；请稍后重试".into(),
+                    },
+                ));
+            }
+        }
+    } else {
+        budget
+    };
+    Ok((
+        wire.peer_request_id,
+        PeerRequestEnvelope {
+            query: wire.query,
+            start_deadline: tokio::time::Instant::now() + effective_budget,
+        },
+    ))
+}
+
+struct DuplexTransport {
+    child: Child,
+    writer: mpsc::Sender<Vec<u8>>,
+    pending: Arc<StdMutex<Option<oneshot::Sender<Result<String>>>>>,
+    confirmed_providers: Vec<String>,
+    reader_task: JoinHandle<()>,
+    writer_task: JoinHandle<()>,
+}
+
+impl Drop for DuplexTransport {
+    fn drop(&mut self) {
+        self.reader_task.abort();
+        self.writer_task.abort();
+        let _ = self.child.start_kill();
+    }
+}
+
+async fn send_duplex_peer_reply(
+    writer: &mpsc::Sender<Vec<u8>>,
+    peer_reply_id: String,
+    result: latte_work_protocol::peer::QueryResult,
+) {
+    if let Some(bytes) = encode_peer_reply(peer_reply_id, result) {
+        let _ = writer.send(bytes).await;
+    }
+}
+
 impl DuplexTransport {
     fn spawn(
+        child: Child,
         mut input: ChildStdin,
         mut output: FramedRead<ChildStdout, LinesCodec>,
+        confirmed_providers: Vec<String>,
         handler: PeerHandler,
-        (established_instant, established_wall): (tokio::time::Instant, std::time::SystemTime),
+        anchor: PeerAnchor,
     ) -> Self {
         let (writer_tx, mut writer_rx) = mpsc::channel::<Vec<u8>>(64);
         let pending: Arc<StdMutex<Option<oneshot::Sender<Result<String>>>>> =
@@ -127,49 +195,15 @@ impl DuplexTransport {
                         if let Ok(wire) =
                             serde_json::from_str::<latte_work_protocol::peer::WireRequest>(&line)
                         {
-                            let is_mutation = matches!(
-                                wire.query,
-                                latte_work_protocol::peer::Query::DeliverMessage { .. }
-                                    | latte_work_protocol::peer::Query::DeliverNotice { .. }
-                                    | latte_work_protocol::peer::Query::Watch { .. }
-                            );
-                            let budget = wire.budget_ms.map_or(
-                                crate::peer_router::PEER_MUTATION_START_BUDGET,
-                                |ms| {
-                                    Duration::from_millis(ms)
-                                        .min(crate::peer_router::PEER_MUTATION_START_BUDGET)
-                                },
-                            );
-                            let effective_budget = if is_mutation || wire.budget_ms.is_some() {
-                                let in_transit =
-                                    wire.sent_offset_ms.map_or(Duration::ZERO, |off| {
-                                        elapsed_since_anchor(established_instant, established_wall)
-                                            .saturating_sub(Duration::from_millis(off))
-                                    });
-                                match budget.checked_sub(in_transit).filter(|d| !d.is_zero()) {
-                                    Some(rem) => rem,
-                                    None => {
-                                        send_peer_reply(
-                                            &reply_writer,
-                                            wire.peer_request_id,
-                                            latte_work_protocol::peer::QueryResult::Error {
-                                                code: "peer_timeout".into(),
-                                                message:
-                                                    "跨会话请求在桥接通道等待超时，请求未执行；请稍后重试"
-                                                        .into(),
-                                            },
-                                        )
-                                        .await;
+                            let (peer_request_id, envelope) =
+                                match compute_peer_envelope(wire, anchor) {
+                                    Ok(ok) => ok,
+                                    Err((rid, err_result)) => {
+                                        send_duplex_peer_reply(&reply_writer, rid, err_result)
+                                            .await;
                                         continue;
                                     }
-                                }
-                            } else {
-                                budget
-                            };
-                            let envelope = PeerRequestEnvelope {
-                                query: wire.query,
-                                start_deadline: tokio::time::Instant::now() + effective_budget,
-                            };
+                                };
                             let writer = reply_writer.clone();
                             let handler = handler.clone();
                             match permits.clone().try_acquire_owned() {
@@ -177,14 +211,14 @@ impl DuplexTransport {
                                     tokio::spawn(async move {
                                         let _permit = permit;
                                         let result = handler(envelope).await;
-                                        send_peer_reply(&writer, wire.peer_request_id, result)
+                                        send_duplex_peer_reply(&writer, peer_request_id, result)
                                             .await;
                                     });
                                 }
                                 Err(_) => {
-                                    send_peer_reply(
+                                    send_duplex_peer_reply(
                                         &writer,
-                                        wire.peer_request_id,
+                                        peer_request_id,
                                         latte_work_protocol::peer::QueryResult::Error {
                                             code: "peer_busy".into(),
                                             message: "跨设备会话读取繁忙，请稍后重试".into(),
@@ -222,22 +256,322 @@ impl DuplexTransport {
             }
         });
         Self {
+            child,
             writer: writer_tx,
             pending,
+            confirmed_providers,
             reader_task,
             writer_task,
         }
     }
 }
 
-pub struct Client {
+#[derive(serde::Serialize)]
+struct MultiplexedOutbound<'a, Q> {
+    id: u64,
+    request: &'a Q,
+}
+
+#[derive(serde::Deserialize)]
+struct MultiplexedInbound {
+    #[serde(default)]
+    id: Option<u64>,
+    #[serde(default)]
+    response: Option<Box<serde_json::value::RawValue>>,
+    #[serde(default)]
+    event: Option<Box<serde_json::value::RawValue>>,
+}
+
+struct PendingSlotGuard {
+    id: u64,
+    pending: Arc<StdMutex<HashMap<u64, oneshot::Sender<String>>>>,
+    disarmed: bool,
+}
+
+impl Drop for PendingSlotGuard {
+    fn drop(&mut self) {
+        if !self.disarmed
+            && let Ok(mut map) = self.pending.lock()
+        {
+            map.remove(&self.id);
+        }
+    }
+}
+
+struct MultiplexedTransport {
+    child: StdMutex<Child>,
+    tx: mpsc::UnboundedSender<Vec<u8>>,
+    pending: Arc<StdMutex<HashMap<u64, oneshot::Sender<String>>>>,
+    events_tx: broadcast::Sender<TransportEvent>,
+    peer_handler: SharedPeerHandler,
+    next_id: AtomicU64,
+    broken: Arc<AtomicBool>,
+    confirmed_providers: StdMutex<Vec<String>>,
+    writer_task: JoinHandle<()>,
+    reader_task: JoinHandle<()>,
+}
+
+impl MultiplexedTransport {
+    fn start(
+        child: Child,
+        mut input: ChildStdin,
+        mut output: FramedRead<ChildStdout, LinesCodec>,
+        server_id: String,
+    ) -> Arc<Self> {
+        let (tx, mut rx) = mpsc::unbounded_channel::<Vec<u8>>();
+        let (events_tx, _) = broadcast::channel::<TransportEvent>(MAX_BUFFERED_PUSH_EVENTS);
+        let pending: Arc<StdMutex<HashMap<u64, oneshot::Sender<String>>>> =
+            Arc::new(StdMutex::new(HashMap::new()));
+        let peer_handler: SharedPeerHandler = Arc::new(StdMutex::new(None));
+        let broken = Arc::new(AtomicBool::new(false));
+
+        let writer_broken = Arc::clone(&broken);
+        let writer_pending = Arc::clone(&pending);
+        let writer_events = events_tx.clone();
+        let writer_server_id = server_id.clone();
+        let writer_task = tokio::spawn(async move {
+            while let Some(frame) = rx.recv().await {
+                if let Err(err) = input.write_all(&frame).await {
+                    tracing::error!(
+                        target: "latte_work_client::mux",
+                        server_id = %writer_server_id,
+                        "multiplexed bridge write failed: {err}"
+                    );
+                    if !writer_broken.swap(true, Ordering::SeqCst) {
+                        let _ = writer_events
+                            .send(TransportEvent::Disconnected("Host 连接已关闭".into()));
+                    }
+                    if let Ok(mut map) = writer_pending.lock() {
+                        map.clear();
+                    }
+                    return;
+                }
+                if rx.is_empty()
+                    && let Err(err) = input.flush().await
+                {
+                    tracing::error!(
+                        target: "latte_work_client::mux",
+                        server_id = %writer_server_id,
+                        "multiplexed bridge flush failed: {err}"
+                    );
+                    if !writer_broken.swap(true, Ordering::SeqCst) {
+                        let _ = writer_events
+                            .send(TransportEvent::Disconnected("Host 连接已关闭".into()));
+                    }
+                    if let Ok(mut map) = writer_pending.lock() {
+                        map.clear();
+                    }
+                    return;
+                }
+            }
+        });
+
+        let reader_broken = Arc::clone(&broken);
+        let reader_pending = Arc::clone(&pending);
+        let reader_events = events_tx.clone();
+        let reader_peer_handler = Arc::clone(&peer_handler);
+        let reader_tx = tx.clone();
+        let reader_task = tokio::spawn(async move {
+            let permits = Arc::new(Semaphore::new(
+                latte_work_protocol::peer::MAX_IN_FLIGHT_QUERIES,
+            ));
+            let mut close_reason = String::from("Host 连接已关闭");
+            while let Some(line_res) = output.next().await {
+                match line_res {
+                    Ok(line) => {
+                        if let Ok(wire) =
+                            serde_json::from_str::<latte_work_protocol::peer::WireRequest>(&line)
+                        {
+                            let installed = reader_peer_handler
+                                .lock()
+                                .ok()
+                                .and_then(|guard| guard.clone());
+                            let Some((handler, anchor)) = installed else {
+                                if let Some(bytes) = encode_peer_reply(
+                                    wire.peer_request_id,
+                                    latte_work_protocol::peer::QueryResult::Error {
+                                        code: "peer_unavailable".into(),
+                                        message: "跨设备会话桥接未注册".into(),
+                                    },
+                                ) {
+                                    let _ = reader_tx.send(bytes);
+                                }
+                                continue;
+                            };
+                            let (peer_request_id, envelope) =
+                                match compute_peer_envelope(wire, anchor) {
+                                    Ok(ok) => ok,
+                                    Err((rid, err_result)) => {
+                                        if let Some(bytes) = encode_peer_reply(rid, err_result) {
+                                            let _ = reader_tx.send(bytes);
+                                        }
+                                        continue;
+                                    }
+                                };
+                            let reply_tx = reader_tx.clone();
+                            match permits.clone().try_acquire_owned() {
+                                Ok(permit) => {
+                                    tokio::spawn(async move {
+                                        let _permit = permit;
+                                        let result = handler(envelope).await;
+                                        if let Some(bytes) =
+                                            encode_peer_reply(peer_request_id, result)
+                                        {
+                                            let _ = reply_tx.send(bytes);
+                                        }
+                                    });
+                                }
+                                Err(_) => {
+                                    if let Some(bytes) = encode_peer_reply(
+                                        peer_request_id,
+                                        latte_work_protocol::peer::QueryResult::Error {
+                                            code: "peer_busy".into(),
+                                            message: "跨设备会话读取繁忙，请稍后重试".into(),
+                                        },
+                                    ) {
+                                        let _ = reply_tx.send(bytes);
+                                    }
+                                }
+                            }
+                            continue;
+                        }
+                        match serde_json::from_str::<MultiplexedInbound>(&line) {
+                            Ok(MultiplexedInbound {
+                                id: Some(id),
+                                response: Some(response),
+                                event: None,
+                            }) => {
+                                let sender = reader_pending
+                                    .lock()
+                                    .ok()
+                                    .and_then(|mut map| map.remove(&id));
+                                if let Some(tx_reply) = sender {
+                                    let _ = tx_reply.send(Box::<str>::from(response).into_string());
+                                }
+                            }
+                            Ok(MultiplexedInbound {
+                                id: None,
+                                response: None,
+                                event: Some(raw_event),
+                            }) => match serde_json::from_str::<latte_work_protocol::ServerEvent>(
+                                raw_event.get(),
+                            ) {
+                                Ok(event) => {
+                                    let _ = reader_events.send(TransportEvent::Server(event));
+                                }
+                                Err(err) => {
+                                    tracing::error!(
+                                        target: "latte_work_client::mux",
+                                        server_id = %server_id,
+                                        frame_bytes = line.len(),
+                                        "invalid multiplexed server event: {err}"
+                                    );
+                                    close_reason = format!("Host 事件帧解析失败：{err}");
+                                    break;
+                                }
+                            },
+                            Ok(_) => {
+                                tracing::error!(
+                                    target: "latte_work_client::mux",
+                                    server_id = %server_id,
+                                    frame_bytes = line.len(),
+                                    "unexpected multiplexed envelope shape"
+                                );
+                                close_reason = "Host 帧格式无效".to_owned();
+                                break;
+                            }
+                            Err(err) => {
+                                tracing::error!(
+                                    target: "latte_work_client::mux",
+                                    server_id = %server_id,
+                                    frame_bytes = line.len(),
+                                    "invalid multiplexed frame: {err}"
+                                );
+                                close_reason = format!("Host 帧解析失败：{err}");
+                                break;
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        tracing::error!(
+                            target: "latte_work_client::mux",
+                            server_id = %server_id,
+                            "multiplexed bridge read error: {err}"
+                        );
+                        close_reason = format!("Host 读取中断：{err}");
+                        break;
+                    }
+                }
+            }
+            if !reader_broken.swap(true, Ordering::SeqCst) {
+                let _ = reader_events.send(TransportEvent::Disconnected(close_reason));
+            }
+            if let Ok(mut map) = reader_pending.lock() {
+                map.clear();
+            }
+        });
+
+        Arc::new(Self {
+            child: StdMutex::new(child),
+            tx,
+            pending,
+            events_tx,
+            peer_handler,
+            next_id: AtomicU64::new(1),
+            broken,
+            confirmed_providers: StdMutex::new(Vec::new()),
+            writer_task,
+            reader_task,
+        })
+    }
+
+    fn kill_transport(&self) {
+        self.broken.store(true, Ordering::SeqCst);
+        if let Ok(mut map) = self.pending.lock() {
+            map.clear();
+        }
+        if let Ok(mut child) = self.child.lock() {
+            let _ = child.start_kill();
+        }
+    }
+}
+
+impl Drop for MultiplexedTransport {
+    fn drop(&mut self) {
+        self.writer_task.abort();
+        self.reader_task.abort();
+        if let Ok(mut child) = self.child.lock() {
+            let _ = child.start_kill();
+        }
+    }
+}
+
+struct SequentialTransport {
     child: Child,
-    transport: Transport,
+    input: ChildStdin,
+    output: FramedRead<ChildStdout, LinesCodec>,
+    confirmed_providers: Vec<String>,
+}
+
+enum ClientTransport {
+    Sequential(Box<SequentialTransport>),
+    Duplex(Box<DuplexTransport>),
+    Multiplexed(Arc<MultiplexedTransport>),
+    Broken,
+}
+
+pub struct Client {
+    transport: ClientTransport,
+    stderr_tail: latte_work_log::StderrTail,
+    hello: Response,
     broken: bool,
     permission_settings: bool,
     custom_agent_environment: bool,
     side_chat_inherit_permission: bool,
     peer_sessions: bool,
+    incremental_sync: bool,
+    binary_base64: bool,
+    event_stream: bool,
     server_id: String,
     connected_instant: tokio::time::Instant,
     connected_wall: std::time::SystemTime,
@@ -277,70 +611,291 @@ impl Client {
         auth: SshAuthentication<'_>,
     ) -> Result<Self> {
         let command = ssh_command(host, binary, port, auth)?;
-        Self::spawn(command)
-            .await
-            .context("SSH 连接失败；请确认主机指纹已在终端验证，并检查认证方式和远程 Server")
+        Self::spawn(command).await.map_err(|err| {
+            tracing::error!(
+                target: "latte_work_client::ssh",
+                host = host,
+                port = ?port,
+                "SSH transport initialization failed: {err:#}"
+            );
+            err.context("SSH 连接失败；请确认主机指纹已在终端验证，并检查认证方式和远程 Server")
+        })
     }
     async fn spawn(mut command: Command) -> Result<Self> {
         let mut child = command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
+            .stderr(Stdio::piped())
             .kill_on_drop(true)
             .spawn()
+            .map_err(|err| {
+                tracing::error!(
+                    target: "latte_work_client::spawn",
+                    "failed to spawn host transport bridge: {err:#}"
+                );
+                err
+            })
             .context("无法启动 Host 连接程序")?;
+        let stderr_tail = child
+            .stderr
+            .take()
+            .map(|s| {
+                latte_work_log::StderrTail::spawn(s, latte_work_log::DEFAULT_STDERR_RING_BYTES)
+            })
+            .unwrap_or_default();
         let input = child.stdin.take().context("bridge stdin missing")?;
         let output = FramedRead::new(
             child.stdout.take().context("bridge stdout missing")?,
             LinesCodec::new_with_max_length(MAX_FRAME),
         );
         let mut client = Self {
-            child,
-            transport: Transport::Direct { input, output },
+            transport: ClientTransport::Sequential(Box::new(SequentialTransport {
+                child,
+                input,
+                output,
+                confirmed_providers: Vec::new(),
+            })),
+            stderr_tail,
+            hello: Response::Ok,
             broken: false,
             permission_settings: false,
             custom_agent_environment: false,
             side_chat_inherit_permission: false,
             peer_sessions: false,
+            incremental_sync: false,
+            binary_base64: false,
+            event_stream: false,
             server_id: String::new(),
             connected_instant: tokio::time::Instant::now(),
             connected_wall: std::time::SystemTime::now(),
         };
-        match client.request(Request::Hello { version: VERSION }).await? {
+        let hello = match client.request(Request::Hello { version: VERSION }).await {
+            Ok(resp) => resp,
+            Err(err) => {
+                tokio::time::sleep(Duration::from_millis(15)).await;
+                let stderr = client.stderr_tail.snapshot_redacted();
+                tracing::error!(
+                    target: "latte_work_client::handshake",
+                    stderr = %stderr,
+                    "host handshake failed before Hello reply: {err:#}"
+                );
+                if stderr.is_empty() {
+                    return Err(err);
+                }
+                return Err(err.context(format!("诊断摘要：{stderr}")));
+            }
+        };
+        match &hello {
             Response::Hello {
                 version: VERSION,
                 permission_settings,
                 custom_agent_environment,
                 side_chat_inherit_permission,
                 peer_sessions,
+                incremental_sync,
+                binary_base64,
+                multiplexed_rpc,
+                event_stream,
                 server_id,
                 ..
             } => {
-                client.server_id = server_id;
-                client.permission_settings = permission_settings;
-                client.custom_agent_environment = custom_agent_environment;
-                client.side_chat_inherit_permission = side_chat_inherit_permission;
-                client.peer_sessions = peer_sessions;
+                client.server_id = server_id.clone();
+                client.permission_settings = *permission_settings;
+                client.custom_agent_environment = *custom_agent_environment;
+                client.side_chat_inherit_permission = *side_chat_inherit_permission;
+                client.peer_sessions = *peer_sessions;
+                client.incremental_sync = *incremental_sync;
+                client.binary_base64 = *binary_base64;
+                client.event_stream = *event_stream;
                 client.connected_instant = tokio::time::Instant::now();
                 client.connected_wall = std::time::SystemTime::now();
+                if *multiplexed_rpc {
+                    let prev = std::mem::replace(&mut client.transport, ClientTransport::Broken);
+                    if let ClientTransport::Sequential(seq) = prev {
+                        let SequentialTransport {
+                            child,
+                            input,
+                            output,
+                            ..
+                        } = *seq;
+                        client.transport = ClientTransport::Multiplexed(
+                            MultiplexedTransport::start(child, input, output, server_id.clone()),
+                        );
+                    }
+                }
+                client.hello = hello;
                 Ok(client)
             }
-            Response::Error { code, message } if code == "version_mismatch" => bail!(
-                "Server 与客户端不兼容，请等待任务结束并关闭终端后，更新并重启 Server：{message}"
-            ),
-            Response::Error { message, .. } => bail!("{message}"),
-            other => bail!("不兼容的 Server: {other:?}"),
+            Response::Error { code, message } if code == "version_mismatch" => {
+                tracing::error!(
+                    target: "latte_work_client::handshake",
+                    code = %code,
+                    "protocol version mismatch: {message}"
+                );
+                bail!(
+                    "Server 与客户端不兼容，请等待任务结束并关闭终端后，更新并重启 Server：{message}"
+                )
+            }
+            Response::Error { code, message } => {
+                tracing::error!(
+                    target: "latte_work_client::handshake",
+                    code = %code,
+                    stderr = %client.stderr_tail.snapshot_redacted(),
+                    "host rejected Hello handshake: {message}"
+                );
+                bail!("{message}")
+            }
+            other => {
+                tracing::error!(
+                    target: "latte_work_client::handshake",
+                    "incompatible Hello response variant"
+                );
+                bail!("不兼容的 Server: {other:?}")
+            }
         }
     }
-    /// A failed or cancelled exchange cannot safely reuse this transport.
+    /// Cached `Hello` response captured when this transport was established.
+    pub fn hello_response(&self) -> &Response {
+        &self.hello
+    }
+    /// A failed or cancelled exchange cannot safely reuse an un-multiplexed transport.
     pub fn is_broken(&self) -> bool {
-        self.broken
+        match &self.transport {
+            ClientTransport::Sequential(_) | ClientTransport::Duplex(_) => self.broken,
+            ClientTransport::Multiplexed(mux) => self.broken || mux.broken.load(Ordering::SeqCst),
+            ClientTransport::Broken => true,
+        }
+    }
+    /// Clone a lightweight lane handle sharing the underlying multiplexed process when
+    /// `Hello.multiplexed_rpc` was negotiated. Returns `None` on legacy sequential servers.
+    pub fn try_clone_multiplexed(&self) -> Option<Self> {
+        let ClientTransport::Multiplexed(mux) = &self.transport else {
+            return None;
+        };
+        if self.is_broken() {
+            return None;
+        }
+        Some(Self {
+            transport: ClientTransport::Multiplexed(Arc::clone(mux)),
+            stderr_tail: self.stderr_tail.clone(),
+            hello: self.hello.clone(),
+            broken: false,
+            permission_settings: self.permission_settings,
+            custom_agent_environment: self.custom_agent_environment,
+            side_chat_inherit_permission: self.side_chat_inherit_permission,
+            peer_sessions: self.peer_sessions,
+            incremental_sync: self.incremental_sync,
+            binary_base64: self.binary_base64,
+            event_stream: self.event_stream,
+            server_id: self.server_id.clone(),
+            connected_instant: self.connected_instant,
+            connected_wall: self.connected_wall,
+        })
+    }
+    pub fn supports_binary_base64(&self) -> bool {
+        self.binary_base64
+    }
+    pub fn supports_incremental_sync(&self) -> bool {
+        self.incremental_sync
+    }
+    pub fn supports_event_stream(&self) -> bool {
+        self.event_stream && matches!(self.transport, ClientTransport::Multiplexed(_))
+    }
+    /// Subscribe to unsolicited `ServerEvent` pushes and transport-close notifications
+    /// on this multiplexed connection. Returns `None` on legacy sequential transports.
+    pub fn subscribe_events(&self) -> Option<broadcast::Receiver<TransportEvent>> {
+        let ClientTransport::Multiplexed(mux) = &self.transport else {
+            return None;
+        };
+        if self.is_broken() {
+            return None;
+        }
+        Some(mux.events_tx.subscribe())
+    }
+    fn has_confirmed_provider(&self, digest: &str) -> bool {
+        if !self.incremental_sync {
+            return false;
+        }
+        match &self.transport {
+            ClientTransport::Sequential(seq) => seq.confirmed_providers.iter().any(|d| d == digest),
+            ClientTransport::Duplex(duplex) => {
+                duplex.confirmed_providers.iter().any(|d| d == digest)
+            }
+            ClientTransport::Multiplexed(mux) => mux
+                .confirmed_providers
+                .lock()
+                .map(|list| list.iter().any(|d| d == digest))
+                .unwrap_or(false),
+            ClientTransport::Broken => false,
+        }
+    }
+    fn record_confirmed_provider(&mut self, digest: String) {
+        if !self.incremental_sync {
+            return;
+        }
+        match &mut self.transport {
+            ClientTransport::Sequential(seq) => {
+                if seq.confirmed_providers.len() < MAX_CONFIRMED_PROVIDER_DIGESTS
+                    && !seq.confirmed_providers.contains(&digest)
+                {
+                    seq.confirmed_providers.push(digest);
+                }
+            }
+            ClientTransport::Duplex(duplex) => {
+                if duplex.confirmed_providers.len() < MAX_CONFIRMED_PROVIDER_DIGESTS
+                    && !duplex.confirmed_providers.contains(&digest)
+                {
+                    duplex.confirmed_providers.push(digest);
+                }
+            }
+            ClientTransport::Multiplexed(mux) => {
+                if let Ok(mut list) = mux.confirmed_providers.lock()
+                    && list.len() < MAX_CONFIRMED_PROVIDER_DIGESTS
+                    && !list.contains(&digest)
+                {
+                    list.push(digest);
+                }
+            }
+            ClientTransport::Broken => {}
+        }
+    }
+    fn upgrade_wire_request(&self, request: Request) -> Request {
+        if self.binary_base64
+            && let Request::AttachmentChunk { id, offset, data } = request
+        {
+            use base64::Engine as _;
+            return Request::AttachmentChunkBase64 {
+                id,
+                offset,
+                data_base64: base64::engine::general_purpose::STANDARD.encode(&data),
+            };
+        }
+        request
     }
     pub async fn request(&mut self, request: Request) -> Result<Response> {
-        if self.broken {
+        self.validate_request_capabilities(&request)?;
+        let request = self.upgrade_wire_request(request);
+        let mut response: Response = self.exchange(&request).await?;
+        response
+            .decode_binary_base64()
+            .context("响应二进制数据解码失败")?;
+        Ok(response)
+    }
+    /// Exchange a request and return the unparsed JSON frame when the caller only
+    /// forwards the payload straight across IPC without AST inspection.
+    pub async fn request_raw(
+        &mut self,
+        request: Request,
+    ) -> Result<Box<serde_json::value::RawValue>> {
+        self.validate_request_capabilities(&request)?;
+        let request = self.upgrade_wire_request(request);
+        self.exchange_raw(&request).await
+    }
+    fn validate_request_capabilities(&self, request: &Request) -> Result<()> {
+        if self.is_broken() {
             bail!("连接已失效，请重新连接；任务不会自动重发");
         }
-        let custom_environment = match &request {
+        let custom_environment = match request {
             Request::ModelsForProvider { environment, .. } => !environment.is_empty(),
             Request::Send { provider, .. }
             | Request::SendQueued { provider, .. }
@@ -361,7 +916,7 @@ impl Client {
             bail!("此 Server 不支持自定义 Agent 环境变量，请更新 Server 后重新连接；请求未发送");
         }
         if matches!(
-            &request,
+            request,
             Request::Send {
                 permission_mode: Some(_),
                 ..
@@ -374,7 +929,7 @@ impl Client {
             bail!("此 Server 不支持权限设置，请更新 Server 后重新连接；任务未发送");
         }
         if matches!(
-            &request,
+            request,
             Request::Send {
                 permission_mode: Some(mode),
                 ..
@@ -389,7 +944,7 @@ impl Client {
             );
         }
         if matches!(
-            &request,
+            request,
             Request::LocalSessionCatalog { .. }
                 | Request::LocalSessionOverview { .. }
                 | Request::LocalSessionTurnDetail { .. }
@@ -403,7 +958,7 @@ impl Client {
         {
             bail!("此 Server 不支持跨设备会话引用，请更新 Server 后重新连接");
         }
-        self.exchange(&request).await
+        Ok(())
     }
     pub fn supports_peer_sessions(&self) -> bool {
         self.peer_sessions
@@ -423,6 +978,47 @@ impl Client {
         if !self.peer_sessions {
             return Ok(false);
         }
+        if let ClientTransport::Multiplexed(mux) = &self.transport {
+            let mux = Arc::clone(mux);
+            let provisional_anchor = (tokio::time::Instant::now(), std::time::SystemTime::now());
+            {
+                let mut slot = mux
+                    .peer_handler
+                    .lock()
+                    .map_err(|_| anyhow::anyhow!("跨设备桥接处理器锁异常"))?;
+                if slot.is_some() {
+                    bail!("连接已启用或处于不可切换状态");
+                }
+                *slot = Some((handler.clone(), provisional_anchor));
+            }
+            let response: Result<latte_work_protocol::peer::Response> = self
+                .exchange(&latte_work_protocol::peer::Request::RegisterPeerBridge {
+                    host_id,
+                    host_name,
+                })
+                .await;
+            let established_anchor = (tokio::time::Instant::now(), std::time::SystemTime::now());
+            match response {
+                Ok(latte_work_protocol::peer::Response::PeerBridgeRegistered) => {
+                    if let Ok(mut slot) = mux.peer_handler.lock() {
+                        *slot = Some((handler, established_anchor));
+                    }
+                    return Ok(true);
+                }
+                Ok(latte_work_protocol::peer::Response::Error { message, .. }) => {
+                    if let Ok(mut slot) = mux.peer_handler.lock() {
+                        *slot = None;
+                    }
+                    bail!("{message}");
+                }
+                Err(err) => {
+                    if let Ok(mut slot) = mux.peer_handler.lock() {
+                        *slot = None;
+                    }
+                    return Err(err);
+                }
+            }
+        }
         let response: latte_work_protocol::peer::Response = self
             .exchange(&latte_work_protocol::peer::Request::RegisterPeerBridge {
                 host_id,
@@ -434,15 +1030,23 @@ impl Client {
             latte_work_protocol::peer::Response::PeerBridgeRegistered => {}
             latte_work_protocol::peer::Response::Error { message, .. } => bail!("{message}"),
         }
-        let previous = std::mem::replace(&mut self.transport, Transport::Broken);
+        let previous = std::mem::replace(&mut self.transport, ClientTransport::Broken);
         match previous {
-            Transport::Direct { input, output } => {
-                self.transport = Transport::Duplex(DuplexTransport::spawn(
+            ClientTransport::Sequential(seq) => {
+                let SequentialTransport {
+                    child,
                     input,
                     output,
+                    confirmed_providers,
+                } = *seq;
+                self.transport = ClientTransport::Duplex(Box::new(DuplexTransport::spawn(
+                    child,
+                    input,
+                    output,
+                    confirmed_providers,
                     handler,
                     established_anchor,
-                ));
+                )));
                 Ok(true)
             }
             other => {
@@ -580,25 +1184,131 @@ impl Client {
         &mut self,
         request: &Q,
     ) -> Result<R> {
-        if self.broken {
+        let line = self.exchange_line(request).await?;
+        Ok(serde_json::from_str::<R>(&line)?)
+    }
+    async fn exchange_raw<Q: serde::Serialize>(
+        &mut self,
+        request: &Q,
+    ) -> Result<Box<serde_json::value::RawValue>> {
+        let line = self.exchange_line(request).await?;
+        Ok(serde_json::value::RawValue::from_string(line)?)
+    }
+    async fn exchange_line<Q: serde::Serialize>(&mut self, request: &Q) -> Result<String> {
+        if self.is_broken() {
             bail!("连接已失效，请重新连接；任务不会自动重发");
         }
+        let started = std::time::Instant::now();
+        let mut method_tag = String::from("unknown");
+        let mux_handle = match &self.transport {
+            ClientTransport::Multiplexed(mux) => Some(Arc::clone(mux)),
+            ClientTransport::Sequential(_) | ClientTransport::Duplex(_) => None,
+            ClientTransport::Broken => bail!("连接已失效，请重新连接；任务不会自动重发"),
+        };
+        if let Some(mux) = mux_handle {
+            let id = mux.next_id.fetch_add(1, Ordering::Relaxed);
+            let mut data = serde_json::to_vec(&MultiplexedOutbound { id, request })?;
+            if let Ok(serde_json::Value::Object(map)) =
+                serde_json::from_slice::<serde_json::Value>(&data[..data.len().min(640)])
+                && let Some(m) = map
+                    .get("request")
+                    .and_then(|r| r.get("method"))
+                    .and_then(|v| v.as_str())
+            {
+                method_tag = m.to_owned();
+            }
+            if data.len() > MAX_FRAME {
+                bail!("请求过大");
+            }
+            data.push(b'\n');
+            let (reply_tx, reply_rx) = oneshot::channel();
+            {
+                let mut map = mux
+                    .pending
+                    .lock()
+                    .map_err(|_| anyhow::anyhow!("多路复用挂起表锁异常"))?;
+                map.insert(id, reply_tx);
+            }
+            let mut slot_guard = PendingSlotGuard {
+                id,
+                pending: Arc::clone(&mux.pending),
+                disarmed: false,
+            };
+            if mux.tx.send(data).is_err() {
+                mux.kill_transport();
+                bail!("Host 连接已关闭");
+            }
+            let result = tokio::time::timeout(Duration::from_secs(25), reply_rx).await;
+            let elapsed_ms = started.elapsed().as_millis() as u64;
+            match result {
+                Ok(Ok(line)) => {
+                    slot_guard.disarmed = true;
+                    if elapsed_ms >= 2_000 && method_tag != "sync_session_states" {
+                        tracing::warn!(
+                            target: "latte_work_client::rpc",
+                            server_id = %self.server_id,
+                            method = %method_tag,
+                            request_id = id,
+                            duration_ms = elapsed_ms,
+                            "slow multiplexed host RPC completed"
+                        );
+                    }
+                    return Ok(line);
+                }
+                Ok(Err(_)) => {
+                    mux.kill_transport();
+                    let stderr = self.stderr_tail.snapshot_redacted();
+                    tracing::error!(
+                        target: "latte_work_client::rpc",
+                        server_id = %self.server_id,
+                        method = %method_tag,
+                        request_id = id,
+                        duration_ms = elapsed_ms,
+                        stderr = %stderr,
+                        "multiplexed host transport closed before reply"
+                    );
+                    bail!("Host 连接已关闭");
+                }
+                Err(_) => {
+                    // Isolated per-request deadline: remove ONLY this request's slot without
+                    // tearing down the shared SSH tunnel or sibling in-flight lanes.
+                    let stderr = self.stderr_tail.snapshot_redacted();
+                    tracing::error!(
+                        target: "latte_work_client::rpc",
+                        server_id = %self.server_id,
+                        method = %method_tag,
+                        request_id = id,
+                        duration_ms = elapsed_ms,
+                        stderr = %stderr,
+                        "multiplexed host RPC timed out after 25s (transport preserved)"
+                    );
+                    bail!("Host 响应超时；请求可能已执行，请重连查看状态");
+                }
+            }
+        }
+
+        // Sequential / legacy duplex transport: if this future is dropped, its response may still
+        // arrive without a request ID, so never reuse an ambiguous frame boundary.
         let mut data = serde_json::to_vec(request)?;
+        if let Ok(serde_json::Value::Object(map)) =
+            serde_json::from_slice::<serde_json::Value>(&data[..data.len().min(512)])
+            && let Some(m) = map.get("method").and_then(|v| v.as_str())
+        {
+            method_tag = m.to_owned();
+        }
         if data.len() > MAX_FRAME {
             bail!("请求过大");
         }
         data.push(b'\n');
-        // If this future is dropped after writing (for example by a quit deadline),
-        // its response may still arrive. Never reuse a transport with an ambiguous frame boundary.
         self.broken = true;
         let result = tokio::time::timeout(Duration::from_secs(25), async {
             let line = match &mut self.transport {
-                Transport::Direct { input, output } => {
-                    input.write_all(&data).await?;
-                    input.flush().await?;
-                    output.next().await.context("Host 连接已关闭")??
+                ClientTransport::Sequential(seq) => {
+                    seq.input.write_all(&data).await?;
+                    seq.input.flush().await?;
+                    seq.output.next().await.context("Host 连接已关闭")??
                 }
-                Transport::Duplex(duplex) => {
+                ClientTransport::Duplex(duplex) => {
                     let (tx, rx) = oneshot::channel();
                     {
                         let mut guard = duplex
@@ -616,23 +1326,64 @@ impl Client {
                     }
                     rx.await.map_err(|_| anyhow::anyhow!("Host 连接已关闭"))??
                 }
-                Transport::Broken => bail!("连接已失效，请重新连接；任务不会自动重发"),
+                ClientTransport::Multiplexed(_) | ClientTransport::Broken => {
+                    bail!("连接已失效，请重新连接；任务不会自动重发")
+                }
             };
-            Ok::<_, anyhow::Error>(serde_json::from_str::<R>(&line)?)
+            Ok::<_, anyhow::Error>(line)
         })
         .await;
+        let elapsed_ms = started.elapsed().as_millis() as u64;
         match result {
-            Ok(Ok(response)) => {
+            Ok(Ok(line)) => {
                 self.broken = false;
-                Ok(response)
+                if elapsed_ms >= 2_000 {
+                    tracing::warn!(
+                        target: "latte_work_client::rpc",
+                        server_id = %self.server_id,
+                        method = %method_tag,
+                        duration_ms = elapsed_ms,
+                        "slow host RPC completed"
+                    );
+                }
+                Ok(line)
             }
             other => {
                 self.broken = true;
-                self.transport = Transport::Broken;
-                let _ = self.child.start_kill();
+                match std::mem::replace(&mut self.transport, ClientTransport::Broken) {
+                    ClientTransport::Sequential(mut seq) => {
+                        let _ = seq.child.start_kill();
+                    }
+                    ClientTransport::Duplex(mut duplex) => {
+                        let _ = duplex.child.start_kill();
+                    }
+                    ClientTransport::Multiplexed(mux) => mux.kill_transport(),
+                    ClientTransport::Broken => {}
+                }
+                let stderr = self.stderr_tail.snapshot_redacted();
                 match other {
-                    Ok(Err(error)) => Err(error),
-                    _ => bail!("Host 响应超时；请求可能已执行，请重连查看状态"),
+                    Ok(Err(error)) => {
+                        tracing::error!(
+                            target: "latte_work_client::rpc",
+                            server_id = %self.server_id,
+                            method = %method_tag,
+                            duration_ms = elapsed_ms,
+                            stderr = %stderr,
+                            "host RPC failed and marked transport broken: {error:#}"
+                        );
+                        Err(error)
+                    }
+                    _ => {
+                        tracing::error!(
+                            target: "latte_work_client::rpc",
+                            server_id = %self.server_id,
+                            method = %method_tag,
+                            duration_ms = elapsed_ms,
+                            stderr = %stderr,
+                            "host RPC timed out after 25s; transport terminated"
+                        );
+                        bail!("Host 响应超时；请求可能已执行，请重连查看状态")
+                    }
                 }
             }
         }
@@ -769,6 +1520,26 @@ where
     F: FnOnce(String) -> Fut,
     Fut: std::future::Future<Output = Result<latte_work_protocol::TurnProvider>>,
 {
+    Ok(
+        request_with_known_agent_config(target, None, request, resolve)
+            .await?
+            .0,
+    )
+}
+
+/// Variant of `request_with_app_agent_config` that skips the synchronous `Request::Session`
+/// lookup round-trip when the caller already cached `(host_id, session_id) -> agent`.
+pub async fn request_with_known_agent_config<F, Fut>(
+    target: &tokio::sync::Mutex<Client>,
+    known_agent: Option<String>,
+    request: Request,
+    resolve: F,
+) -> Result<(Response, Option<(String, String)>)>
+where
+    F: FnOnce(String) -> Fut,
+    Fut: std::future::Future<Output = Result<latte_work_protocol::TurnProvider>>,
+{
+    let mut learned_session_agent = None;
     let agent = match &request {
         Request::Models { agent, .. } | Request::AgentCommands { agent, .. } => agent.clone(),
         Request::Send { session_id, .. }
@@ -779,23 +1550,31 @@ where
         | Request::SkillInfo { session_id, .. }
         | Request::RenameSession { session_id, .. }
         | Request::SubagentHistory { session_id, .. } => {
-            match target
-                .lock()
-                .await
-                .request(Request::Session {
-                    session_id: session_id.clone(),
-                })
-                .await?
-            {
-                Response::Session { session } => session.agent,
-                Response::Error { message, .. } => bail!("{message}"),
-                _ => bail!("会话响应格式不匹配"),
+            if let Some(cached) = known_agent {
+                cached
+            } else {
+                match target
+                    .lock()
+                    .await
+                    .request(Request::Session {
+                        session_id: session_id.clone(),
+                    })
+                    .await?
+                {
+                    Response::Session { session } => {
+                        learned_session_agent = Some((session.id, session.agent.clone()));
+                        session.agent
+                    }
+                    Response::Error { message, .. } => bail!("{message}"),
+                    _ => bail!("会话响应格式不匹配"),
+                }
             }
         }
         _ => bail!("此请求不接受本轮 Provider 配置"),
     };
     let config = resolve(agent).await?;
-    request_with_launch_config(target, request, config).await
+    let response = request_with_launch_config(target, request, config).await?;
+    Ok((response, learned_session_agent))
 }
 
 async fn request_with_snapshot(
@@ -811,6 +1590,19 @@ async fn request_with_snapshot(
             .unwrap_or(latte_work_protocol::TurnProvider::Cli),
     )
     .await
+}
+
+fn turn_provider_digest(config: &latte_work_protocol::TurnProvider) -> Option<String> {
+    use sha2::{Digest, Sha256};
+    match config {
+        latte_work_protocol::TurnProvider::Cli
+        | latte_work_protocol::TurnProvider::Cached { .. } => None,
+        latte_work_protocol::TurnProvider::Snapshot(_)
+        | latte_work_protocol::TurnProvider::Configured { .. } => {
+            let bytes = serde_json::to_vec(config).ok()?;
+            Some(format!("{:x}", Sha256::digest(bytes)))
+        }
+    }
 }
 
 async fn request_with_launch_config(
@@ -829,13 +1621,41 @@ async fn request_with_launch_config(
     let is_open = matches!(&request, Request::OpenAgentSession { .. });
     let is_history = matches!(&request, Request::SubagentHistory { .. });
     let is_rename = matches!(&request, Request::RenameSession { .. });
+    let mut client = target.lock().await;
+    // Validate capabilities (e.g. `Configured` custom environment) against the resolved
+    // full `config` BEFORE substituting a connection-cached digest!
+    if matches!(config, latte_work_protocol::TurnProvider::Configured { .. })
+        && !client.custom_agent_environment
+    {
+        bail!("此 Server 不支持自定义 Agent 环境变量，请更新 Server 后重新连接；请求未发送");
+    }
+    let config_digest = if is_models
+        || (is_skill_info
+            && !matches!(config, latte_work_protocol::TurnProvider::Configured { .. }))
+    {
+        None
+    } else {
+        turn_provider_digest(&config)
+    };
+    let wire_config = match &config_digest {
+        Some(digest) if client.has_confirmed_provider(digest) => {
+            latte_work_protocol::TurnProvider::Cached {
+                digest: digest.clone(),
+            }
+        }
+        _ => config.clone(),
+    };
+    let sent_full_provider = !matches!(
+        wire_config,
+        latte_work_protocol::TurnProvider::Cached { .. }
+    );
     let request = match request {
         Request::AgentCommands {
             agent, project_id, ..
         } => Request::AgentCommands {
             agent,
             project_id,
-            provider: Some(config),
+            provider: Some(wire_config),
         },
         Request::SkillInfo {
             session_id, name, ..
@@ -846,7 +1666,7 @@ async fn request_with_launch_config(
                 &config,
                 latte_work_protocol::TurnProvider::Configured { .. }
             )
-            .then_some(config),
+            .then_some(wire_config),
         },
         Request::Models {
             agent,
@@ -854,7 +1674,8 @@ async fn request_with_launch_config(
             project_id,
         } => {
             let (provider, environment) = match config {
-                latte_work_protocol::TurnProvider::Cli => (None, Default::default()),
+                latte_work_protocol::TurnProvider::Cli
+                | latte_work_protocol::TurnProvider::Cached { .. } => (None, Default::default()),
                 latte_work_protocol::TurnProvider::Snapshot(s) => {
                     (Some(s.provider), Default::default())
                 }
@@ -886,7 +1707,7 @@ async fn request_with_launch_config(
             model,
             effort,
             permission_mode,
-            provider: Some(config),
+            provider: Some(wire_config),
         },
         Request::SendQueued {
             session_id,
@@ -903,7 +1724,7 @@ async fn request_with_launch_config(
             model,
             effort,
             permission_mode,
-            provider: Some(config),
+            provider: Some(wire_config),
         },
         Request::DispatchQueuedMessage {
             interrupt,
@@ -916,22 +1737,22 @@ async fn request_with_launch_config(
             session_id,
             request_id,
             revision,
-            provider: Some(config),
+            provider: Some(wire_config),
         },
         Request::ResumeMessageQueue { session_id, .. } => Request::ResumeMessageQueue {
             session_id,
-            provider: Some(config),
+            provider: Some(wire_config),
         },
         Request::OpenAgentSession { session_id, .. } => Request::OpenAgentSession {
             session_id,
-            provider: Some(config),
+            provider: Some(wire_config),
         },
         Request::RenameSession {
             session_id, title, ..
         } => Request::RenameSession {
             session_id,
             title,
-            provider: Some(config),
+            provider: Some(wire_config),
         },
         Request::SubagentHistory {
             session_id,
@@ -944,11 +1765,24 @@ async fn request_with_launch_config(
             task_id,
             after,
             source,
-            provider: Some(config),
+            provider: Some(wire_config),
         },
         _ => unreachable!(),
     };
-    let response = target.lock().await.request(request).await?;
+    let response = client.request(request).await?;
+    if sent_full_provider
+        && let Some(digest) = config_digest
+        && !matches!(
+            &response,
+            Response::Error { code, .. }
+                if code == "invalid_request"
+                    || code == "handshake_required"
+                    || code == "server_upgrading"
+        )
+    {
+        client.record_confirmed_provider(digest);
+    }
+    drop(client);
     match response {
         Response::Models { .. } if is_models => Ok(response),
         Response::AgentCommands { .. } if is_commands => Ok(response),
@@ -963,6 +1797,47 @@ async fn request_with_launch_config(
     }
 }
 
+#[cfg(unix)]
+fn ssh_mux_socket_path(
+    host: &str,
+    port: Option<u16>,
+    identity: Option<&Path>,
+) -> Option<std::path::PathBuf> {
+    use std::os::unix::fs::PermissionsExt;
+    if std::env::var_os("LATTE_WORK_TEST_SSH").is_some()
+        || std::env::var("LATTE_WORK_DISABLE_SSH_MUX").as_deref() == Ok("1")
+    {
+        return None;
+    }
+    let home = std::path::PathBuf::from(std::env::var_os("HOME")?);
+    let base = home.join(".latte/continue");
+    if base.exists() && base.symlink_metadata().ok()?.file_type().is_symlink() {
+        return None;
+    }
+    let mux_dir = base.join("cache/ssh-mux");
+    std::fs::create_dir_all(&mux_dir).ok()?;
+    if mux_dir.symlink_metadata().ok()?.file_type().is_symlink() {
+        return None;
+    }
+    std::fs::set_permissions(&mux_dir, std::fs::Permissions::from_mode(0o700)).ok()?;
+    let mut fnv: u64 = 0xcbf29ce484222325;
+    for byte in host.as_bytes() {
+        fnv ^= u64::from(*byte);
+        fnv = fnv.wrapping_mul(0x100000001b3);
+    }
+    fnv ^= u64::from(port.unwrap_or(0));
+    fnv = fnv.wrapping_mul(0x100000001b3);
+    if let Some(id_path) = identity {
+        for byte in id_path.to_string_lossy().as_bytes() {
+            fnv ^= u64::from(*byte);
+            fnv = fnv.wrapping_mul(0x100000001b3);
+        }
+    }
+    let candidate = mux_dir.join(format!("lw-{fnv:016x}"));
+    // macOS / BSD `sun_path` caps Unix domain socket paths around 104 bytes.
+    (candidate.as_os_str().len() < 96).then_some(candidate)
+}
+
 fn ssh_command(
     host: &str,
     binary: &str,
@@ -974,12 +1849,25 @@ fn ssh_command(
         bail!("远程 Server 必须是绝对路径");
     }
     let mut command = Command::new("ssh");
-    command.arg("-T");
+    command.args(["-T", "-C"]);
     if let Some(port) = port {
         if port == 0 {
             bail!("SSH 端口必须是 1–65535");
         }
         command.arg("-p").arg(port.to_string());
+    }
+    #[cfg(unix)]
+    let mux_identity = match auth {
+        SshAuthentication::OpenSsh => Some(None),
+        SshAuthentication::IdentityFile(path) => Some(Some(path)),
+        SshAuthentication::Password { .. } => None,
+    };
+    #[cfg(unix)]
+    if let Some(identity_opt) = mux_identity
+        && let Some(mux_socket) = ssh_mux_socket_path(host, port, identity_opt)
+    {
+        command.args(["-o", "ControlMaster=auto", "-o", "ControlPersist=60", "-o"]);
+        command.arg(format!("ControlPath={}", mux_socket.display()));
     }
     match auth {
         SshAuthentication::OpenSsh => {
@@ -1544,6 +2432,101 @@ while line := sys.stdin.readline():
 
     #[cfg(unix)]
     #[tokio::test]
+    async fn multiplexed_cancelled_request_keeps_transport_alive_for_concurrent_lanes() {
+        let mut command = Command::new("python3");
+        command.args([
+            "-u",
+            "-c",
+            r#"
+import sys, json, threading, time
+out_lock = threading.Lock()
+def reply(obj):
+    with out_lock:
+        print(json.dumps(obj), flush=True)
+
+for line in sys.stdin:
+    frame = json.loads(line)
+    if frame.get('method') == 'hello':
+        reply({
+            'kind': 'hello',
+            'version': 1,
+            'server_id': 'mux-srv',
+            'agents': [],
+            'multiplexed_rpc': True,
+            'binary_base64': True,
+            'incremental_sync': True,
+            'custom_agent_environment': True,
+        })
+        continue
+    req_id = frame['id']
+    req = frame['request']
+    method = req['method']
+    if method == 'pinned_sessions':
+        def delayed(rid):
+            time.sleep(0.25)
+            reply({'id': rid, 'response': {'kind': 'sessions', 'sessions': []}})
+        threading.Thread(target=delayed, args=(req_id,), daemon=True).start()
+    elif method == 'projects':
+        reply({'id': req_id, 'response': {'kind': 'projects', 'projects': []}})
+    elif method == 'open_agent_session':
+        prov = req.get('provider')
+        reply({
+            'id': req_id,
+            'response': {'kind': 'ok'} if prov else {'kind': 'error', 'code': 'bad', 'message': 'missing'},
+        })
+"#,
+        ]);
+        let mut primary = Client::spawn(command).await.unwrap();
+        let mut control = primary.try_clone_multiplexed().expect("mux clone");
+        assert!(
+            tokio::time::timeout(
+                Duration::from_millis(40),
+                primary.request(Request::PinnedSessions)
+            )
+            .await
+            .is_err()
+        );
+        assert!(!primary.is_broken());
+        assert!(!control.is_broken());
+        assert!(matches!(
+            control.request(Request::Projects).await.unwrap(),
+            Response::Projects { .. }
+        ));
+        tokio::time::sleep(Duration::from_millis(280)).await;
+        assert!(!primary.is_broken());
+        assert!(matches!(
+            primary.request(Request::Projects).await.unwrap(),
+            Response::Projects { .. }
+        ));
+
+        let shared = tokio::sync::Mutex::new(primary);
+        let mut env_map = std::collections::BTreeMap::new();
+        env_map.insert("CUSTOM_FLAG".to_owned(), "1".to_owned());
+        let cfg = latte_work_protocol::TurnProvider::Configured {
+            provider: None,
+            environment: latte_work_protocol::AgentEnvironment(env_map),
+        };
+        for session_id in ["s1", "s2"] {
+            let (resp, _) = request_with_known_agent_config(
+                &shared,
+                Some("codex".into()),
+                Request::OpenAgentSession {
+                    session_id: session_id.into(),
+                    provider: None,
+                },
+                {
+                    let cfg = cfg.clone();
+                    move |_| async move { Ok(cfg) }
+                },
+            )
+            .await
+            .unwrap();
+            assert!(matches!(resp, Response::Ok));
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
     async fn duplex_peer_bridge_rejects_stale_mutation_frames_after_bridge_stall() {
         let mut command = Command::new("python3");
         command.args([
@@ -1649,5 +2632,133 @@ while line := sys.stdin.readline():
             &["fresh-after-recovery".to_owned()],
             "stalled timed-out notice must be rejected at DuplexTransport without invoking handler"
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn multiplexed_event_stream_routes_pushed_events_and_disconnect_alongside_rpcs() {
+        let mut command = Command::new("python3");
+        command.args([
+            "-u",
+            "-c",
+            r#"
+import sys, json
+def reply(obj):
+    print(json.dumps(obj), flush=True)
+
+for line in sys.stdin:
+    frame = json.loads(line)
+    if frame.get('method') == 'hello':
+        reply({
+            'kind': 'hello',
+            'version': 1,
+            'server_id': 'stream-srv',
+            'agents': [],
+            'multiplexed_rpc': True,
+            'incremental_sync': True,
+            'event_stream': True,
+        })
+        continue
+    req_id = frame['id']
+    req = frame['request']
+    method = req['method']
+    if method == 'subscribe_host':
+        # Push an unsolicited server event interleaved ahead of the RPC response.
+        reply({
+            'event': {
+                'kind': 'session_states',
+                'server_id': 'stream-srv',
+                'state_seq': 2,
+                'runtime_seq': 1,
+                'reset': False,
+                'patches': [],
+                'upserts': [],
+            }
+        })
+        reply({
+            'event': {
+                'kind': 'session_resync_required',
+                'session_id': 's-big',
+            }
+        })
+        reply({
+            'id': req_id,
+            'response': {
+                'kind': 'session_states',
+                'server_id': 'stream-srv',
+                'state_seq': 1,
+                'runtime_seq': 0,
+                'reset': True,
+                'patches': [],
+                'upserts': [],
+            },
+        })
+    elif method == 'set_focus_session':
+        reply({'id': req_id, 'response': {'kind': 'ok'}})
+        sys.exit(0)
+"#,
+        ]);
+        let mut client = Client::spawn(command).await.unwrap();
+        assert!(client.supports_event_stream());
+        let mut rx = client
+            .subscribe_events()
+            .expect("multiplexed event subscription");
+
+        let resp = client
+            .request(Request::SubscribeHost {
+                server_id: "stream-srv".into(),
+                after_state_seq: 0,
+                after_runtime_seq: None,
+            })
+            .await
+            .unwrap();
+        assert!(matches!(
+            resp,
+            Response::SessionStates {
+                state_seq: 1,
+                reset: true,
+                ..
+            }
+        ));
+
+        let ev1 = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            ev1,
+            TransportEvent::Server(latte_work_protocol::ServerEvent::SessionStates {
+                state_seq: 2,
+                runtime_seq: 1,
+                ..
+            })
+        ));
+
+        let ev2 = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            ev2,
+            TransportEvent::Server(latte_work_protocol::ServerEvent::SessionResyncRequired {
+                session_id
+            }) if session_id == "s-big"
+        ));
+
+        let ok = client
+            .request(Request::SetFocusSession {
+                session_id: Some("s-big".into()),
+                after_seq: Some(0.0),
+            })
+            .await
+            .unwrap();
+        assert!(matches!(ok, Response::Ok));
+
+        let disc = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(disc, TransportEvent::Disconnected(_)));
+        assert!(client.is_broken());
     }
 }

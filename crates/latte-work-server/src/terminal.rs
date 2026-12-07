@@ -26,6 +26,7 @@ const INPUT_LIMIT: usize = 16 * 1024;
 #[derive(Default)]
 pub struct Terminals {
     entries: HashMap<String, Terminal>,
+    closing: Vec<Arc<Mutex<Control>>>,
 }
 pub type SharedTerminals = Arc<Mutex<Terminals>>;
 struct PromptTracker {
@@ -121,6 +122,41 @@ impl Control {
                 Signal::SIGKILL
             };
             let _ = killpg(Pid::from_raw(pid as i32), signal);
+        }
+    }
+    fn advance_close_for_shutdown(&mut self, force_kill: bool) -> bool {
+        if self.exited {
+            return true;
+        }
+        self.stop();
+        self.stop_foreground();
+        if let Some(pid) = self.child.process_id().filter(|pid| *pid > 1) {
+            let signal = if force_kill
+                || self
+                    .closing
+                    .is_some_and(|at| at.elapsed() >= Duration::from_millis(250))
+            {
+                Signal::SIGKILL
+            } else {
+                Signal::SIGHUP
+            };
+            let _ = killpg(Pid::from_raw(pid as i32), signal);
+        }
+        if force_kill {
+            let _ = self.child.kill();
+        }
+        match self.child.try_wait() {
+            Ok(Some(status)) => {
+                self.exited = true;
+                self.exit_code = Some(status.exit_code());
+                true
+            }
+            Ok(None) => false,
+            Err(_) => {
+                let _ = self.child.kill();
+                self.exited = true;
+                true
+            }
         }
     }
 }
@@ -1515,6 +1551,7 @@ impl Terminals {
         Ok(Response::TerminalOutput {
             terminal: info,
             data,
+            data_base64: None,
             next,
             has_more,
             truncated,
@@ -1533,13 +1570,60 @@ impl Terminals {
         control.master.resize(size)?;
         Ok(Response::Ok)
     }
+    fn prune_closing(&mut self) {
+        self.closing
+            .retain(|control| control.lock().is_ok_and(|c| !c.exited));
+    }
     pub fn close(&mut self, id: &str) -> Response {
-        self.entries.remove(id);
+        self.prune_closing();
+        if let Some(terminal) = self.entries.remove(id) {
+            self.closing.push(Arc::clone(&terminal.control));
+            drop(terminal);
+        }
         Response::Ok
     }
     pub fn close_all(&mut self) {
-        self.entries.clear();
+        self.prune_closing();
+        for (_, terminal) in self.entries.drain() {
+            self.closing.push(Arc::clone(&terminal.control));
+            drop(terminal);
+        }
     }
+    fn take_all_closing(&mut self) -> Vec<Arc<Mutex<Control>>> {
+        self.close_all();
+        std::mem::take(&mut self.closing)
+    }
+}
+
+/// Terminate and reap all open and recently-closed terminal shells before daemon exit.
+pub async fn drain_closing(terminals: &SharedTerminals, timeout: Duration) -> Result<()> {
+    let mut pending = {
+        let mut guard = terminals
+            .lock()
+            .map_err(|_| anyhow::anyhow!("终端锁异常"))?;
+        guard.take_all_closing()
+    };
+    if pending.is_empty() {
+        return Ok(());
+    }
+    tokio::task::spawn_blocking(move || {
+        let deadline = Instant::now() + timeout;
+        loop {
+            let force_kill = Instant::now() >= deadline;
+            pending.retain(|control| {
+                control
+                    .lock()
+                    .is_ok_and(|mut c| !c.advance_close_for_shutdown(force_kill))
+            });
+            if pending.is_empty() || force_kill {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    })
+    .await
+    .map_err(|error| anyhow::anyhow!("终端关闭任务异常退出：{error}"))?;
+    Ok(())
 }
 pub async fn write(
     terminals: &SharedTerminals,

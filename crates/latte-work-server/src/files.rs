@@ -95,10 +95,12 @@ pub fn browse_directories(path: Option<&str>) -> Result<latte_work_protocol::Res
             break;
         }
         let entry = entry?;
-        let Ok(metadata) = entry.path().metadata() else {
-            continue;
+        let is_dir = match entry.file_type() {
+            Ok(ft) if ft.is_dir() => true,
+            Ok(ft) if ft.is_symlink() => entry.path().metadata().is_ok_and(|m| m.is_dir()),
+            _ => false,
         };
-        if !metadata.is_dir() {
+        if !is_dir {
             continue;
         }
         let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
@@ -139,6 +141,7 @@ pub fn resolve(root: &Path, relative: &str) -> Result<std::path::PathBuf> {
     Ok(target)
 }
 pub fn list(root: &Path, path: &str) -> Result<Vec<FileEntry>> {
+    let canonical_root = root.canonicalize()?;
     let folder = resolve(root, path)?;
     let mut entries = Vec::new();
     for entry in folder.read_dir()?.take(1001) {
@@ -150,18 +153,29 @@ pub fn list(root: &Path, path: &str) -> Result<Vec<FileEntry>> {
         ) {
             continue;
         }
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        let is_directory = if ft.is_symlink() {
+            let Ok(target) = entry.path().canonicalize() else {
+                continue;
+            };
+            if !target.starts_with(&canonical_root) {
+                continue;
+            }
+            target.is_dir()
+        } else {
+            ft.is_dir()
+        };
         let relative = if path.is_empty() {
             name.clone()
         } else {
             format!("{path}/{name}")
         };
-        let Ok(target) = resolve(root, &relative) else {
-            continue;
-        };
         entries.push(FileEntry {
             name,
             path: relative,
-            directory: target.is_dir(),
+            directory: is_directory,
         });
     }
     entries.sort_by(|a, b| {
@@ -189,24 +203,24 @@ pub async fn read(root: &Path, path: &str) -> Result<(String, bool)> {
     Ok((String::from_utf8_lossy(&bytes).into_owned(), truncated))
 }
 pub async fn diff(root: &Path) -> Result<(String, bool)> {
-    let (unstaged, a) = git(root, &["diff", "--no-ext-diff", "--no-textconv", "--", "."]).await?;
-    let (staged, b) = git(
-        root,
-        &[
-            "diff",
-            "--cached",
-            "--no-ext-diff",
-            "--no-textconv",
-            "--",
-            ".",
-        ],
-    )
-    .await?;
-    let (status, c) = git(
-        root,
-        &["status", "--short", "--untracked-files=normal", "--", "."],
-    )
-    .await?;
+    let ((unstaged, a), (staged, b), (status, c)) = tokio::try_join!(
+        git(root, &["diff", "--no-ext-diff", "--no-textconv", "--", "."]),
+        git(
+            root,
+            &[
+                "diff",
+                "--cached",
+                "--no-ext-diff",
+                "--no-textconv",
+                "--",
+                ".",
+            ],
+        ),
+        git(
+            root,
+            &["status", "--short", "--untracked-files=normal", "--", "."],
+        ),
+    )?;
     Ok((
         format!("# 工作区状态\n{status}\n# 未暂存改动\n{unstaged}\n# 已暂存改动\n{staged}"),
         a || b || c,

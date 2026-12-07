@@ -26,6 +26,8 @@ fn main() {
         SessionSendOutcome::decl(),
         PeerWatchMode::decl(),
         SessionWatchOutcome::decl(),
+        SessionStatePatch::decl(),
+        SessionStateUpsert::decl(),
         ExecutionPhase::decl(),
         ContextUsage::decl(),
         TurnUsage::decl(),
@@ -84,6 +86,7 @@ fn main() {
         TurnProvider::decl(),
         Request::decl(),
         Response::decl(),
+        ServerEvent::decl(),
     ] {
         println!("export {declaration}");
     }

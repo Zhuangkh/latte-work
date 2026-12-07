@@ -19,11 +19,13 @@ import {
   STAGE_ISLAND_INSET,
   WORKSPACE_HANDLE_WIDTH,
 } from "./workspaceState";
-import { ServerRequestError } from "./api";
+import { HOST_STREAM_EVENT, ServerRequestError } from "./api";
+import { HOST_SESSION_STATES_EVENT } from "./sessionStateSync";
 import type {
   ComposerPredictionSnapshot as Snapshot,
   Event,
   Request,
+  Response as ProtocolResponse,
   Session,
 } from "./protocol";
 const mocks = vi.hoisted(() => ({
@@ -4416,4 +4418,2632 @@ it("wakes backed-off event polling immediately on follow-up send without waiting
         entry.event.kind === "user" && entry.event.text === "Follow-up prompt",
     ),
   ).toBe(true);
+});
+
+it("keeps poll_sync active while composer prediction stays pending with prediction_unchanged", async () => {
+  vi.useFakeTimers();
+  const base = mocks.request.getMockImplementation()!;
+  const targetSession: Session = {
+    ...session(),
+    id: "s-pred-sync",
+    project_id: "p1",
+    title: "Prediction sync test",
+    agent: "codex",
+    native_id: "t-pred",
+    status: "completed",
+    created_at: 1,
+    unread: false,
+  };
+  let pollSyncCount = 0;
+  mocks.connect.mockResolvedValue({
+    kind: "hello",
+    version: 1,
+    server_id: "srv-pred",
+    agents: [{ id: "codex", name: "Codex", available: true, detail: "ok" }],
+    permission_settings: true,
+    history_window: true,
+    composer_predictions: true,
+    incremental_sync: true,
+    long_poll: true,
+  });
+  mocks.request.mockImplementation(async (host: string, req: Request) => {
+    if (req.method === "sync_session_states") {
+      return {
+        kind: "session_states",
+        server_id: "srv-pred",
+        state_seq: 1,
+        runtime_seq: 1,
+        reset: req.after_state_seq === 0,
+        patches: [],
+        upserts:
+          req.after_state_seq === 0
+            ? [{ session: targetSession, updated_at: 1, last_event_seq: 10 }]
+            : [],
+      };
+    }
+    if (req.method === "sessions")
+      return { kind: "sessions", sessions: [targetSession] };
+    if (req.method === "history") {
+      return {
+        kind: "history",
+        session: targetSession,
+        events: [
+          {
+            seq: 10,
+            at: 1,
+            session_id: targetSession.id,
+            event: { kind: "user", text: "Hello", request_id: "req-1" },
+          },
+        ],
+        has_more: false,
+        needs_earlier: false,
+        before: null,
+        composer_prediction: {
+          status: "pending",
+          source_request_id: "req-1",
+          source_user_seq: 10,
+          generation_id: "gen-1",
+          suggestion: null,
+        },
+      };
+    }
+    if (req.method === "poll_sync") {
+      pollSyncCount += 1;
+      if (pollSyncCount <= 4) {
+        // Simulates server suppressing unchanged pending prediction bytes on the wire.
+        return {
+          kind: "events",
+          session: targetSession,
+          events: [],
+          has_more: false,
+          session_rev: "rev-1",
+          prediction_unchanged: true,
+        };
+      }
+      return {
+        kind: "events",
+        session: targetSession,
+        events: [],
+        has_more: false,
+        session_rev: "rev-1",
+        composer_prediction: {
+          status: "ready",
+          source_request_id: "req-1",
+          source_user_seq: 10,
+          generation_id: "gen-1",
+          suggestion: "继续补充验证",
+        },
+      };
+    }
+    return base(host, req);
+  });
+
+  const hook = renderHook(useWorkbench);
+  await act(async () => {});
+  await act(async () =>
+    hook.result.current.openSession({ ...targetSession, hostId: "local" }),
+  );
+  for (let i = 0; i < 8; i++) {
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(700);
+    });
+  }
+  expect(pollSyncCount).toBeGreaterThanOrEqual(5);
+  expect(hook.result.current.composerPrediction?.suggestion).toBe(
+    "继续补充验证",
+  );
+});
+
+it("pushes unopened background completion states without fetching content until clicked, then lazily loads and skips redundant RPCs on revisit", async () => {
+  focused = true;
+  const base = mocks.request.getMockImplementation()!;
+  const s1: Session = {
+    ...session(),
+    id: "s1",
+    project_id: "p",
+    title: "Open chat",
+    status: "completed",
+    unread: false,
+  };
+  let s2: Session = {
+    ...session(),
+    id: "s2",
+    project_id: "p",
+    title: "Background chat",
+    status: "running",
+    unread: false,
+  };
+  mocks.connect.mockResolvedValue({
+    kind: "hello",
+    version: 1,
+    server_id: "srv-stream",
+    agents: [
+      { id: "claude", name: "Claude Code", available: true, detail: "ok" },
+    ],
+    history_window: true,
+    incremental_sync: true,
+    long_poll: true,
+    event_stream: true,
+  });
+  mocks.request.mockImplementation(async (host: string, req: Request) => {
+    if (req.method === "sessions")
+      return { kind: "sessions", sessions: [s1, s2] };
+    if (req.method === "subscribe_host") {
+      return {
+        kind: "session_states",
+        server_id: "srv-stream",
+        state_seq: 1,
+        runtime_seq: 1,
+        reset: true,
+        patches: [],
+        upserts: [
+          { session: s1, updated_at: 1, last_event_seq: 5 },
+          { session: s2, updated_at: 1, last_event_seq: 10 },
+        ],
+      };
+    }
+    if (req.method === "set_focus_session") return { kind: "ok" };
+    if (req.method === "history") {
+      const target = req.session_id === "s2" ? s2 : s1;
+      const seq = req.session_id === "s2" ? 12 : 5;
+      return {
+        kind: "history",
+        session: target,
+        events: [
+          {
+            seq,
+            at: 2,
+            session_id: target.id,
+            event: { kind: "text", text: `reply-${target.id}` },
+          },
+        ],
+        has_more: false,
+        needs_earlier: false,
+        before: null,
+      };
+    }
+    if (req.method === "mark_session_unread") {
+      if (req.session_id === "s2") s2 = { ...s2, unread: req.unread };
+      return { kind: "session", session: req.session_id === "s2" ? s2 : s1 };
+    }
+    if (req.method === "poll_sync") {
+      const target = req.session_id === "s2" ? s2 : s1;
+      return { kind: "events", session: target, events: [], has_more: false };
+    }
+    return base(host, req);
+  });
+
+  const receivedHostEvents: unknown[] = [];
+  const onHostStates = (ev: globalThis.Event) =>
+    receivedHostEvents.push((ev as CustomEvent).detail);
+  window.addEventListener(HOST_SESSION_STATES_EVENT, onHostStates);
+  try {
+    const hook = renderHook(useWorkbench);
+    await act(async () => {});
+    expect(
+      mocks.request.mock.calls.filter(([, r]) => r.method === "subscribe_host"),
+    ).toHaveLength(1);
+
+    // Background completion push arrives while s2 is NOT open.
+    s2 = { ...s2, status: "completed", unread: true };
+    act(() => {
+      window.dispatchEvent(
+        new CustomEvent(HOST_STREAM_EVENT, {
+          detail: {
+            host_id: "local",
+            server_id: "srv-stream",
+            event: {
+              kind: "session_states",
+              server_id: "srv-stream",
+              state_seq: 2,
+              runtime_seq: 1,
+              reset: false,
+              patches: [],
+              upserts: [{ session: s2, updated_at: 2, last_event_seq: 12 }],
+            },
+          },
+        }),
+      );
+    });
+
+    const updatedS2 = hook.result.current.sessions.find((s) => s.id === "s2");
+    expect(updatedS2?.status).toBe("completed");
+    expect(updatedS2?.unread).toBe(true);
+    expect(receivedHostEvents.length).toBeGreaterThanOrEqual(2);
+    // ZERO content RPCs were made for the unopened background conversation.
+    expect(
+      mocks.request.mock.calls.filter(
+        ([, r]) =>
+          (r.method === "history" ||
+            r.method === "poll_sync" ||
+            r.method === "poll") &&
+          r.session_id === "s2",
+      ),
+    ).toHaveLength(0);
+
+    // Clicking into s2 lazily loads history once, clears unread, and focuses s2.
+    await act(async () => {
+      hook.result.current.openSession({ ...s2, hostId: "local" });
+    });
+    expect(hook.result.current.events.at(-1)?.seq).toBe(12);
+    expect(
+      mocks.request.mock.calls.filter(
+        ([, r]) => r.method === "history" && r.session_id === "s2",
+      ),
+    ).toHaveLength(1);
+    expect(
+      mocks.request.mock.calls.some(
+        ([, r]) =>
+          r.method === "mark_session_unread" &&
+          r.session_id === "s2" &&
+          r.unread === false,
+      ),
+    ).toBe(true);
+    expect(
+      mocks.request.mock.calls.some(
+        ([, r]) =>
+          r.method === "set_focus_session" &&
+          r.session_id === "s2" &&
+          r.after_seq === 12,
+      ),
+    ).toBe(true);
+
+    // Idle settled conversation does not poll on 650ms cadence.
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(5000);
+    });
+    expect(
+      mocks.request.mock.calls.filter(
+        ([, r]) => r.method === "poll_sync" && r.session_id === "s2",
+      ),
+    ).toHaveLength(0);
+
+    // Switch to s1 and back to up-to-date idle s2 -> 0 extra history or poll_sync RPCs for s2.
+    await act(async () => {
+      hook.result.current.openSession({ ...s1, hostId: "local" });
+    });
+    await act(async () => {
+      hook.result.current.openSession({ ...s2, hostId: "local" });
+    });
+    expect(
+      mocks.request.mock.calls.filter(
+        ([, r]) => r.method === "history" && r.session_id === "s2",
+      ),
+    ).toHaveLength(1);
+    expect(
+      mocks.request.mock.calls.filter(
+        ([, r]) => r.method === "poll_sync" && r.session_id === "s2",
+      ),
+    ).toHaveLength(0);
+  } finally {
+    window.removeEventListener(HOST_SESSION_STATES_EVENT, onHostStates);
+  }
+});
+
+it("recovers missed background completions via 30s client-initiated compensation sync_session_states", async () => {
+  const base = mocks.request.getMockImplementation()!;
+  let bg: Session = {
+    ...session(),
+    id: "s-bg",
+    project_id: "p",
+    title: "Background",
+    status: "running",
+    unread: false,
+  };
+  mocks.connect.mockResolvedValue({
+    kind: "hello",
+    version: 1,
+    server_id: "srv-comp",
+    agents: [
+      { id: "claude", name: "Claude Code", available: true, detail: "ok" },
+    ],
+    history_window: true,
+    incremental_sync: true,
+    long_poll: true,
+    event_stream: true,
+  });
+  mocks.request.mockImplementation(async (host: string, req: Request) => {
+    if (req.method === "sessions") return { kind: "sessions", sessions: [bg] };
+    if (req.method === "subscribe_host") {
+      return {
+        kind: "session_states",
+        server_id: "srv-comp",
+        state_seq: 4,
+        runtime_seq: 1,
+        reset: true,
+        patches: [],
+        upserts: [{ session: bg, updated_at: 1, last_event_seq: 3 }],
+      };
+    }
+    if (req.method === "sync_session_states") {
+      // Compensation poll must be an immediate non-blocking check (no wait_ms).
+      expect(req.wait_ms).toBeUndefined();
+      expect(req.after_state_seq).toBe(4);
+      bg = { ...bg, status: "completed", unread: true };
+      return {
+        kind: "session_states",
+        server_id: "srv-comp",
+        state_seq: 5,
+        runtime_seq: 1,
+        reset: false,
+        patches: [],
+        upserts: [{ session: bg, updated_at: 2, last_event_seq: 8 }],
+      };
+    }
+    return base(host, req);
+  });
+
+  const hook = renderHook(useWorkbench);
+  await act(async () => {});
+  expect(hook.result.current.sessions[0]?.status).toBe("running");
+
+  // Simulate dropped server push: advance to 30s compensation window.
+  await act(async () => {
+    await vi.advanceTimersByTimeAsync(30_000);
+  });
+  expect(hook.result.current.sessions[0]?.status).toBe("completed");
+  expect(hook.result.current.sessions[0]?.unread).toBe(true);
+});
+
+it("applies pushed SessionEvents and recovers missed active events via 10s compensation poll_sync and SessionResyncRequired", async () => {
+  const base = mocks.request.getMockImplementation()!;
+  let activeSession: Session = {
+    ...session(),
+    id: "s-live",
+    project_id: "p",
+    title: "Live",
+    status: "running",
+    unread: false,
+  };
+  let nextPollSeq = 12;
+  mocks.connect.mockResolvedValue({
+    kind: "hello",
+    version: 1,
+    server_id: "srv-live",
+    agents: [
+      { id: "claude", name: "Claude Code", available: true, detail: "ok" },
+    ],
+    history_window: true,
+    incremental_sync: true,
+    long_poll: true,
+    event_stream: true,
+  });
+  mocks.request.mockImplementation(async (host: string, req: Request) => {
+    if (req.method === "sessions")
+      return { kind: "sessions", sessions: [activeSession] };
+    if (req.method === "subscribe_host") {
+      return {
+        kind: "session_states",
+        server_id: "srv-live",
+        state_seq: 1,
+        runtime_seq: 1,
+        reset: true,
+        patches: [],
+        upserts: [
+          { session: activeSession, updated_at: 1, last_event_seq: 10 },
+        ],
+      };
+    }
+    if (req.method === "set_focus_session") return { kind: "ok" };
+    if (req.method === "history") {
+      return {
+        kind: "history",
+        session: activeSession,
+        events: [
+          {
+            seq: 10,
+            at: 1,
+            session_id: "s-live",
+            event: { kind: "user", text: "Go", request_id: "r1" },
+          },
+        ],
+        has_more: false,
+        needs_earlier: false,
+        before: null,
+      };
+    }
+    if (req.method === "poll_sync") {
+      expect(req.wait_ms).toBeUndefined();
+      const seq = nextPollSeq;
+      nextPollSeq += 1;
+      return {
+        kind: "events",
+        session: activeSession,
+        events: [
+          {
+            seq,
+            at: 3,
+            session_id: "s-live",
+            event: { kind: "text", text: `comp-${seq}` },
+          },
+        ],
+        has_more: false,
+      };
+    }
+    return base(host, req);
+  });
+
+  const hook = renderHook(useWorkbench);
+  await act(async () => {});
+  await act(async () => {
+    hook.result.current.openSession({ ...activeSession, hostId: "local" });
+  });
+
+  // Live pushed SessionEvents updates transcript immediately without poll_sync.
+  await act(async () => {
+    window.dispatchEvent(
+      new CustomEvent(HOST_STREAM_EVENT, {
+        detail: {
+          host_id: "local",
+          server_id: "srv-live",
+          event: {
+            kind: "session_events",
+            session_id: "s-live",
+            session: activeSession,
+            events: [
+              {
+                seq: 11,
+                at: 2,
+                session_id: "s-live",
+                event: { kind: "text", text: "pushed-11" },
+              },
+            ],
+            has_more: false,
+          },
+        },
+      }),
+    );
+  });
+  expect(hook.result.current.events.map((e) => e.seq)).toEqual([10, 11]);
+  expect(
+    mocks.request.mock.calls.filter(([, r]) => r.method === "poll_sync"),
+  ).toHaveLength(0);
+
+  // Dropped push during active turn -> 10s client compensation poll_sync recovers seq 12.
+  await act(async () => {
+    await vi.advanceTimersByTimeAsync(10_000);
+  });
+  expect(hook.result.current.events.map((e) => e.seq)).toEqual([10, 11, 12]);
+
+  // Oversized-frame SessionResyncRequired triggers immediate poll_sync catch-up (seq 13).
+  await act(async () => {
+    window.dispatchEvent(
+      new CustomEvent(HOST_STREAM_EVENT, {
+        detail: {
+          host_id: "local",
+          server_id: "srv-live",
+          event: {
+            kind: "session_resync_required",
+            session_id: "s-live",
+          },
+        },
+      }),
+    );
+  });
+  expect(hook.result.current.events.map((e) => e.seq)).toEqual([
+    10, 11, 12, 13,
+  ]);
+});
+
+it("auto-reconnects SSH host on online event, preserves sync watermark, catches up offline completions, and never replays sends", async () => {
+  const base = mocks.request.getMockImplementation()!;
+  mocks.loadHosts.mockResolvedValue([
+    { id: "local", name: "Local" },
+    { id: "remote", name: "Devbox", ssh: "devbox", server_path: "/srv" },
+  ]);
+  let offlineDone = false;
+  let remoteSession: Session = {
+    ...session(),
+    id: "s-remote",
+    project_id: "rp",
+    title: "Remote job",
+    status: "running",
+    unread: false,
+  };
+  const subscribeSeqs: number[] = [];
+  mocks.connect.mockImplementation(async (host: { id: string }) => ({
+    kind: "hello",
+    version: 1,
+    server_id: `srv-${host.id}`,
+    agents: [
+      { id: "claude", name: "Claude Code", available: true, detail: "ok" },
+    ],
+    history_window: true,
+    incremental_sync: true,
+    long_poll: true,
+    event_stream: true,
+  }));
+  mocks.request.mockImplementation(async (host: string, req: Request) => {
+    if (req.method === "projects") {
+      return {
+        kind: "projects",
+        projects: [
+          {
+            id: host === "remote" ? "rp" : "p",
+            name: host === "remote" ? "RemoteP" : "LocalP",
+            path: "/p",
+          },
+        ],
+      };
+    }
+    if (req.method === "sessions") {
+      return {
+        kind: "sessions",
+        sessions: host === "remote" ? [remoteSession] : [],
+      };
+    }
+    if (req.method === "subscribe_host") {
+      if (host === "remote") {
+        subscribeSeqs.push(req.after_state_seq);
+        if (req.after_state_seq === 0) {
+          return {
+            kind: "session_states",
+            server_id: "srv-remote",
+            state_seq: 5,
+            runtime_seq: 2,
+            reset: true,
+            patches: [],
+            upserts: [
+              { session: remoteSession, updated_at: 1, last_event_seq: 4 },
+            ],
+          };
+        }
+        return {
+          kind: "session_states",
+          server_id: "srv-remote",
+          state_seq: 6,
+          runtime_seq: 2,
+          reset: false,
+          patches: [],
+          upserts: offlineDone
+            ? [{ session: remoteSession, updated_at: 2, last_event_seq: 9 }]
+            : [],
+        };
+      }
+      return {
+        kind: "session_states",
+        server_id: "srv-local",
+        state_seq: 1,
+        runtime_seq: 0,
+        reset: true,
+        patches: [],
+        upserts: [],
+      };
+    }
+    if (req.method === "sync_session_states") {
+      return {
+        kind: "session_states",
+        server_id: `srv-${host}`,
+        state_seq: host === "remote" ? 6 : 1,
+        runtime_seq: host === "remote" ? 2 : 0,
+        reset: false,
+        patches: [],
+        upserts: [],
+      };
+    }
+    return base(host, req);
+  });
+
+  const remoteFrames: { hostId: string; frame: unknown }[] = [];
+  const onStates = (ev: globalThis.Event) => {
+    const detail = (ev as CustomEvent<{ hostId: string; frame: unknown }>)
+      .detail;
+    if (detail?.hostId === "remote") remoteFrames.push(detail);
+  };
+  window.addEventListener(HOST_SESSION_STATES_EVENT, onStates);
+  try {
+    const hook = renderHook(useWorkbench);
+    await act(async () => {});
+    expect(subscribeSeqs).toEqual([0]);
+
+    // Simulate laptop going offline / SSH bridge EOF.
+    act(() => {
+      window.dispatchEvent(
+        new CustomEvent(HOST_DISCONNECTED_EVENT, {
+          detail: new HostConnectionError("remote", "SSH disconnected"),
+        }),
+      );
+    });
+    expect(hook.result.current.hostConnectionStatus("remote")).toBe("failed");
+
+    // Server completes remoteSession while laptop is offline.
+    offlineDone = true;
+    remoteSession = { ...remoteSession, status: "completed", unread: true };
+
+    // Laptop regains network connectivity -> immediate reconnect and delta catch-up.
+    await act(async () => {
+      window.dispatchEvent(new Event("online"));
+      await vi.advanceTimersByTimeAsync(10);
+    });
+
+    expect(hook.result.current.hostConnectionStatus("remote")).toBe(
+      "connected",
+    );
+    // Watermark state_seq=5 was preserved across disconnect for incremental catch-up.
+    expect(subscribeSeqs).toEqual([0, 5]);
+    const latest = remoteFrames.at(-1)?.frame as {
+      reset: boolean;
+      upserts: { session: Session }[];
+    };
+    expect(latest.reset).toBe(false);
+    expect(latest.upserts[0]?.session.status).toBe("completed");
+    expect(latest.upserts[0]?.session.unread).toBe(true);
+    // Unopened remote conversation was never fetched for transcript content and no send replayed.
+    expect(
+      mocks.request.mock.calls.filter(
+        ([h, r]) =>
+          h === "remote" &&
+          (r.method === "history" ||
+            r.method === "poll_sync" ||
+            r.method === "send" ||
+            r.method === "send_queued"),
+      ),
+    ).toHaveLength(0);
+  } finally {
+    window.removeEventListener(HOST_SESSION_STATES_EVENT, onStates);
+  }
+});
+
+it("preserves concurrently polled latest turn when loadEarlierHistory completes in the same batch", async () => {
+  vi.useFakeTimers();
+  const s1: Session = {
+    ...session(),
+    id: "s1",
+    status: "completed",
+    unread: false,
+  };
+  const s2: Session = {
+    ...session(),
+    id: "s2",
+    status: "completed",
+    unread: false,
+  };
+  const turn1: Event[] = [
+    {
+      seq: 10,
+      at: 10,
+      session_id: "s1",
+      event: { kind: "user", text: "Turn 1", request_id: "r1" },
+    },
+    { seq: 11, at: 11, session_id: "s1", event: { kind: "text", text: "A1" } },
+    {
+      seq: 12,
+      at: 12,
+      session_id: "s1",
+      event: { kind: "state", status: "completed", message: null },
+    },
+  ];
+  const turn2: Event[] = [
+    {
+      seq: 20,
+      at: 20,
+      session_id: "s1",
+      event: { kind: "user", text: "Turn 2", request_id: "r2" },
+    },
+    { seq: 21, at: 21, session_id: "s1", event: { kind: "text", text: "A2" } },
+    {
+      seq: 22,
+      at: 22,
+      session_id: "s1",
+      event: { kind: "state", status: "completed", message: null },
+    },
+  ];
+  const turn3: Event[] = [
+    {
+      seq: 30,
+      at: 30,
+      session_id: "s1",
+      event: { kind: "user", text: "Turn 3", request_id: "r3" },
+    },
+    { seq: 31, at: 31, session_id: "s1", event: { kind: "text", text: "A3" } },
+    {
+      seq: 32,
+      at: 32,
+      session_id: "s1",
+      event: { kind: "state", status: "completed", message: null },
+    },
+  ];
+  let resolvePoll!: (value: unknown) => void;
+  let resolveEarlier!: (value: unknown) => void;
+  let holdNextPoll = false;
+  const base = mocks.request.getMockImplementation()!;
+  mocks.connect.mockImplementation(async () => ({
+    kind: "hello",
+    server_id: "srv-race",
+    agents: [
+      { id: "claude", name: "Claude Code", available: true, detail: "" },
+    ],
+    history_window: true,
+    incremental_sync: true,
+  }));
+  mocks.request.mockImplementation(async (host: string, req: Request) => {
+    if (req.method === "projects") {
+      return {
+        kind: "projects",
+        projects: [{ id: "p", name: "P", path: "/p" }],
+      };
+    }
+    if (req.method === "sessions") {
+      return { kind: "sessions", sessions: [s1, s2] };
+    }
+    if (req.method === "sync_session_states") {
+      return {
+        kind: "session_states",
+        server_id: "srv-race",
+        state_seq: 1,
+        runtime_seq: 0,
+        reset: req.after_state_seq === 0,
+        patches: [],
+        upserts:
+          req.after_state_seq === 0
+            ? [
+                { session: s1, updated_at: 1, last_event_seq: 22 },
+                { session: s2, updated_at: 1, last_event_seq: 1 },
+              ]
+            : [],
+      };
+    }
+    if (req.method === "history" && req.session_id === "s1") {
+      if (req.before === null) {
+        return {
+          kind: "history",
+          session: s1,
+          events: turn2,
+          has_more: true,
+          needs_earlier: false,
+          before: 20,
+          composer_prediction: null,
+        };
+      }
+      return new Promise((resolve) => {
+        resolveEarlier = resolve;
+      });
+    }
+    if (req.method === "history" && req.session_id === "s2") {
+      return {
+        kind: "history",
+        session: s2,
+        events: [],
+        has_more: false,
+        needs_earlier: false,
+        before: null,
+        composer_prediction: null,
+      };
+    }
+    if (req.method === "poll_sync" && req.session_id === "s1") {
+      if (holdNextPoll) {
+        holdNextPoll = false;
+        return new Promise((resolve) => {
+          resolvePoll = resolve;
+        });
+      }
+      return {
+        kind: "events",
+        session: s1,
+        events: [],
+        has_more: false,
+        composer_prediction: null,
+      };
+    }
+    return base(host, req);
+  });
+
+  const hook = renderHook(useWorkbench);
+  await act(async () => {});
+  act(() => hook.result.current.openSession({ ...s1, hostId: "local" }));
+  await act(async () => {});
+  expect(hook.result.current.events.map((e) => e.seq)).toEqual([20, 21, 22]);
+  expect(hook.result.current.hasEarlierHistory).toBe(true);
+
+  // Switch away to s2 while Turn 3 finishes on s1.
+  act(() => hook.result.current.openSession({ ...s2, hostId: "local" }));
+  await act(async () => {});
+
+  // Return to cached s1: poll_sync fetches Turn 3 while auto-fill loads Turn 1 concurrently.
+  holdNextPoll = true;
+  act(() => hook.result.current.openSession({ ...s1, hostId: "local" }));
+  await act(async () => {});
+  let loading!: Promise<void>;
+  act(() => {
+    loading = hook.result.current.loadEarlierHistory(10);
+  });
+
+  // Resolve poll_sync (Turn 3) and loadEarlierHistory (Turn 1) in the same React batch.
+  await act(async () => {
+    resolvePoll({
+      kind: "events",
+      session: s1,
+      events: turn3,
+      has_more: false,
+      composer_prediction: null,
+    });
+    resolveEarlier({
+      kind: "history",
+      session: s1,
+      events: turn1,
+      has_more: false,
+      needs_earlier: false,
+      before: null,
+      composer_prediction: null,
+    });
+    await loading;
+  });
+
+  expect(hook.result.current.events.map((e) => e.seq)).toEqual([
+    10, 11, 12, 20, 21, 22, 30, 31, 32,
+  ]);
+  expect(hook.result.current.hasEarlierHistory).toBe(false);
+});
+
+it("keeps loadEarlierHistory working and preserves latest turn when HistoryCache evicts an oversized conversation", async () => {
+  vi.useFakeTimers();
+  const s1: Session = {
+    ...session(),
+    id: "big",
+    status: "completed",
+    unread: false,
+  };
+  // Each event is ~10 MiB in UTF-16 estimation; combined exceeds the 16 MiB HistoryCache cap.
+  const largePayload = "x".repeat(5 * 1024 * 1024);
+  const initialEvents: Event[] = [
+    {
+      seq: 20,
+      at: 20,
+      session_id: "big",
+      event: { kind: "user", text: "Turn 2", request_id: "r2" },
+    },
+    {
+      seq: 21,
+      at: 21,
+      session_id: "big",
+      event: { kind: "text", text: largePayload },
+    },
+  ];
+  const latestTurn: Event[] = [
+    {
+      seq: 30,
+      at: 30,
+      session_id: "big",
+      event: { kind: "user", text: "Turn 3", request_id: "r3" },
+    },
+    {
+      seq: 31,
+      at: 31,
+      session_id: "big",
+      event: { kind: "text", text: largePayload },
+    },
+    {
+      seq: 32,
+      at: 32,
+      session_id: "big",
+      event: { kind: "state", status: "completed", message: null },
+    },
+  ];
+  const earlierTurn: Event[] = [
+    {
+      seq: 10,
+      at: 10,
+      session_id: "big",
+      event: { kind: "user", text: "Turn 1", request_id: "r1" },
+    },
+    {
+      seq: 11,
+      at: 11,
+      session_id: "big",
+      event: { kind: "text", text: "Earlier reply" },
+    },
+  ];
+  let deliveredLatest = false;
+  const base = mocks.request.getMockImplementation()!;
+  mocks.connect.mockImplementation(async () => ({
+    kind: "hello",
+    server_id: "srv-big",
+    agents: [
+      { id: "claude", name: "Claude Code", available: true, detail: "" },
+    ],
+    history_window: true,
+    incremental_sync: true,
+  }));
+  mocks.request.mockImplementation(async (host: string, req: Request) => {
+    if (req.method === "projects") {
+      return {
+        kind: "projects",
+        projects: [{ id: "p", name: "P", path: "/p" }],
+      };
+    }
+    if (req.method === "sessions") {
+      return { kind: "sessions", sessions: [s1] };
+    }
+    if (req.method === "sync_session_states") {
+      return {
+        kind: "session_states",
+        server_id: "srv-big",
+        state_seq: 1,
+        runtime_seq: 0,
+        reset: req.after_state_seq === 0,
+        patches: [],
+        upserts:
+          req.after_state_seq === 0
+            ? [{ session: s1, updated_at: 1, last_event_seq: 21 }]
+            : [],
+      };
+    }
+    if (req.method === "history" && req.session_id === "big") {
+      if (req.before === null) {
+        return {
+          kind: "history",
+          session: s1,
+          events: initialEvents,
+          has_more: true,
+          needs_earlier: false,
+          before: 20,
+          composer_prediction: null,
+        };
+      }
+      return {
+        kind: "history",
+        session: s1,
+        events: earlierTurn,
+        has_more: false,
+        needs_earlier: false,
+        before: null,
+        composer_prediction: null,
+      };
+    }
+    if (req.method === "poll_sync" && req.session_id === "big") {
+      const events = deliveredLatest ? [] : latestTurn;
+      deliveredLatest = true;
+      return {
+        kind: "events",
+        session: s1,
+        events,
+        has_more: false,
+        composer_prediction: null,
+      };
+    }
+    return base(host, req);
+  });
+
+  const hook = renderHook(useWorkbench);
+  await act(async () => {});
+  act(() => hook.result.current.openSession({ ...s1, hostId: "local" }));
+  await act(async () => {});
+  expect(hook.result.current.events.map((e) => e.seq)).toEqual([20, 21]);
+
+  // Next poll delivers Turn 3, pushing total size > 16 MiB and evicting `big` from HistoryCache.
+  await act(async () => vi.advanceTimersByTimeAsync(650));
+  expect(hook.result.current.events.map((e) => e.seq)).toEqual([
+    20, 21, 30, 31, 32,
+  ]);
+  expect(hook.result.current.hasEarlierHistory).toBe(true);
+
+  // Loading earlier history still succeeds and retains Turn 3 despite HistoryCache eviction.
+  await act(async () => {
+    await hook.result.current.loadEarlierHistory();
+  });
+  expect(hook.result.current.events.map((e) => e.seq)).toEqual([
+    10, 11, 20, 21, 30, 31, 32,
+  ]);
+  expect(hook.result.current.hasEarlierHistory).toBe(false);
+});
+
+it("falls back to compensation poll_sync when SetFocusSession fails transiently on an event_stream host", async () => {
+  vi.useFakeTimers();
+  const s1: Session = {
+    ...session(),
+    id: "focus-fallback",
+    status: "completed",
+    unread: false,
+  };
+  const s2: Session = {
+    ...session(),
+    id: "other",
+    status: "completed",
+    unread: false,
+  };
+  let failNextFocus = false;
+  let pollSyncAfter: number[] = [];
+  const base = mocks.request.getMockImplementation()!;
+  mocks.connect.mockImplementation(async () => ({
+    kind: "hello",
+    server_id: "srv-focus",
+    agents: [
+      { id: "claude", name: "Claude Code", available: true, detail: "" },
+    ],
+    history_window: true,
+    incremental_sync: true,
+    long_poll: true,
+    event_stream: true,
+  }));
+  mocks.request.mockImplementation(async (host: string, req: Request) => {
+    if (req.method === "projects") {
+      return {
+        kind: "projects",
+        projects: [{ id: "p", name: "P", path: "/p" }],
+      };
+    }
+    if (req.method === "sessions") {
+      return { kind: "sessions", sessions: [s1, s2] };
+    }
+    if (req.method === "subscribe_host") {
+      return {
+        kind: "session_states",
+        server_id: "srv-focus",
+        state_seq: 1,
+        runtime_seq: 0,
+        reset: true,
+        patches: [],
+        upserts: [
+          { session: s1, updated_at: 1, last_event_seq: 10 },
+          { session: s2, updated_at: 1, last_event_seq: 1 },
+        ],
+      };
+    }
+    if (req.method === "history" && req.session_id === "focus-fallback") {
+      return {
+        kind: "history",
+        session: s1,
+        events: [
+          {
+            seq: 10,
+            at: 10,
+            session_id: "focus-fallback",
+            event: { kind: "user", text: "T1", request_id: "r1" },
+          },
+        ],
+        has_more: false,
+        needs_earlier: false,
+        before: null,
+        composer_prediction: null,
+      };
+    }
+    if (req.method === "history" && req.session_id === "other") {
+      return {
+        kind: "history",
+        session: s2,
+        events: [],
+        has_more: false,
+        needs_earlier: false,
+        before: null,
+        composer_prediction: null,
+      };
+    }
+    if (req.method === "set_focus_session") {
+      if (failNextFocus && req.session_id === "focus-fallback") {
+        failNextFocus = false;
+        throw new Error("transient focus failure");
+      }
+      return { kind: "ok" };
+    }
+    if (req.method === "poll_sync" && req.session_id === "focus-fallback") {
+      pollSyncAfter.push(req.after);
+      return {
+        kind: "events",
+        session: s1,
+        events: [
+          {
+            seq: 20,
+            at: 20,
+            session_id: "focus-fallback",
+            event: { kind: "user", text: "T2", request_id: "r2" },
+          },
+        ],
+        has_more: false,
+        composer_prediction: null,
+      };
+    }
+    return base(host, req);
+  });
+
+  const hook = renderHook(useWorkbench);
+  await act(async () => {});
+  act(() => hook.result.current.openSession({ ...s1, hostId: "local" }));
+  await act(async () => {});
+  expect(hook.result.current.events.map((e) => e.seq)).toEqual([10]);
+
+  act(() => hook.result.current.openSession({ ...s2, hostId: "local" }));
+  await act(async () => {});
+
+  // Returning to cached s1 skips initial poll_sync via canSkipInitialContentRpc,
+  // but a transient set_focus_session failure immediately falls back to poll_sync.
+  failNextFocus = true;
+  act(() => hook.result.current.openSession({ ...s1, hostId: "local" }));
+  await act(async () => {});
+
+  expect(pollSyncAfter).toEqual([10]);
+  expect(hook.result.current.events.map((e) => e.seq)).toEqual([10, 20]);
+});
+
+it("does not skip unfetched catch-up pages when a newer session_events push arrives mid-catchup", async () => {
+  const s1: Session = {
+    ...session(),
+    id: "catchup-gap",
+    project_id: "p",
+    status: "running",
+    unread: false,
+  };
+  const s2: Session = {
+    ...session(),
+    id: "other-gap",
+    project_id: "p",
+    status: "completed",
+    unread: false,
+  };
+  let remoteLastSeq = 10;
+  const pollSyncAfter: number[] = [];
+  const base = mocks.request.getMockImplementation()!;
+  mocks.connect.mockResolvedValue({
+    kind: "hello",
+    version: 1,
+    server_id: "srv-catchup",
+    agents: [
+      {
+        id: "claude",
+        name: "Claude Code",
+        available: true,
+        detail: "ok",
+      },
+    ],
+    history_window: true,
+    incremental_sync: true,
+    multiplexed_rpc: true,
+    long_poll: true,
+    event_stream: true,
+  });
+  mocks.request.mockImplementation(async (host, req) => {
+    if (req.method === "projects") {
+      return {
+        kind: "projects",
+        projects: [{ id: "p", name: "P", path: "/p" }],
+      };
+    }
+    if (req.method === "sessions") {
+      return { kind: "sessions", sessions: [s1, s2] };
+    }
+    if (req.method === "subscribe_host") {
+      return {
+        kind: "session_states",
+        server_id: "srv-catchup",
+        state_seq: 1,
+        runtime_seq: 1,
+        reset: true,
+        patches: [],
+        upserts: [
+          { session: s1, updated_at: 1, last_event_seq: remoteLastSeq },
+          { session: s2, updated_at: 1, last_event_seq: 1 },
+        ],
+      };
+    }
+    if (req.method === "history" && req.session_id === "catchup-gap") {
+      return {
+        kind: "history",
+        session: s1,
+        events: [
+          {
+            seq: 10,
+            at: 10,
+            session_id: "catchup-gap",
+            event: { kind: "user", text: "T1", request_id: "r1" },
+          },
+        ],
+        has_more: false,
+        needs_earlier: false,
+        before: null,
+        composer_prediction: null,
+      };
+    }
+    if (req.method === "history" && req.session_id === "other-gap") {
+      return {
+        kind: "history",
+        session: s2,
+        events: [],
+        has_more: false,
+        needs_earlier: false,
+        before: null,
+        composer_prediction: null,
+      };
+    }
+    if (req.method === "set_focus_session") {
+      return { kind: "ok" };
+    }
+    if (req.method === "poll_sync" && req.session_id === "catchup-gap") {
+      pollSyncAfter.push(req.after);
+      if (req.after === 10) {
+        return {
+          kind: "events",
+          session: s1,
+          events: [
+            {
+              seq: 11,
+              at: 11,
+              session_id: "catchup-gap",
+              event: { kind: "text", text: "page1-11" },
+            },
+            {
+              seq: 12,
+              at: 12,
+              session_id: "catchup-gap",
+              event: { kind: "text", text: "page1-12" },
+            },
+          ],
+          has_more: true,
+          composer_prediction: null,
+        };
+      }
+      if (req.after === 12) {
+        return {
+          kind: "events",
+          session: s1,
+          events: [
+            {
+              seq: 13,
+              at: 13,
+              session_id: "catchup-gap",
+              event: { kind: "text", text: "page2-13" },
+            },
+            {
+              seq: 14,
+              at: 14,
+              session_id: "catchup-gap",
+              event: { kind: "text", text: "page2-14" },
+            },
+          ],
+          has_more: true,
+          composer_prediction: null,
+        };
+      }
+      if (req.after === 14) {
+        return {
+          kind: "events",
+          session: { ...s1, status: "completed" },
+          events: [
+            {
+              seq: 20,
+              at: 20,
+              session_id: "catchup-gap",
+              event: { kind: "text", text: "page3-20" },
+            },
+          ],
+          has_more: false,
+          composer_prediction: null,
+        };
+      }
+      return {
+        kind: "events",
+        session: { ...s1, status: "completed" },
+        events: [],
+        has_more: false,
+        composer_prediction: null,
+      };
+    }
+    return base(host, req);
+  });
+
+  const hook = renderHook(useWorkbench);
+  await act(async () => {});
+  await act(async () => {
+    hook.result.current.openSession({ ...s1, hostId: "local" });
+  });
+  expect(hook.result.current.events.map((e) => e.seq)).toEqual([10]);
+
+  // Switch away, advance server state behind the cached cursor, then switch back.
+  await act(async () => {
+    hook.result.current.openSession({ ...s2, hostId: "local" });
+  });
+  remoteLastSeq = 20;
+  await act(async () => {
+    window.dispatchEvent(
+      new CustomEvent(HOST_STREAM_EVENT, {
+        detail: {
+          host_id: "local",
+          server_id: "srv-catchup",
+          event: {
+            kind: "session_states",
+            server_id: "srv-catchup",
+            state_seq: 2,
+            runtime_seq: 1,
+            reset: false,
+            patches: [
+              {
+                id: "catchup-gap",
+                project_id: "p",
+                status: "running",
+                unread: false,
+                archived: false,
+                updated_at: 20,
+                last_event_seq: 20,
+                agent_session_open: true,
+                agent_session_busy: true,
+              },
+            ],
+            upserts: [],
+          },
+        },
+      }),
+    );
+  });
+
+  // Reopen cached s1: page 1 (11, 12, has_more: true) completes and schedules page 2 via setTimeout(..., 0).
+  await act(async () => {
+    hook.result.current.openSession({ ...s1, hostId: "local" });
+  });
+  expect(pollSyncAfter).toEqual([10]);
+  expect(hook.result.current.events.map((e) => e.seq)).toEqual([10, 11, 12]);
+
+  // Before page 2 runs, a newer live push with seq=20 arrives. It MUST NOT advance cursor to 20.
+  await act(async () => {
+    window.dispatchEvent(
+      new CustomEvent(HOST_STREAM_EVENT, {
+        detail: {
+          host_id: "local",
+          server_id: "srv-catchup",
+          event: {
+            kind: "session_events",
+            session_id: "catchup-gap",
+            session: { ...s1, status: "completed" },
+            events: [
+              {
+                seq: 20,
+                at: 20,
+                session_id: "catchup-gap",
+                event: { kind: "text", text: "page3-20" },
+              },
+            ],
+            has_more: false,
+          },
+        },
+      }),
+    );
+  });
+  // Cursor must still sit at 12 until sequential catch-up drains 13, 14, then 20.
+  expect(hook.result.current.events.map((e) => e.seq)).toEqual([10, 11, 12]);
+
+  // Drain scheduled catch-up pages (page 2 -> 13, 14; page 3 -> 20).
+  await act(async () => {
+    await vi.advanceTimersByTimeAsync(10);
+  });
+  expect(pollSyncAfter).toEqual([10, 12, 14]);
+  expect(hook.result.current.events.map((e) => e.seq)).toEqual([
+    10, 11, 12, 13, 14, 20,
+  ]);
+});
+
+it("drops late or partially stale compensation session_states without reverting completed unread state", async () => {
+  const runningBg: Session = {
+    ...session(),
+    id: "bg-race",
+    project_id: "p",
+    status: "running",
+    unread: false,
+    agent_session_open: true,
+    agent_session_busy: true,
+  };
+  let resolveLateComp1: ((v: ProtocolResponse) => void) | undefined;
+  let resolveLateComp2: ((v: ProtocolResponse) => void) | undefined;
+  const compRequests: Array<{ state: number; runtime: number }> = [];
+  const base = mocks.request.getMockImplementation()!;
+  mocks.connect.mockResolvedValue({
+    kind: "hello",
+    version: 1,
+    server_id: "srv-wm",
+    agents: [
+      {
+        id: "claude",
+        name: "Claude Code",
+        available: true,
+        detail: "ok",
+      },
+    ],
+    history_window: true,
+    incremental_sync: true,
+    multiplexed_rpc: true,
+    long_poll: true,
+    event_stream: true,
+  });
+  mocks.request.mockImplementation((host, req) => {
+    if (req.method === "projects") {
+      return Promise.resolve({
+        kind: "projects",
+        projects: [{ id: "p", name: "P", path: "/p" }],
+      });
+    }
+    if (req.method === "sessions") {
+      return Promise.resolve({ kind: "sessions", sessions: [runningBg] });
+    }
+    if (req.method === "subscribe_host") {
+      return Promise.resolve({
+        kind: "session_states",
+        server_id: "srv-wm",
+        state_seq: 1,
+        runtime_seq: 5,
+        reset: true,
+        patches: [],
+        upserts: [{ session: runningBg, updated_at: 1, last_event_seq: 5 }],
+      });
+    }
+    if (req.method === "sync_session_states") {
+      compRequests.push({
+        state: req.after_state_seq,
+        runtime: req.after_runtime_seq ?? 0,
+      });
+      if (compRequests.length === 1) {
+        return new Promise<ProtocolResponse>((resolve) => {
+          resolveLateComp1 = resolve;
+        });
+      }
+      if (compRequests.length === 2) {
+        return new Promise<ProtocolResponse>((resolve) => {
+          resolveLateComp2 = resolve;
+        });
+      }
+      return Promise.resolve({
+        kind: "session_states",
+        server_id: "srv-wm",
+        state_seq: 3,
+        runtime_seq: 6,
+        reset: false,
+        patches: [
+          {
+            id: "bg-race",
+            project_id: "p",
+            status: "completed",
+            unread: true,
+            archived: false,
+            updated_at: 3,
+            last_event_seq: 12,
+            agent_session_open: false,
+            agent_session_busy: false,
+          },
+        ],
+        upserts: [],
+      });
+    }
+    return base(host, req);
+  });
+
+  const hook = renderHook(useWorkbench);
+  await act(async () => {});
+
+  // Kick off compensation #1 (at 30s) while server still has older snapshot.
+  await act(async () => {
+    await vi.advanceTimersByTimeAsync(30_000);
+  });
+  expect(compRequests).toEqual([{ state: 1, runtime: 5 }]);
+
+  // Before compensation #1 returns, push delivers completed + unread at (state_seq: 3, runtime_seq: 5).
+  await act(async () => {
+    window.dispatchEvent(
+      new CustomEvent(HOST_STREAM_EVENT, {
+        detail: {
+          host_id: "local",
+          server_id: "srv-wm",
+          event: {
+            kind: "session_states",
+            server_id: "srv-wm",
+            state_seq: 3,
+            runtime_seq: 5,
+            reset: false,
+            patches: [
+              {
+                id: "bg-race",
+                project_id: "p",
+                status: "completed",
+                unread: true,
+                archived: false,
+                updated_at: 3,
+                last_event_seq: 12,
+                agent_session_open: true,
+                agent_session_busy: false,
+              },
+            ],
+            upserts: [],
+          },
+        },
+      }),
+    );
+  });
+  expect(hook.result.current.sessions[0]?.status).toBe("completed");
+  expect(hook.result.current.sessions[0]?.unread).toBe(true);
+
+  // Late compensation #1 resolves with stale state_seq=2 and EQUAL runtime_seq=5.
+  await act(async () => {
+    resolveLateComp1?.({
+      kind: "session_states",
+      server_id: "srv-wm",
+      state_seq: 2,
+      runtime_seq: 5,
+      reset: false,
+      patches: [
+        {
+          id: "bg-race",
+          project_id: "p",
+          status: "running",
+          unread: false,
+          archived: false,
+          updated_at: 2,
+          last_event_seq: 8,
+          agent_session_open: true,
+          agent_session_busy: true,
+        },
+      ],
+      upserts: [],
+    });
+  });
+  expect(hook.result.current.sessions[0]?.status).toBe("completed");
+  expect(hook.result.current.sessions[0]?.unread).toBe(true);
+
+  // Trigger compensation #2 and resolve with CROSSED watermarks (stale state_seq=2, newer runtime_seq=6):
+  // must NOT revert completed/unread AND must queue a unified compensation sync from min((3,5),(2,6)) = (2, 5).
+  await act(async () => {
+    await vi.advanceTimersByTimeAsync(30_000);
+  });
+  await act(async () => {
+    resolveLateComp2?.({
+      kind: "session_states",
+      server_id: "srv-wm",
+      state_seq: 2,
+      runtime_seq: 6,
+      reset: false,
+      patches: [
+        {
+          id: "bg-race",
+          project_id: "p",
+          status: "running",
+          unread: false,
+          archived: false,
+          updated_at: 2,
+          last_event_seq: 8,
+          agent_session_open: false,
+          agent_session_busy: false,
+        },
+      ],
+      upserts: [],
+    });
+  });
+  expect(hook.result.current.sessions[0]?.status).toBe("completed");
+  expect(hook.result.current.sessions[0]?.unread).toBe(true);
+
+  await act(async () => {
+    await vi.advanceTimersByTimeAsync(10);
+  });
+  expect(compRequests).toEqual([
+    { state: 1, runtime: 5 },
+    { state: 3, runtime: 5 },
+    { state: 2, runtime: 5 },
+  ]);
+  expect(hook.result.current.sessions[0]?.status).toBe("completed");
+  expect(hook.result.current.sessions[0]?.unread).toBe(true);
+  expect(hook.result.current.sessions[0]?.agent_session_open).toBe(false);
+});
+
+it("applies another session's completion from an in-flight compensation frame even after a newer push advances host watermark", async () => {
+  const sA: Session = {
+    ...session(),
+    id: "comp-session-a",
+    project_id: "p",
+    title: "Session A",
+    status: "running",
+    unread: false,
+    agent_session_open: true,
+    agent_session_busy: true,
+  };
+  const sB: Session = {
+    ...session(),
+    id: "comp-session-b",
+    project_id: "p",
+    title: "Session B",
+    status: "running",
+    unread: false,
+    agent_session_open: true,
+    agent_session_busy: true,
+  };
+  let resolveComp: ((v: ProtocolResponse) => void) | undefined;
+  const compRequests: Array<{ state: number; runtime: number }> = [];
+  const base = mocks.request.getMockImplementation()!;
+  mocks.connect.mockResolvedValue({
+    kind: "hello",
+    version: 1,
+    server_id: "srv-multi-comp",
+    agents: [
+      {
+        id: "claude",
+        name: "Claude Code",
+        available: true,
+        detail: "ok",
+      },
+    ],
+    history_window: true,
+    incremental_sync: true,
+    multiplexed_rpc: true,
+    long_poll: true,
+    event_stream: true,
+  });
+  mocks.request.mockImplementation((host, req) => {
+    if (req.method === "projects") {
+      return Promise.resolve({
+        kind: "projects",
+        projects: [{ id: "p", name: "P", path: "/p" }],
+      });
+    }
+    if (req.method === "sessions") {
+      return Promise.resolve({ kind: "sessions", sessions: [sA, sB] });
+    }
+    if (req.method === "subscribe_host") {
+      return Promise.resolve({
+        kind: "session_states",
+        server_id: "srv-multi-comp",
+        state_seq: 5,
+        runtime_seq: 1,
+        reset: true,
+        patches: [],
+        upserts: [
+          { session: sA, updated_at: 5, last_event_seq: 10 },
+          { session: sB, updated_at: 5, last_event_seq: 10 },
+        ],
+      });
+    }
+    if (req.method === "sync_session_states") {
+      compRequests.push({
+        state: req.after_state_seq,
+        runtime: req.after_runtime_seq ?? 0,
+      });
+      if (compRequests.length === 1) {
+        return new Promise<ProtocolResponse>((resolve) => {
+          resolveComp = resolve;
+        });
+      }
+      return Promise.resolve({
+        kind: "session_states",
+        server_id: "srv-multi-comp",
+        state_seq: 7,
+        runtime_seq: 1,
+        reset: false,
+        patches: [],
+        upserts: [],
+      });
+    }
+    return base(host, req);
+  });
+
+  const hook = renderHook(useWorkbench);
+  await act(async () => {});
+
+  // 1. Trigger 30s compensation sync from (5, 1); push (6, 1) for sA was missed.
+  await act(async () => {
+    await vi.advanceTimersByTimeAsync(30_000);
+  });
+  expect(compRequests).toEqual([{ state: 5, runtime: 1 }]);
+
+  // 2. While compensation is in flight, a newer push (7, 1) arrives for sB only.
+  await act(async () => {
+    window.dispatchEvent(
+      new CustomEvent(HOST_STREAM_EVENT, {
+        detail: {
+          host_id: "local",
+          server_id: "srv-multi-comp",
+          event: {
+            kind: "session_states",
+            server_id: "srv-multi-comp",
+            state_seq: 7,
+            runtime_seq: 1,
+            reset: false,
+            patches: [
+              {
+                id: "comp-session-b",
+                project_id: "p",
+                status: "completed",
+                unread: true,
+                archived: false,
+                updated_at: 7,
+                last_event_seq: 20,
+                agent_session_open: true,
+                agent_session_busy: false,
+              },
+            ],
+            upserts: [],
+          },
+        },
+      }),
+    );
+  });
+  expect(
+    hook.result.current.sessions.find((s) => s.id === "comp-session-b")?.status,
+  ).toBe("completed");
+  expect(
+    hook.result.current.sessions.find((s) => s.id === "comp-session-a")?.status,
+  ).toBe("running");
+
+  // 3. In-flight compensation resolves at (6, 1) carrying BOTH sA (completed+unread)
+  //    and stale sB (running). sA MUST apply while stale sB MUST be filtered out.
+  await act(async () => {
+    resolveComp?.({
+      kind: "session_states",
+      server_id: "srv-multi-comp",
+      state_seq: 6,
+      runtime_seq: 1,
+      reset: false,
+      patches: [
+        {
+          id: "comp-session-a",
+          project_id: "p",
+          status: "completed",
+          unread: true,
+          archived: false,
+          updated_at: 6,
+          last_event_seq: 15,
+          agent_session_open: true,
+          agent_session_busy: false,
+        },
+        {
+          id: "comp-session-b",
+          project_id: "p",
+          status: "running",
+          unread: false,
+          archived: false,
+          updated_at: 5,
+          last_event_seq: 10,
+          agent_session_open: true,
+          agent_session_busy: true,
+        },
+      ],
+      upserts: [],
+    });
+  });
+
+  const finalA = hook.result.current.sessions.find(
+    (s) => s.id === "comp-session-a",
+  );
+  const finalB = hook.result.current.sessions.find(
+    (s) => s.id === "comp-session-b",
+  );
+  expect(finalA?.status).toBe("completed");
+  expect(finalA?.unread).toBe(true);
+  expect(finalB?.status).toBe("completed");
+  expect(finalB?.unread).toBe(true);
+
+  // 4. Subsequent compensation keeps host watermark at (7, 1) without regressing to (6, 1).
+  await act(async () => {
+    await vi.advanceTimersByTimeAsync(30_000);
+  });
+  expect(compRequests).toEqual([
+    { state: 5, runtime: 1 },
+    { state: 7, runtime: 1 },
+  ]);
+});
+
+it("preserves earlier cursor on queued compensation when another session pushes while sync is in flight", async () => {
+  const sA: Session = {
+    ...session(),
+    id: "queued-session-a",
+    project_id: "p",
+    title: "Queued A",
+    status: "running",
+    unread: false,
+    agent_session_open: true,
+    agent_session_busy: true,
+  };
+  const sB: Session = {
+    ...session(),
+    id: "queued-session-b",
+    project_id: "p",
+    title: "Queued B",
+    status: "running",
+    unread: false,
+    agent_session_open: true,
+    agent_session_busy: true,
+  };
+  let resolveComp1: ((v: ProtocolResponse) => void) | undefined;
+  const compRequests: Array<{ state: number; runtime: number }> = [];
+  const base = mocks.request.getMockImplementation()!;
+  mocks.connect.mockResolvedValue({
+    kind: "hello",
+    version: 1,
+    server_id: "srv-queued-comp",
+    agents: [
+      {
+        id: "claude",
+        name: "Claude Code",
+        available: true,
+        detail: "ok",
+      },
+    ],
+    history_window: true,
+    incremental_sync: true,
+    multiplexed_rpc: true,
+    long_poll: true,
+    event_stream: true,
+  });
+  mocks.request.mockImplementation((host, req) => {
+    if (req.method === "projects") {
+      return Promise.resolve({
+        kind: "projects",
+        projects: [{ id: "p", name: "P", path: "/p" }],
+      });
+    }
+    if (req.method === "sessions") {
+      return Promise.resolve({ kind: "sessions", sessions: [sA, sB] });
+    }
+    if (req.method === "subscribe_host") {
+      return Promise.resolve({
+        kind: "session_states",
+        server_id: "srv-queued-comp",
+        state_seq: 5,
+        runtime_seq: 1,
+        reset: true,
+        patches: [],
+        upserts: [
+          { session: sA, updated_at: 5, last_event_seq: 10 },
+          { session: sB, updated_at: 5, last_event_seq: 10 },
+        ],
+      });
+    }
+    if (req.method === "sync_session_states") {
+      compRequests.push({
+        state: req.after_state_seq,
+        runtime: req.after_runtime_seq ?? 0,
+      });
+      if (compRequests.length === 1) {
+        return new Promise<ProtocolResponse>((resolve) => {
+          resolveComp1 = resolve;
+        });
+      }
+      // Server returns session A's state_seq=6 completion ONLY when after_state_seq < 6.
+      const patches =
+        req.after_state_seq < 6
+          ? [
+              {
+                id: "queued-session-a",
+                project_id: "p",
+                status: "completed" as const,
+                unread: true,
+                archived: false,
+                updated_at: 6,
+                last_event_seq: 15,
+                agent_session_open: true,
+                agent_session_busy: false,
+              },
+              {
+                id: "queued-session-b",
+                project_id: "p",
+                status: "completed" as const,
+                unread: true,
+                archived: false,
+                updated_at: 7,
+                last_event_seq: 20,
+                agent_session_open: true,
+                agent_session_busy: false,
+              },
+            ]
+          : [];
+      return Promise.resolve({
+        kind: "session_states",
+        server_id: "srv-queued-comp",
+        state_seq: 7,
+        runtime_seq: 1,
+        reset: false,
+        patches,
+        upserts: [],
+      });
+    }
+    return base(host, req);
+  });
+
+  const hook = renderHook(useWorkbench);
+  await act(async () => {});
+
+  // 1. Periodic compensation #1 starts at (5, 1) and stays in flight.
+  await act(async () => {
+    await vi.advanceTimersByTimeAsync(30_000);
+  });
+  expect(compRequests).toEqual([{ state: 5, runtime: 1 }]);
+
+  // 2. While comp #1 is in flight, session B pushes (7, 1) (advancing host watermark to 7),
+  //    and an online event queues a follow-up compensation sync.
+  await act(async () => {
+    window.dispatchEvent(
+      new CustomEvent(HOST_STREAM_EVENT, {
+        detail: {
+          host_id: "local",
+          server_id: "srv-queued-comp",
+          event: {
+            kind: "session_states",
+            server_id: "srv-queued-comp",
+            state_seq: 7,
+            runtime_seq: 1,
+            reset: false,
+            patches: [
+              {
+                id: "queued-session-b",
+                project_id: "p",
+                status: "completed",
+                unread: true,
+                archived: false,
+                updated_at: 7,
+                last_event_seq: 20,
+                agent_session_open: true,
+                agent_session_busy: false,
+              },
+            ],
+            upserts: [],
+          },
+        },
+      }),
+    );
+    window.dispatchEvent(new Event("online"));
+  });
+
+  // 3. Comp #1 resolves empty at (5, 1) (sampled before A completed). The queued follow-up
+  //    MUST still request after_state_seq=5 (not 7), recovering session A's completion.
+  await act(async () => {
+    resolveComp1?.({
+      kind: "session_states",
+      server_id: "srv-queued-comp",
+      state_seq: 5,
+      runtime_seq: 1,
+      reset: false,
+      patches: [],
+      upserts: [],
+    });
+  });
+  await act(async () => {
+    await vi.advanceTimersByTimeAsync(10);
+  });
+
+  expect(compRequests).toEqual([
+    { state: 5, runtime: 1 },
+    { state: 5, runtime: 1 },
+  ]);
+  const finalA = hook.result.current.sessions.find(
+    (s) => s.id === "queued-session-a",
+  );
+  const finalB = hook.result.current.sessions.find(
+    (s) => s.id === "queued-session-b",
+  );
+  expect(finalA?.status).toBe("completed");
+  expect(finalA?.unread).toBe(true);
+  expect(finalB?.status).toBe("completed");
+  expect(finalB?.unread).toBe(true);
+});
+
+it("preserves pre-drop cursor on queued host session_resync_required to recover archived sessions without reverting newer sessions", async () => {
+  const sA: Session = {
+    ...session(),
+    id: "resync-session-a",
+    project_id: "p",
+    title: "Resync A",
+    status: "running",
+    unread: false,
+    agent_session_open: true,
+    agent_session_busy: true,
+  };
+  const sB: Session = {
+    ...session(),
+    id: "resync-session-b",
+    project_id: "p",
+    title: "Resync B",
+    status: "running",
+    unread: false,
+    agent_session_open: true,
+    agent_session_busy: true,
+  };
+  const sC: Session = {
+    ...session(),
+    id: "resync-session-c",
+    project_id: "p",
+    title: "Resync C",
+    status: "running",
+    unread: false,
+    agent_session_open: true,
+    agent_session_busy: true,
+  };
+  let resolveComp1: ((v: ProtocolResponse) => void) | undefined;
+  let resolveComp2: ((v: ProtocolResponse) => void) | undefined;
+  const compRequests: Array<{ state: number; runtime: number }> = [];
+  const base = mocks.request.getMockImplementation()!;
+  mocks.connect.mockResolvedValue({
+    kind: "hello",
+    version: 1,
+    server_id: "srv-resync-queued",
+    agents: [
+      {
+        id: "claude",
+        name: "Claude Code",
+        available: true,
+        detail: "ok",
+      },
+    ],
+    history_window: true,
+    incremental_sync: true,
+    multiplexed_rpc: true,
+    long_poll: true,
+    event_stream: true,
+  });
+  mocks.request.mockImplementation((host, req) => {
+    if (req.method === "projects") {
+      return Promise.resolve({
+        kind: "projects",
+        projects: [{ id: "p", name: "P", path: "/p" }],
+      });
+    }
+    if (req.method === "sessions") {
+      return Promise.resolve({ kind: "sessions", sessions: [sB, sA, sC] });
+    }
+    if (req.method === "subscribe_host") {
+      return Promise.resolve({
+        kind: "session_states",
+        server_id: "srv-resync-queued",
+        state_seq: 5,
+        runtime_seq: 1,
+        reset: true,
+        patches: [],
+        upserts: [
+          { session: sB, updated_at: 5, last_event_seq: 10 },
+          { session: sA, updated_at: 5, last_event_seq: 10 },
+          { session: sC, updated_at: 5, last_event_seq: 10 },
+        ],
+      });
+    }
+    if (req.method === "sync_session_states") {
+      compRequests.push({
+        state: req.after_state_seq,
+        runtime: req.after_runtime_seq ?? 0,
+      });
+      if (compRequests.length === 1) {
+        return new Promise<ProtocolResponse>((resolve) => {
+          resolveComp1 = resolve;
+        });
+      }
+      if (compRequests.length === 2) {
+        return new Promise<ProtocolResponse>((resolve) => {
+          resolveComp2 = resolve;
+        });
+      }
+      return Promise.resolve({
+        kind: "session_states",
+        server_id: "srv-resync-queued",
+        state_seq: 8,
+        runtime_seq: 1,
+        reset: false,
+        patches: [],
+        upserts: [],
+      });
+    }
+    return base(host, req);
+  });
+
+  const hook = renderHook(useWorkbench);
+  await act(async () => {});
+  expect(hook.result.current.sessions.map((s) => s.id)).toEqual([
+    "resync-session-b",
+    "resync-session-a",
+    "resync-session-c",
+  ]);
+
+  // 1. Start in-flight compensation #1 from (5, 1).
+  await act(async () => {
+    await vi.advanceTimersByTimeAsync(30_000);
+  });
+  expect(compRequests).toEqual([{ state: 5, runtime: 1 }]);
+
+  // 2. Dropped push for A (archived) and C (completed) emits host-level
+  //    session_resync_required while comp #1 is in flight, immediately followed
+  //    by a normal push (7, 1) for session B advancing host watermark.
+  await act(async () => {
+    window.dispatchEvent(
+      new CustomEvent(HOST_STREAM_EVENT, {
+        detail: {
+          host_id: "local",
+          server_id: "srv-resync-queued",
+          event: {
+            kind: "session_resync_required",
+            session_id: "",
+          },
+        },
+      }),
+    );
+    window.dispatchEvent(
+      new CustomEvent(HOST_STREAM_EVENT, {
+        detail: {
+          host_id: "local",
+          server_id: "srv-resync-queued",
+          event: {
+            kind: "session_states",
+            server_id: "srv-resync-queued",
+            state_seq: 7,
+            runtime_seq: 1,
+            reset: false,
+            patches: [
+              {
+                id: "resync-session-b",
+                project_id: "p",
+                status: "completed",
+                unread: true,
+                archived: false,
+                updated_at: 7,
+                last_event_seq: 20,
+                agent_session_open: true,
+                agent_session_busy: false,
+              },
+            ],
+            upserts: [],
+          },
+        },
+      }),
+    );
+  });
+
+  // 3. Comp #1 finishes at (5, 1) -> queued follow-up MUST request incremental (5, 1)
+  //    so the server returns archived rows too (not a reset baseline that omits them).
+  await act(async () => {
+    resolveComp1?.({
+      kind: "session_states",
+      server_id: "srv-resync-queued",
+      state_seq: 5,
+      runtime_seq: 1,
+      reset: false,
+      patches: [],
+      upserts: [],
+    });
+  });
+  await act(async () => {
+    await vi.advanceTimersByTimeAsync(10);
+  });
+  expect(compRequests).toEqual([
+    { state: 5, runtime: 1 },
+    { state: 5, runtime: 1 },
+  ]);
+
+  // 4. Even if session B advances further to (8, 1) before comp #2 lands at (7, 1),
+  //    per-session filtering MUST archive A and complete C while keeping B at (8, 1).
+  await act(async () => {
+    window.dispatchEvent(
+      new CustomEvent(HOST_STREAM_EVENT, {
+        detail: {
+          host_id: "local",
+          server_id: "srv-resync-queued",
+          event: {
+            kind: "session_states",
+            server_id: "srv-resync-queued",
+            state_seq: 8,
+            runtime_seq: 1,
+            reset: false,
+            patches: [
+              {
+                id: "resync-session-b",
+                project_id: "p",
+                status: "failed",
+                unread: true,
+                archived: false,
+                updated_at: 8,
+                last_event_seq: 25,
+                agent_session_open: false,
+                agent_session_busy: false,
+              },
+            ],
+            upserts: [],
+          },
+        },
+      }),
+    );
+  });
+  await act(async () => {
+    resolveComp2?.({
+      kind: "session_states",
+      server_id: "srv-resync-queued",
+      state_seq: 7,
+      runtime_seq: 1,
+      reset: false,
+      patches: [
+        {
+          id: "resync-session-a",
+          project_id: "p",
+          status: "completed",
+          unread: false,
+          archived: true,
+          updated_at: 6,
+          last_event_seq: 12,
+          agent_session_open: false,
+          agent_session_busy: false,
+        },
+        {
+          id: "resync-session-c",
+          project_id: "p",
+          status: "completed",
+          unread: true,
+          archived: false,
+          updated_at: 6,
+          last_event_seq: 15,
+          agent_session_open: true,
+          agent_session_busy: false,
+        },
+        {
+          id: "resync-session-b",
+          project_id: "p",
+          status: "completed",
+          unread: true,
+          archived: false,
+          updated_at: 7,
+          last_event_seq: 20,
+          agent_session_open: true,
+          agent_session_busy: false,
+        },
+      ],
+      upserts: [],
+    });
+  });
+
+  expect(
+    hook.result.current.sessions.find((s) => s.id === "resync-session-a"),
+  ).toBeUndefined();
+  const finalC = hook.result.current.sessions.find(
+    (s) => s.id === "resync-session-c",
+  );
+  const finalB = hook.result.current.sessions.find(
+    (s) => s.id === "resync-session-b",
+  );
+  expect(finalC?.status).toBe("completed");
+  expect(finalC?.unread).toBe(true);
+  expect(finalB?.status).toBe("failed");
+  expect(finalB?.unread).toBe(true);
+});
+
+it("prunes archived sessions when host compensation receives a reset snapshot or stale reset race", async () => {
+  const sB: Session = {
+    ...session(),
+    id: "reset-live-b",
+    project_id: "p",
+    title: "Live B",
+    status: "running",
+    unread: false,
+    agent_session_open: true,
+    agent_session_busy: true,
+  };
+  const sA: Session = {
+    ...session(),
+    id: "reset-archived-a",
+    project_id: "p",
+    title: "Archived A",
+    status: "completed",
+    unread: false,
+  };
+  let serverSessions: Session[] = [sB, sA];
+  let resolveStaleReset: ((v: ProtocolResponse) => void) | undefined;
+  let compCount = 0;
+  const base = mocks.request.getMockImplementation()!;
+  mocks.connect.mockResolvedValue({
+    kind: "hello",
+    version: 1,
+    server_id: "srv-reset-prune",
+    agents: [
+      {
+        id: "claude",
+        name: "Claude Code",
+        available: true,
+        detail: "ok",
+      },
+    ],
+    history_window: true,
+    incremental_sync: true,
+    multiplexed_rpc: true,
+    long_poll: true,
+    event_stream: true,
+  });
+  mocks.request.mockImplementation((host, req) => {
+    if (req.method === "projects") {
+      return Promise.resolve({
+        kind: "projects",
+        projects: [{ id: "p", name: "P", path: "/p" }],
+      });
+    }
+    if (req.method === "sessions") {
+      return Promise.resolve({ kind: "sessions", sessions: serverSessions });
+    }
+    if (req.method === "subscribe_host") {
+      return Promise.resolve({
+        kind: "session_states",
+        server_id: "srv-reset-prune",
+        state_seq: 3,
+        runtime_seq: 1,
+        reset: true,
+        patches: [],
+        upserts: [
+          { session: sB, updated_at: 3, last_event_seq: 5 },
+          { session: sA, updated_at: 3, last_event_seq: 5 },
+        ],
+      });
+    }
+    if (req.method === "sync_session_states") {
+      compCount += 1;
+      if (compCount === 1) {
+        // Complete baseline reset (< 200 rows) omits archived sA -> pruned immediately.
+        return Promise.resolve({
+          kind: "session_states",
+          server_id: "srv-reset-prune",
+          state_seq: 5,
+          runtime_seq: 1,
+          reset: true,
+          patches: [],
+          upserts: [
+            {
+              session: {
+                ...sB,
+                status: "completed",
+                unread: true,
+                agent_session_busy: false,
+              },
+              updated_at: 5,
+              last_event_seq: 10,
+            },
+          ],
+        });
+      }
+      return new Promise<ProtocolResponse>((resolve) => {
+        resolveStaleReset = resolve;
+      });
+    }
+    return base(host, req);
+  });
+
+  const hook = renderHook(useWorkbench);
+  await act(async () => {});
+  expect(hook.result.current.sessions.map((s) => s.id)).toEqual([
+    "reset-live-b",
+    "reset-archived-a",
+  ]);
+
+  // 1. Fresh reset snapshot (< 200 rows) omits archived A -> A disappears immediately.
+  serverSessions = [
+    { ...sB, status: "completed", unread: true, agent_session_busy: false },
+  ];
+  await act(async () => {
+    await vi.advanceTimersByTimeAsync(30_000);
+  });
+  expect(hook.result.current.sessions.map((s) => s.id)).toEqual([
+    "reset-live-b",
+  ]);
+  expect(hook.result.current.sessions[0]?.status).toBe("completed");
+
+  // 2. Add session D via push (6, 1), start comp #2, push B failure at (8, 1), then
+  //    resolve comp #2 as a stale reset (7, 1) omitting D -> reconcile prunes D
+  //    without reverting B's newer (8, 1) failed status.
+  const sD: Session = {
+    ...session(),
+    id: "reset-archived-d",
+    project_id: "p",
+    title: "Archived D",
+    status: "completed",
+    unread: false,
+  };
+  await act(async () => {
+    window.dispatchEvent(
+      new CustomEvent(HOST_STREAM_EVENT, {
+        detail: {
+          host_id: "local",
+          server_id: "srv-reset-prune",
+          event: {
+            kind: "session_states",
+            server_id: "srv-reset-prune",
+            state_seq: 6,
+            runtime_seq: 1,
+            reset: false,
+            patches: [],
+            upserts: [{ session: sD, updated_at: 6, last_event_seq: 12 }],
+          },
+        },
+      }),
+    );
+  });
+  expect(hook.result.current.sessions.map((s) => s.id)).toEqual([
+    "reset-archived-d",
+    "reset-live-b",
+  ]);
+
+  await act(async () => {
+    await vi.advanceTimersByTimeAsync(30_000);
+  });
+  await act(async () => {
+    window.dispatchEvent(
+      new CustomEvent(HOST_STREAM_EVENT, {
+        detail: {
+          host_id: "local",
+          server_id: "srv-reset-prune",
+          event: {
+            kind: "session_states",
+            server_id: "srv-reset-prune",
+            state_seq: 8,
+            runtime_seq: 1,
+            reset: false,
+            patches: [
+              {
+                id: "reset-live-b",
+                project_id: "p",
+                status: "failed",
+                unread: true,
+                archived: false,
+                updated_at: 8,
+                last_event_seq: 20,
+                agent_session_open: false,
+                agent_session_busy: false,
+              },
+            ],
+            upserts: [],
+          },
+        },
+      }),
+    );
+  });
+  serverSessions = [
+    {
+      ...sB,
+      status: "failed",
+      unread: true,
+      agent_session_open: false,
+      agent_session_busy: false,
+    },
+  ];
+  await act(async () => {
+    resolveStaleReset?.({
+      kind: "session_states",
+      server_id: "srv-reset-prune",
+      state_seq: 7,
+      runtime_seq: 1,
+      reset: true,
+      patches: [],
+      upserts: [
+        {
+          session: {
+            ...sB,
+            status: "completed",
+            unread: true,
+            agent_session_busy: false,
+          },
+          updated_at: 7,
+          last_event_seq: 15,
+        },
+      ],
+    });
+  });
+  expect(hook.result.current.sessions.map((s) => s.id)).toEqual([
+    "reset-live-b",
+  ]);
+  expect(hook.result.current.sessions[0]?.status).toBe("failed");
+});
+
+it("does not resurrect an archived session when a stale current-project sessions RPC resolves late", async () => {
+  vi.useFakeTimers();
+  const base = mocks.request.getMockImplementation()!;
+  let resolveStaleSessions: ((r: ProtocolResponse) => void) | undefined;
+  let sessionsCalls = 0;
+
+  const sA: Session = {
+    id: "stale-list-a",
+    project_id: "p",
+    title: "Session A",
+    agent: "claude",
+    native_id: null,
+    model: null,
+    effort: null,
+    permission_mode: null,
+    status: "completed",
+    created_at: 1,
+    custom_title: false,
+    title_requested: false,
+    pinned_at: null,
+    unread: false,
+    archived: false,
+    agent_session_open: false,
+    agent_session_busy: false,
+  };
+  const sB: Session = {
+    ...sA,
+    id: "stale-list-b",
+    title: "Session B",
+    created_at: 2,
+  };
+
+  mocks.connect.mockResolvedValue({
+    kind: "hello",
+    version: "0.1.0",
+    server_id: "srv-stale-list",
+    incremental_sync: true,
+    event_stream: true,
+    agents: [],
+  });
+  mocks.request.mockImplementation((host, req) => {
+    if (req.method === "projects") {
+      return Promise.resolve({
+        kind: "projects",
+        projects: [{ id: "p", name: "P", path: "/p" }],
+      });
+    }
+    if (req.method === "sessions") {
+      sessionsCalls += 1;
+      if (sessionsCalls === 1) {
+        return new Promise<ProtocolResponse>((resolve) => {
+          resolveStaleSessions = resolve;
+        });
+      }
+      return Promise.resolve({ kind: "sessions", sessions: [sB] });
+    }
+    if (req.method === "subscribe_host") {
+      return Promise.resolve({
+        kind: "session_states",
+        server_id: "srv-stale-list",
+        state_seq: 3,
+        runtime_seq: 1,
+        reset: true,
+        patches: [],
+        upserts: [
+          { session: sA, updated_at: 3, last_event_seq: 10 },
+          { session: sB, updated_at: 3, last_event_seq: 10 },
+        ],
+      });
+    }
+    if (req.method === "sync_session_states") {
+      return Promise.resolve({
+        kind: "session_states",
+        server_id: "srv-stale-list",
+        state_seq: 4,
+        runtime_seq: 1,
+        reset: false,
+        patches: [],
+        upserts: [],
+      });
+    }
+    return base(host, req);
+  });
+
+  const hook = renderHook(useWorkbench);
+  await act(async () => {});
+  expect(sessionsCalls).toBe(1);
+  expect(hook.result.current.sessions.map((s) => s.id)).toEqual([
+    "stale-list-a",
+    "stale-list-b",
+  ]);
+
+  // 1. Archive delta for session A arrives while the initial `sessions` RPC is still in flight.
+  await act(async () => {
+    window.dispatchEvent(
+      new CustomEvent(HOST_STREAM_EVENT, {
+        detail: {
+          host_id: "local",
+          server_id: "srv-stale-list",
+          event: {
+            kind: "session_states",
+            server_id: "srv-stale-list",
+            state_seq: 4,
+            runtime_seq: 1,
+            reset: false,
+            patches: [],
+            upserts: [
+              {
+                session: { ...sA, archived: true },
+                updated_at: 4,
+                last_event_seq: 10,
+              },
+            ],
+          },
+        },
+      }),
+    );
+  });
+  expect(hook.result.current.sessions.map((s) => s.id)).toEqual([
+    "stale-list-b",
+  ]);
+
+  // 2. The stale `sessions` response containing unarchived A finally resolves.
+  //    It must NOT resurrect A, and subsequent compensation syncs keep A absent.
+  await act(async () => {
+    resolveStaleSessions?.({ kind: "sessions", sessions: [sA, sB] });
+  });
+  expect(hook.result.current.sessions.map((s) => s.id)).toEqual([
+    "stale-list-b",
+  ]);
+
+  await act(async () => {
+    await vi.advanceTimersByTimeAsync(60_000);
+  });
+  expect(hook.result.current.sessions.map((s) => s.id)).toEqual([
+    "stale-list-b",
+  ]);
 });

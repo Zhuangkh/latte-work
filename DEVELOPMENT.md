@@ -2341,3 +2341,87 @@ TRAE documents a parent-linked side window with separate input and history
 ([interaction](https://docs.trae.cn/ide_chat)). Both installed app-server schemas expose
 `thread/fork`; Traex also exposes the single-question `turn/btw` RPC. Latte uses a
 persistent fork for multi-turn follow-ups and reopening.
+
+## Observability, storage concurrency, and incremental wire capabilities
+
+`crates/latte-work-log` provides bounded JSON-lines rotating logging (`10 MiB` per file
+across at most `5` files, `8 KiB` per entry, `0o700` directory and `0o600` non-symlink
+file permissions) backed by a bounded non-blocking background writer queue (`1024`
+entries, atomic drop accounting on saturation) with built-in credential/proxy redaction
+and panic hooks. The host daemon writes `<state_dir>/logs/server.log` (and
+`<state_dir>/logs/bootstrap.log` on pre-logger startup failures); the desktop app writes
+`~/.latte/continue/logs/desktop.log` with structured `rpc_method` and `lane` diagnostics
+and bridges rate-limited WebView `ErrorBoundary` / unhandled error events through
+`log_frontend_error`. `latte-work-client` retains a bounded `8 KiB` redacted `stderr`
+ring buffer from local/SSH bridge children to surface transport failure diagnostics
+without logging prompts, replies, or credentials.
+
+The server binds `control.sock` before background CLI discovery and `StartupGcGuard`-
+protected deferred snapshot garbage collection, keeps SQLite in WAL mode with
+`synchronous=FULL` for durable turn admissions, write fences, and undo records, isolates
+read-only RPCs and session actor loop reads onto a shared repeatable-read (`BEGIN DEFERRED`)
+`ReadPool` on `spawn_blocking`, offloads streaming turn event batches onto `spawn_blocking`
+in single SQLite transactions while preserving per-event boundaries, and maintains indexed
+`session_activity` and `state_seq_counter` watermarks (including `pinned_at`, `archived`,
+`project_id`, and `parent_session_id` metadata transitions) via SQLite triggers with
+mutex-ordered `runtime_seq` publication. Authoritative Undo and turn-freeze baselines
+always hash live file contents before deduplicating objects via `existing_object` (with
+read-only pass-1 hashing for seekable files larger than `256 KiB` so unmodified large files
+never create temporary snapshot files) and syncing the snapshot directory once per capture
+batch, storing follow-up turn baselines as `DeltaManifest`s against the session's initial
+manifest. Read-only `ChangeSummary` streams files one at a time with pure-Rust Patience/
+Histogram + Myers line diffing (zero snapshot writes, zero temporary diff directories, and
+`O(single file)` memory), while single-file `TaskChangeDiff` enforces the exact snapshot
+`.gitignore`, subproject, and excluded-directory rules.
+
+`Response::Hello` advertises additive capabilities (`incremental_sync`, `binary_base64`,
+`multiplexed_rpc`, `long_poll`, `event_stream`) that default to `false` on older servers:
+- `event_stream`: two-tier server-push subscription over the multiplexed connection with
+  lazy on-demand loading and client-initiated compensation polling. `SubscribeHost`
+  registers a host-wide Layer-1 subscription that pushes lightweight `ServerEvent::SessionStates`
+  frames (`SessionStateUpsert` on status transitions into `running`/`waiting`/`completed`/`failed`
+  and metadata changes so collapsed projects and sessions outside the initial 200-row
+  baseline never miss completion/waiting/failure indicators) without fetching transcript
+  content for unopened conversations. Clicking a conversation lazily loads its bounded
+  `History` (or incremental `PollSync` if cached and stale, or zero content RPCs when
+  already caught up) and calls `SetFocusSession` so Layer-2 `ServerEvent::SessionEvents`
+  pushes live transcript/prediction frames only for the focused conversation (coalesced at
+  `30ms` with bounded writer backpressure and `ServerEvent::SessionResyncRequired` on
+  oversized frames or lagged receivers). Switching away clears focus. Client-initiated
+  compensation polling remains active as a safety net: `SyncSessionStates` (`wait_ms: None`)
+  runs every `30s` visible / `60s` hidden and immediately on `online`, `visibilitychange`,
+  or `SessionResyncRequired`, while `PollSync` (`wait_ms: None`) runs every `10s` while the
+  focused conversation is active (reset whenever a push arrives). Transport EOF emits
+  `latte-work:host-disconnected`, preserving `(server_id, state_seq, runtime_seq)` watermarks
+  and `historyCache` across offline gaps, triggering bounded backoff auto-reconnect
+  (`1.5s..15s`) and immediate reconnect on `online`/`visibilitychange`, and catching up
+  offline completions (prioritizing unread sessions on `reset`) without ever replaying
+  `Send`, `Undo`, or `Approve`. The server push task never holds the lifecycle draining read
+  fence across idle waits and wakes immediately on `PrepareUpgrade` or shutdown.
+- `multiplexed_rpc`: wraps post-handshake frames in `{"id", "request"}` / `{"id", "response"}`
+  envelopes so `Read`, `Control`, `Metadata`, and `Sync` lanes share one SSH bridge without
+  head-of-line blocking; the desktop caches an immutable multiplexed handle at connect time
+  so `Send`/`Cancel` never wait on `primary`'s mutex behind a long-poll, and a single
+  timed-out request releases only its own slot instead of terminating the shared tunnel.
+  On legacy sequential servers, `ChangeSummary` / `TurnChangeSummary` / `TaskChangeDiff`
+  route to a resettable `Metadata` auxiliary lane that evicts and reconnects with
+  `server_id` verification instead of escalating auxiliary timeouts to `HOST_CONNECTION_LOST`.
+  `Send` admission reservations still occur synchronously upon frame decode before
+  lifecycle or file gates.
+- `incremental_sync` & `long_poll`: `SyncSessionStates` reconciles host-wide session
+  lists (`Sidebar`, `Pinned`, `Recent`, and settled foreground sessions) via monotonic
+  `(state_seq, runtime_seq)` watermarks (`SessionStatePatch` for status/unread/runtime
+  transitions, `SessionStateUpsert` for new, renamed, pinned, or unarchived sessions, and
+  automatic `reset` fallback across `server_id` changes) while refreshing `active_session_id`
+  liveness. Long-poll waits do not hold the lifecycle draining read fence and wake
+  immediately on `PrepareUpgrade` or daemon shutdown. `PollSync`, `ChangeSummary`, and
+  `GitReview` accept revision/prediction acknowledgements (retaining active polling while a
+  composer prediction remains `pending` even under `prediction_unchanged`, and waking on
+  prediction completion), immutable `TurnChange` / resolved-commit `GitReviewFile` entries
+  expose path-scoped `diff_key` digests for client LRU caching (live mutable task/worktree
+  diffs never populate immutable caches), and `TurnProvider::Cached` reuses verified launch
+  configurations within the same connection without persisting credentials.
+- `binary_base64`: encodes `SourcePreview`, `TerminalOutput`, `ImagePreviewChunk`, and
+  `AttachmentChunkBase64` payloads in Base64 across SSH and Tauri `RawValue` IPC while
+  remaining transparent to Rust `Client::request` callers and falling back to byte arrays
+  for legacy servers.

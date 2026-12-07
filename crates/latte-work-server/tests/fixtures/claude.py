@@ -489,8 +489,8 @@ for line in sys.stdin:
                     if batch: emit({'type':'result','subtype':'success','is_error':False,'user_message_uuids':[uuid for _,uuid in native_pending]})
                     native_pending.clear()
                     native_head=False
-            threading.Thread(target=finish_native_head,daemon=True).start()
             emit({'type':'assistant','message':{'content':[{'type':'text','text':'NATIVE_HEAD_WAITING'}]}})
+            threading.Thread(target=finish_native_head,daemon=True).start()
             continue
         if text.startswith('native-message-'):
             native_mode=True
@@ -513,8 +513,8 @@ for line in sys.stdin:
                     time.sleep(.02)
                 emit({'type':'assistant','message':{'content':[{'type':'text','text':'QUEUE_HEAD_COMPLETE'}]}})
                 emit({'type':'result','subtype':'success','is_error':False})
-            threading.Thread(target=finish_queue_head,daemon=True).start()
             emit({'type':'assistant','message':{'content':[{'type':'text','text':'QUEUE_HEAD_WAITING'}]}})
+            threading.Thread(target=finish_queue_head,daemon=True).start()
             continue
         if text=='hang':
             child=subprocess.Popen(['sleep','120'])

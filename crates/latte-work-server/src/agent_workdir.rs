@@ -119,7 +119,7 @@ async fn resolve_for_session(
     // even before a new turn is recorded in this daemon lifecycle.
     if session.agent == "opencode"
         && let Some(native_id) = session.native_id.as_deref()
-        && let Ok(binary) = service.agent_binary("opencode")
+        && let Ok(binary) = service.agent_binary("opencode").await
     {
         let former_paths = db(&service.database, |d| {
             d.project_former_paths(&session.project_id)
@@ -133,7 +133,7 @@ async fn resolve_for_session(
         if let Some(config) = config
             && let Ok(Some(exported)) = agents::resume_directory(
                 "opencode",
-                binary,
+                &binary,
                 canonical_project,
                 &former_paths,
                 native_id,

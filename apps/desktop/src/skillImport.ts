@@ -1,4 +1,6 @@
 import { request } from "./api";
+import { encodeWireBase64 } from "./binary";
+import { supportsBinaryBase64 } from "./hostCapabilities";
 import type { SkillImportFile } from "./protocol";
 
 export type SkillFile = { path: string; file: File };
@@ -156,16 +158,25 @@ export async function uploadSkill(
     try {
       for (let offset = 0; offset < item.file.size; offset += 65536) {
         check();
-        const data = Array.from(
-          await readSkillBytes(item.file.slice(offset, offset + 65536)),
+        const rawBytes = await readSkillBytes(
+          item.file.slice(offset, offset + 65536),
         );
         check();
-        await request(hostId, {
-          method: "attachment_chunk",
-          id: start.id,
-          offset,
-          data,
-        });
+        if (supportsBinaryBase64(hostId)) {
+          await request(hostId, {
+            method: "attachment_chunk_base64",
+            id: start.id,
+            offset,
+            data_base64: encodeWireBase64(rawBytes),
+          });
+        } else {
+          await request(hostId, {
+            method: "attachment_chunk",
+            id: start.id,
+            offset,
+            data: Array.from(rawBytes),
+          });
+        }
       }
       check();
       const result = await request(hostId, {

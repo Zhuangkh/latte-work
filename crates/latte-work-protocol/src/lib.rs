@@ -329,6 +329,56 @@ pub struct SessionWatchOutcome {
     #[ts(optional)]
     pub summary: Option<String>,
 }
+/// Minimal incremental projection for sessions whose static metadata (`title`, `agent`,
+/// `model`, `created_at`) has not changed since the client's watermark.
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+pub struct SessionStatePatch {
+    pub id: String,
+    pub project_id: String,
+    pub status: Status,
+    #[serde(default)]
+    pub unread: bool,
+    #[serde(default)]
+    pub archived: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub pinned_at: Option<f64>,
+    pub updated_at: f64,
+    #[ts(type = "number")]
+    pub last_event_seq: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub native_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub parent_session_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub side_chat_status: Option<Status>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub agent_session_open: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub agent_session_busy: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub side_write_pending: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub agent_close_pending: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub idle_ms: Option<f64>,
+}
+/// Full session snapshot paired with its latest activity watermark for incremental upserts.
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+pub struct SessionStateUpsert {
+    pub session: Session,
+    pub updated_at: f64,
+    #[ts(type = "number")]
+    pub last_event_seq: i64,
+}
 impl Effort {
     pub const fn as_str(self) -> &'static str {
         match self {
@@ -629,6 +679,10 @@ pub enum TurnProvider {
     Configured {
         provider: Option<Box<ProviderSnapshot>>,
         environment: AgentEnvironment,
+    },
+    /// Ephemeral connection-scoped digest referencing a `TurnProvider` registered earlier on the same connection.
+    Cached {
+        digest: String,
     },
 }
 #[derive(Clone, Serialize, Deserialize, TS)]
@@ -996,6 +1050,43 @@ pub enum Request {
         #[ts(optional)]
         sent_offset_ms: Option<u64>,
     },
+    /// Host-wide incremental session state watermark sync (`Hello.incremental_sync`).
+    SyncSessionStates {
+        server_id: String,
+        #[ts(type = "number")]
+        after_state_seq: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        #[ts(type = "number")]
+        after_runtime_seq: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        active_session_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        #[ts(type = "number")]
+        wait_ms: Option<u64>,
+    },
+    /// Subscribe this multiplexed connection to push `ServerEvent::SessionStates` deltas
+    /// and immediately return the catch-up `Response::SessionStates` from the given watermarks.
+    SubscribeHost {
+        server_id: String,
+        #[ts(type = "number")]
+        after_state_seq: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        #[ts(type = "number")]
+        after_runtime_seq: Option<u64>,
+    },
+    /// Select or clear the single foreground conversation that receives pushed
+    /// `ServerEvent::SessionEvents` on this multiplexed connection. Unfocused conversations
+    /// only receive Layer-1 status/unread updates and never push transcript bodies.
+    SetFocusSession {
+        session_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        after_seq: Option<f64>,
+    },
     RenameSession {
         session_id: String,
         title: String,
@@ -1140,6 +1231,21 @@ pub enum Request {
         session_id: String,
         after: f64,
     },
+    /// Capability-gated incremental/long-polling variant of `Poll` (`Hello.incremental_sync`).
+    PollSync {
+        session_id: String,
+        after: f64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        ack_session_rev: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        ack_prediction_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        #[ts(type = "number")]
+        wait_ms: Option<u64>,
+    },
     /// Streams one persisted event's full payload in frame-safe chunks.
     EventContent {
         session_id: String,
@@ -1193,6 +1299,13 @@ pub enum Request {
         offset: u64,
         data: Vec<u8>,
     },
+    /// Base64-encoded attachment chunk (`Hello.binary_base64`).
+    AttachmentChunkBase64 {
+        id: String,
+        #[ts(type = "number")]
+        offset: u64,
+        data_base64: String,
+    },
     FinishAttachment {
         id: String,
     },
@@ -1244,6 +1357,9 @@ pub enum Request {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[ts(optional)]
         repo_path: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        ack_rev: Option<String>,
     },
     GitReviewDiff {
         project_id: String,
@@ -1263,6 +1379,9 @@ pub enum Request {
         path: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         offset: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        ack_rev: Option<String>,
     },
     UndoTurnChanges {
         session_id: String,
@@ -1385,7 +1504,11 @@ pub enum ChangePreviewTarget {
 }
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
 pub struct ImagePreviewChunk {
+    #[serde(default)]
     pub data: Vec<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub data_base64: Option<String>,
     pub mime_type: String,
     #[ts(type = "number")]
     pub size: u64,
@@ -1491,6 +1614,9 @@ pub struct GitReviewFile {
     pub removed: Option<u32>,
     pub binary: bool,
     pub untracked: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub diff_key: Option<String>,
 }
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
 pub struct GitReview {
@@ -1501,6 +1627,12 @@ pub struct GitReview {
     pub added: u32,
     pub removed: u32,
     pub truncated: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub rev: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub unchanged: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
@@ -1509,6 +1641,9 @@ pub struct TaskChange {
     pub status: String,
     pub added: Option<u32>,
     pub removed: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub diff_key: Option<String>,
 }
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
 pub struct ChangeSummary {
@@ -1526,6 +1661,12 @@ pub struct ChangeSummary {
     pub truncated: bool,
     pub baseline_at: Option<f64>,
     pub unavailable: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub rev: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub unchanged: Option<bool>,
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "snake_case")]
@@ -1597,6 +1738,16 @@ pub enum Response {
     PeerSessionWatched {
         outcome: Box<SessionWatchOutcome>,
     },
+    SessionStates {
+        server_id: String,
+        #[ts(type = "number")]
+        state_seq: u64,
+        #[ts(type = "number")]
+        runtime_seq: u64,
+        reset: bool,
+        patches: Vec<SessionStatePatch>,
+        upserts: Vec<SessionStateUpsert>,
+    },
     SideChatHistory {
         sessions: Vec<Session>,
         next: Option<String>,
@@ -1631,7 +1782,11 @@ pub enum Response {
         truncated: bool,
     },
     SourcePreview {
+        #[serde(default)]
         data: Vec<u8>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        data_base64: Option<String>,
         mime_type: String,
         #[ts(type = "number")]
         size: u64,
@@ -1711,7 +1866,11 @@ pub enum Response {
     },
     TerminalOutput {
         terminal: TerminalInfo,
+        #[serde(default)]
         data: Vec<u8>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        data_base64: Option<String>,
         next: f64,
         has_more: bool,
         truncated: bool,
@@ -1778,6 +1937,16 @@ pub enum Response {
         side_chat_inherit_permission: bool,
         #[serde(default)]
         peer_sessions: bool,
+        #[serde(default)]
+        incremental_sync: bool,
+        #[serde(default)]
+        binary_base64: bool,
+        #[serde(default)]
+        multiplexed_rpc: bool,
+        #[serde(default)]
+        long_poll: bool,
+        #[serde(default)]
+        event_stream: bool,
     },
     Projects {
         projects: Vec<Project>,
@@ -1832,6 +2001,12 @@ pub enum Response {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[ts(optional)]
         composer_prediction: Option<ComposerPredictionSnapshot>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        session_rev: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        prediction_unchanged: Option<bool>,
     },
     EventContent {
         encoding: ContentEncoding,
@@ -1870,6 +2045,92 @@ pub enum Response {
         code: String,
         message: String,
     },
+}
+
+impl Response {
+    /// Convert raw byte slices in binary preview/terminal responses into Base64 strings
+    /// so JSON serialization shrinks by ~65% over SSH and IPC.
+    pub fn encode_binary_base64(&mut self) {
+        use base64::Engine as _;
+        match self {
+            Self::SourcePreview {
+                data, data_base64, ..
+            }
+            | Self::TerminalOutput {
+                data, data_base64, ..
+            } if data_base64.is_none() && !data.is_empty() => {
+                let encoded = base64::engine::general_purpose::STANDARD.encode(&*data);
+                data.clear();
+                *data_base64 = Some(encoded);
+            }
+            Self::ChangePreview { chunk: Some(chunk) }
+                if chunk.data_base64.is_none() && !chunk.data.is_empty() =>
+            {
+                let encoded = base64::engine::general_purpose::STANDARD.encode(&chunk.data);
+                chunk.data.clear();
+                chunk.data_base64 = Some(encoded);
+            }
+            _ => {}
+        }
+    }
+
+    /// Populate `data` from `data_base64` for Rust callers of `Client::request()`.
+    pub fn decode_binary_base64(&mut self) -> Result<(), base64::DecodeError> {
+        use base64::Engine as _;
+        match self {
+            Self::SourcePreview {
+                data, data_base64, ..
+            }
+            | Self::TerminalOutput {
+                data, data_base64, ..
+            } if data.is_empty() => {
+                if let Some(encoded) = data_base64.take() {
+                    *data = base64::engine::general_purpose::STANDARD.decode(encoded)?;
+                }
+            }
+            Self::ChangePreview { chunk: Some(chunk) } if chunk.data.is_empty() => {
+                if let Some(encoded) = chunk.data_base64.take() {
+                    chunk.data = base64::engine::general_purpose::STANDARD.decode(encoded)?;
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+}
+
+/// Unsolicited server-pushed event emitted over a multiplexed connection (`Hello.event_stream`).
+/// Clients pair server push with watermark reconciliation (`SyncSessionStates` / `PollSync`) as
+/// a client-initiated compensation safety net so no completion hint or event is ever lost.
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ServerEvent {
+    /// Layer 1 (host-wide): lightweight state, unread, and metadata delta for all sessions.
+    /// Never includes message transcripts, tool outputs, diffs, or subagent logs.
+    SessionStates {
+        server_id: String,
+        #[ts(type = "number")]
+        state_seq: u64,
+        #[ts(type = "number")]
+        runtime_seq: u64,
+        reset: bool,
+        patches: Vec<SessionStatePatch>,
+        upserts: Vec<SessionStateUpsert>,
+    },
+    /// Layer 2 (focused conversation only): coalesced live events and session snapshot for
+    /// the single conversation selected via `Request::SetFocusSession`.
+    SessionEvents {
+        session_id: String,
+        session: Box<Session>,
+        events: Vec<Event>,
+        has_more: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        composer_prediction: Option<ComposerPredictionSnapshot>,
+    },
+    /// Backpressure or lag signal asking the client to run a bounded watermark catch-up.
+    /// An empty `session_id` requests a host-wide `SyncSessionStates` reconciliation.
+    SessionResyncRequired { session_id: String },
 }
 
 #[cfg(test)]
@@ -2060,6 +2321,7 @@ mod tests {
             scope: GitReviewScope::Branch,
             base: None,
             repo_path: Some("continue".into()),
+            ack_rev: None,
         };
         let encoded = serde_json::to_value(&scoped_review_req).unwrap();
         assert_eq!(encoded["repo_path"], "continue");
@@ -2131,5 +2393,98 @@ mod session_projection_compatibility {
         let round_trip: Session =
             serde_json::from_value(serde_json::to_value(&session).unwrap()).unwrap();
         assert_eq!(round_trip.side_chat_status, Some(Status::Running));
+    }
+
+    #[test]
+    fn binary_base64_and_incremental_capabilities_round_trip_and_default_false() {
+        let legacy: Response = serde_json::from_value(serde_json::json!({
+            "kind": "hello", "version": 1, "server_id": "legacy", "agents": []
+        }))
+        .unwrap();
+        assert!(matches!(
+            legacy,
+            Response::Hello {
+                incremental_sync: false,
+                binary_base64: false,
+                multiplexed_rpc: false,
+                long_poll: false,
+                event_stream: false,
+                ..
+            }
+        ));
+
+        let sub_req = Request::SubscribeHost {
+            server_id: "srv-1".into(),
+            after_state_seq: 42,
+            after_runtime_seq: Some(7),
+        };
+        let sub_parsed: Request =
+            serde_json::from_value(serde_json::to_value(&sub_req).unwrap()).unwrap();
+        assert!(matches!(
+            sub_parsed,
+            Request::SubscribeHost {
+                server_id,
+                after_state_seq: 42,
+                after_runtime_seq: Some(7),
+            } if server_id == "srv-1"
+        ));
+
+        let focus_req = Request::SetFocusSession {
+            session_id: Some("s1".into()),
+            after_seq: Some(12.0),
+        };
+        let focus_parsed: Request =
+            serde_json::from_value(serde_json::to_value(&focus_req).unwrap()).unwrap();
+        assert!(matches!(
+            focus_parsed,
+            Request::SetFocusSession {
+                session_id: Some(sid),
+                after_seq: Some(seq),
+            } if sid == "s1" && (seq - 12.0).abs() < f64::EPSILON
+        ));
+
+        let resync = ServerEvent::SessionResyncRequired {
+            session_id: "s1".into(),
+        };
+        let resync_parsed: ServerEvent =
+            serde_json::from_value(serde_json::to_value(&resync).unwrap()).unwrap();
+        assert!(matches!(
+            resync_parsed,
+            ServerEvent::SessionResyncRequired { session_id } if session_id == "s1"
+        ));
+
+        let mut preview = Response::SourcePreview {
+            data: vec![0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a],
+            data_base64: None,
+            mime_type: "image/png".into(),
+            size: 8,
+            next: 8,
+            has_more: false,
+        };
+        preview.encode_binary_base64();
+        let json = serde_json::to_string(&preview).unwrap();
+        assert!(json.contains("\"data_base64\":\"iVBORw0KGgo=\""));
+        assert!(json.contains("\"data\":[]"));
+        let mut decoded: Response = serde_json::from_str(&json).unwrap();
+        decoded.decode_binary_base64().unwrap();
+        assert!(matches!(
+            decoded,
+            Response::SourcePreview {
+                data,
+                data_base64: None,
+                ..
+            } if data == vec![0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a]
+        ));
+
+        let cached = TurnProvider::Cached {
+            digest: "abc123".into(),
+        };
+        let wire = serde_json::to_value(&cached).unwrap();
+        assert_eq!(
+            wire,
+            serde_json::json!({"kind": "cached", "snapshot": {"digest": "abc123"}})
+        );
+        let parsed: TurnProvider = serde_json::from_value(wire).unwrap();
+        assert!(matches!(parsed, TurnProvider::Cached { digest } if digest == "abc123"));
     }
 }

@@ -16,6 +16,9 @@ use tokio_util::codec::{FramedRead, LinesCodec};
 pub struct Lifecycle {
     build_id: String,
     pub draining: RwLock<bool>,
+    pub drain_wake: Notify,
+    pub in_flight_responses: std::sync::atomic::AtomicUsize,
+    pub response_done: Notify,
     owners: std::sync::Mutex<std::collections::HashMap<Resource, Ownership>>,
     pub shutdown: Notify,
 }
@@ -141,6 +144,9 @@ impl Lifecycle {
         Ok(Self {
             build_id: executable_id()?,
             draining: RwLock::new(false),
+            drain_wake: Notify::new(),
+            in_flight_responses: std::sync::atomic::AtomicUsize::new(0),
+            response_done: Notify::new(),
             owners: std::sync::Mutex::new(std::collections::HashMap::new()),
             shutdown: Notify::new(),
         })
@@ -194,17 +200,123 @@ fn executable_id() -> Result<String> {
     }
     Ok(format!("{:x}", hash.finalize()))
 }
-pub async fn handle(
+pub async fn handle_shared(
     service: &Service,
     request: Request,
-    claims: &mut ConnectionClaims,
+    claims: &std::sync::Mutex<ConnectionClaims>,
 ) -> Response {
-    match handle_inner(service, request, claims).await {
+    match handle_shared_inner(service, request, claims).await {
         Ok(response) => response,
         Err(error) => Response::Error {
             code: "upgrade_blocked".into(),
             message: error.to_string(),
         },
+    }
+}
+async fn handle_shared_inner(
+    service: &Service,
+    request: Request,
+    claims: &std::sync::Mutex<ConnectionClaims>,
+) -> Result<Response> {
+    match request {
+        Request::ClaimResources {
+            owner_id,
+            resources,
+        } => {
+            validate_resources(&owner_id, &resources)?;
+            let draining = service.lifecycle.draining.read().await;
+            if *draining {
+                bail!("后台正在停止，请重新连接");
+            }
+            let mut claims_guard = claims
+                .lock()
+                .map_err(|_| anyhow::anyhow!("连接归属锁异常"))?;
+            let mut owners = service
+                .lifecycle
+                .owners
+                .lock()
+                .map_err(|_| anyhow::anyhow!("资源归属锁异常"))?;
+            claims_guard.prune(&owners);
+            claims_guard.check_capacity(&resources)?;
+            check_not_closing(&owners, &resources)?;
+            let new = resources
+                .iter()
+                .filter(|r| !owners.contains_key(*r))
+                .count();
+            if owners.len() + new > 4096 {
+                bail!("会话资源归属数量已达上限");
+            }
+            for resource in resources {
+                let ownership = Ownership::new(owner_id.clone(), true);
+                claims_guard
+                    .claims
+                    .insert(resource.clone(), ownership.claim_id);
+                owners.insert(resource, ownership);
+            }
+            Ok(Response::ResourcesClaimed)
+        }
+        Request::AdoptResources {
+            server_id,
+            previous_owner_id,
+            owner_id,
+            resources,
+        } => {
+            validate_resources(&owner_id, &resources)?;
+            if previous_owner_id.is_empty() || previous_owner_id.len() > 128 {
+                bail!("无效的资源归属");
+            }
+            if server_id != service.server_id {
+                return Ok(Response::ResourcesAdopted { resources: vec![] });
+            }
+            let _admission = service.lifecycle.draining.read().await;
+            let mut claims_guard = claims
+                .lock()
+                .map_err(|_| anyhow::anyhow!("连接归属锁异常"))?;
+            let runs = service
+                .runs
+                .lock()
+                .map_err(|_| anyhow::anyhow!("执行状态锁异常"))?;
+            let terminals = service
+                .terminals
+                .lock()
+                .map_err(|_| anyhow::anyhow!("终端锁异常"))?;
+            let mut owners = service
+                .lifecycle
+                .owners
+                .lock()
+                .map_err(|_| anyhow::anyhow!("资源归属锁异常"))?;
+            claims_guard.prune(&owners);
+            claims_guard.check_capacity(&resources)?;
+            check_not_closing(&owners, &resources)?;
+            let mut adopted = Vec::new();
+            for resource in resources {
+                let live = match &resource {
+                    Resource::AgentSession(id) => runs.get(id).is_some_and(|r| {
+                        !r.control.is_closed()
+                            && (r.session_open.load(std::sync::atomic::Ordering::SeqCst)
+                                || !r.safe_to_close.load(std::sync::atomic::Ordering::SeqCst))
+                    }),
+                    Resource::Terminal(id) => terminals.is_open(id),
+                };
+                if live
+                    && owners.get(&resource).is_some_and(|ownership| {
+                        ownership.owner_id == previous_owner_id || ownership.owner_id == owner_id
+                    })
+                {
+                    let ownership = Ownership::new(owner_id.clone(), false);
+                    claims_guard
+                        .claims
+                        .insert(resource.clone(), ownership.claim_id);
+                    owners.insert(resource.clone(), ownership);
+                    adopted.push(resource);
+                }
+            }
+            Ok(Response::ResourcesAdopted { resources: adopted })
+        }
+        other => {
+            let mut dummy = ConnectionClaims::default();
+            handle_inner(service, other, &mut dummy).await
+        }
     }
 }
 async fn handle_inner(
@@ -320,6 +432,7 @@ async fn handle_inner(
             if server_id != service.server_id {
                 bail!("后台实例已变化，请重新连接");
             }
+            service.lifecycle.drain_wake.notify_waiters();
             let mut draining =
                 tokio::time::timeout(Duration::from_secs(2), service.lifecycle.draining.write())
                     .await
@@ -354,6 +467,7 @@ async fn handle_inner(
                 );
             }
             *draining = true;
+            service.lifecycle.drain_wake.notify_waiters();
             Ok(Response::UpgradeReady)
         }
     }
@@ -376,6 +490,7 @@ async fn close_owned(service: &Service, owner_id: &str, resources: Vec<Resource>
     let reservations = {
         // Wait out admitted requests, then fence only the resources being
         // closed. Slow native shutdown must leave Hello and other chats usable.
+        service.lifecycle.drain_wake.notify_waiters();
         let admission =
             tokio::time::timeout(Duration::from_secs(2), service.lifecycle.draining.write())
                 .await

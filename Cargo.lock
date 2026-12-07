@@ -1853,12 +1853,16 @@ name = "latte-work-client"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "base64 0.22.1",
  "futures-util",
+ "latte-work-log",
  "latte-work-protocol",
  "serde",
  "serde_json",
+ "sha2",
  "tokio",
  "tokio-util",
+ "tracing",
 ]
 
 [[package]]
@@ -1883,6 +1887,7 @@ dependencies = [
  "cc",
  "latte-work-client",
  "latte-work-config",
+ "latte-work-log",
  "latte-work-protocol",
  "objc2-app-kit",
  "objc2-foundation",
@@ -1892,13 +1897,29 @@ dependencies = [
  "tauri-build",
  "tauri-plugin-dialog",
  "tokio",
+ "tracing",
  "uuid",
+]
+
+[[package]]
+name = "latte-work-log"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "chrono",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tracing",
+ "tracing-core",
 ]
 
 [[package]]
 name = "latte-work-protocol"
 version = "0.1.0"
 dependencies = [
+ "base64 0.22.1",
  "serde",
  "serde_json",
  "ts-rs",
@@ -1908,12 +1929,15 @@ dependencies = [
 name = "latte-work-server"
 version = "0.1.0"
 dependencies = [
+ "aho-corasick",
  "anyhow",
+ "base64 0.22.1",
  "filedescriptor",
  "futures-util",
  "jsonc-parser",
  "latte-work-client",
  "latte-work-config",
+ "latte-work-log",
  "latte-work-protocol",
  "nix 0.30.1",
  "portable-pty",
@@ -1924,6 +1948,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "tokio-util",
+ "tracing",
  "url",
  "uuid",
 ]

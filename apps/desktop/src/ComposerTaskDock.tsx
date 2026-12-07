@@ -37,13 +37,35 @@ export interface ComposerTaskDockModel {
   activeSubagents: Subagent[];
   activeBackgroundTasks: BackgroundTask[];
   expanded: ComposerTaskCategory | null;
-  now: number;
+  hidden: boolean;
   triggersRef: React.RefObject<HTMLDivElement | null>;
   drawerRef: React.RefObject<HTMLElement | null>;
   subagentsTriggerRef: React.RefObject<HTMLButtonElement | null>;
   backgroundTriggerRef: React.RefObject<HTMLButtonElement | null>;
   toggle: (category: ComposerTaskCategory) => void;
   collapse: (restoreFocus?: boolean) => void;
+}
+
+function LiveTaskDuration({
+  startedAt,
+  paused = false,
+  className,
+}: {
+  startedAt: number | null;
+  paused?: boolean;
+  className?: string;
+}) {
+  const [now, setNow] = useState(() => Date.now());
+  useEffect(() => {
+    if (paused || startedAt === null || !Number.isFinite(startedAt)) return;
+    setNow(Date.now());
+    const timer = setInterval(() => setNow(Date.now()), 1000);
+    return () => clearInterval(timer);
+  }, [paused, startedAt]);
+  if (startedAt === null || !Number.isFinite(startedAt)) return null;
+  const duration = formatSubagentDuration(Math.max(0, now - startedAt));
+  if (!duration) return null;
+  return <span className={className}>{duration}</span>;
 }
 
 export function useComposerTaskDock(
@@ -90,17 +112,8 @@ export function useComposerTaskDock(
     }
   }, [rawCategory, expanded, scope]);
 
-  const [now, setNow] = useState(() => Date.now());
-  useEffect(() => {
-    if (!expanded || hidden) return;
-    setNow(Date.now());
-    const timer = setInterval(() => setNow(Date.now()), 1000);
-    return () => clearInterval(timer);
-  }, [expanded, hidden]);
-
   const toggle = useCallback(
     (category: ComposerTaskCategory) => {
-      setNow(Date.now());
       setExpandedState((current) => {
         const currentCategory =
           current.scope === scope ? current.category : null;
@@ -170,7 +183,7 @@ export function useComposerTaskDock(
     activeSubagents,
     activeBackgroundTasks,
     expanded,
-    now,
+    hidden,
     triggersRef,
     drawerRef,
     subagentsTriggerRef,
@@ -278,9 +291,9 @@ export function ComposerTaskDrawer({
   const {
     drawerId,
     expanded,
+    hidden,
     activeSubagents,
     activeBackgroundTasks,
-    now,
     drawerRef,
     subagentsTriggerRef,
     backgroundTriggerRef,
@@ -403,10 +416,6 @@ export function ComposerTaskDrawer({
       <div className="composer-task-drawer-list" role="list">
         {isSubagents
           ? activeSubagents.map((task) => {
-              const duration =
-                task.started_at !== null
-                  ? formatSubagentDuration(Math.max(0, now - task.started_at))
-                  : "";
               const role = task.agent_type?.trim();
               const meta = [
                 role,
@@ -432,11 +441,11 @@ export function ComposerTaskDrawer({
                     )}
                   </span>
                   <span className="composer-task-row-side">
-                    {duration && (
-                      <span className="composer-task-row-duration">
-                        {duration}
-                      </span>
-                    )}
+                    <LiveTaskDuration
+                      startedAt={task.started_at}
+                      paused={hidden}
+                      className="composer-task-row-duration"
+                    />
                     {onOpenSubagent && (
                       <ChevronRight
                         size={13}
@@ -475,9 +484,6 @@ export function ComposerTaskDrawer({
             })
           : activeBackgroundTasks.map((task) => {
               const startedAt = task.started_at ?? task.updated_at;
-              const duration = Number.isFinite(startedAt)
-                ? formatSubagentDuration(Math.max(0, now - startedAt))
-                : "";
               const commandSnippet =
                 task.command && task.command.trim() !== task.title.trim()
                   ? task.command.trim()
@@ -515,11 +521,13 @@ export function ComposerTaskDrawer({
                         )
                       )}
                     </span>
-                    {duration && (
+                    {Number.isFinite(startedAt) && (
                       <span className="composer-task-row-side">
-                        <span className="composer-task-row-duration">
-                          {duration}
-                        </span>
+                        <LiveTaskDuration
+                          startedAt={startedAt}
+                          paused={hidden}
+                          className="composer-task-row-duration"
+                        />
                       </span>
                     )}
                   </div>

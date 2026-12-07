@@ -310,6 +310,7 @@ pub(crate) fn schedule(
     path: String,
     context: TurnContext,
     snapshot: Snapshot,
+    state_hub: Option<std::sync::Arc<crate::store::StateHub>>,
 ) -> Option<tokio::task::JoinHandle<()>> {
     if agent != "codex" {
         unsupported(session, &context.request_id, context.source_user_seq);
@@ -320,6 +321,9 @@ pub(crate) fn schedule(
             .lock()
             .ok()?
             .begin(session, &context.request_id, context.source_user_seq);
+    if let Some(hub) = state_hub.as_ref() {
+        hub.bump_runtime(session);
+    }
     // Register the resource owner before spawning the result observer. Closing
     // the session must not miss a helper that has not yet been polled.
     let job = crate::agents::codex_title::start_predict(
@@ -342,10 +346,17 @@ pub(crate) fn schedule(
                 .unwrap_or(Ok(None))
         });
         if result.is_err() {
-            eprintln!("composer prediction failed (no transcript or credentials logged)");
+            tracing::warn!(
+                target: "latte_work_server::predictions",
+                session_id = %session,
+                "composer prediction failed (no transcript or credentials logged)"
+            );
         }
         if let Ok(mut cache) = cache().lock() {
             cache.finish(&session, &generation, result);
+        }
+        if let Some(hub) = state_hub.as_ref() {
+            hub.bump_runtime(&session);
         }
     }))
 }

@@ -68,20 +68,23 @@ fn valid_path(path: &str) -> Result<()> {
 pub async fn info(root: &Path) -> Result<GitInfo> {
     tokio::time::timeout(Duration::from_secs(20), async {
         command(root, &["rev-parse", "--show-prefix"]).await?;
-        let branch = command(root, &["symbolic-ref", "--quiet", "--short", "HEAD"])
-            .await
-            .ok();
-        let head = commit(root, "HEAD").await.ok();
-        let (text, mut truncated) = files::git(
-            root,
-            &[
-                "for-each-ref",
-                "--format=%(refname)%09%(refname:short)%09%(symref)",
-                "refs/heads",
-                "refs/remotes",
-            ],
-        )
-        .await?;
+        let (branch_res, head_res, refs_res, upstream_res) = tokio::join!(
+            command(root, &["symbolic-ref", "--quiet", "--short", "HEAD"]),
+            commit(root, "HEAD"),
+            files::git(
+                root,
+                &[
+                    "for-each-ref",
+                    "--format=%(refname)%09%(refname:short)%09%(symref)",
+                    "refs/heads",
+                    "refs/remotes",
+                ],
+            ),
+            command(root, &["rev-parse", "--symbolic-full-name", "@{upstream}"]),
+        );
+        let branch = branch_res.ok();
+        let head = head_res.ok();
+        let (text, mut truncated) = refs_res?;
         let mut refs = Vec::new();
         for line in text.lines() {
             let fields: Vec<_> = line.split('\t').collect();
@@ -97,9 +100,7 @@ pub async fn info(root: &Path) -> Result<GitInfo> {
                 name: fields[1].into(),
             });
         }
-        let upstream = command(root, &["rev-parse", "--symbolic-full-name", "@{upstream}"])
-            .await
-            .ok();
+        let upstream = upstream_res.ok();
         let default_base = upstream
             .filter(|refname| refs.iter().any(|r| &r.full_name == refname))
             .or_else(|| {
@@ -1092,6 +1093,7 @@ async fn listing(root: &Path, args: &[String]) -> Result<(Vec<GitReviewFile>, bo
             removed: None,
             binary: false,
             untracked: false,
+            diff_key: None,
         });
     }
     Ok((entries, truncated))
@@ -1231,6 +1233,7 @@ pub async fn review(
                     removed: None,
                     binary: false,
                     untracked: true,
+                    diff_key: None,
                 };
                 if bytes < 2 * CONTENT_LIMIT {
                     match untracked_content(root, &entry.path).await {
@@ -1255,17 +1258,59 @@ pub async fn review(
             }
         }
         entries.sort_by(|a, b| a.path.cmp(&b.path));
+        if matches!(scope, GitReviewScope::Branch | GitReviewScope::Commit)
+            && let Some(head_oid) = head.as_deref()
+        {
+            let base_oid = base.as_deref().unwrap_or("root");
+            for entry in &mut entries {
+                entry.diff_key = Some(format!(
+                    "git:{base_oid}:{head_oid}:{}:{}:{:?}:{:?}",
+                    entry.path, entry.status, entry.added, entry.removed
+                ));
+            }
+        }
+        let added = entries
+            .iter()
+            .fold(0_u32, |n, e| n.saturating_add(e.added.unwrap_or(0)));
+        let removed = entries
+            .iter()
+            .fold(0_u32, |n, e| n.saturating_add(e.removed.unwrap_or(0)));
+        let rev = {
+            use sha2::{Digest, Sha256};
+            let mut hasher = Sha256::new();
+            hasher.update(format!("{scope:?}").as_bytes());
+            hasher.update([0]);
+            if let Some(b) = &base {
+                hasher.update(b.as_bytes());
+            }
+            hasher.update([0]);
+            if let Some(h) = &head {
+                hasher.update(h.as_bytes());
+            }
+            hasher.update([0]);
+            hasher.update(added.to_le_bytes());
+            hasher.update(removed.to_le_bytes());
+            hasher.update([u8::from(truncated)]);
+            for e in &entries {
+                hasher.update(e.path.as_bytes());
+                hasher.update([0]);
+                hasher.update(e.status.as_bytes());
+                hasher.update([0]);
+                hasher.update(e.added.unwrap_or(u32::MAX).to_le_bytes());
+                hasher.update(e.removed.unwrap_or(u32::MAX).to_le_bytes());
+                hasher.update([u8::from(e.binary), u8::from(e.untracked)]);
+            }
+            Some(format!("{:x}", hasher.finalize()))
+        };
         Ok(GitReview {
             base,
             head,
-            added: entries
-                .iter()
-                .fold(0_u32, |n, e| n.saturating_add(e.added.unwrap_or(0))),
-            removed: entries
-                .iter()
-                .fold(0_u32, |n, e| n.saturating_add(e.removed.unwrap_or(0))),
+            added,
+            removed,
             entries,
             truncated,
+            rev,
+            unchanged: None,
         })
     })
     .await

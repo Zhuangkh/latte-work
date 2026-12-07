@@ -221,7 +221,11 @@ async fn finish_cleanup(state: &Connections) {
         })
         .await;
     }
+    for (_, task) in state.event_tasks.lock().await.drain() {
+        task.abort();
+    }
     state.clients.lock().await.clear();
+    state.request_channels.lock().await.clear();
     state.passwords.lock().await.clear();
 }
 #[tauri::command]
@@ -268,7 +272,10 @@ pub fn quit(app: tauri::AppHandle) {
         // never enters this path. Exit remains bounded and never opens a dialog.
         let journal = crate::pending_close::QuitJournal::begin(&app, &state).await;
         if let Err(error) = &journal {
-            eprintln!("保存退出关闭记录失败：{error}");
+            tracing::error!(
+                target: "latte_work_desktop::quit",
+                "failed to write initial quit journal: {error}"
+            );
         }
         let result = tokio::time::timeout(Duration::from_secs(8), async {
             // Tab cleanup is advisory; native ownership is the cleanup authority.
@@ -283,8 +290,16 @@ pub fn quit(app: tauri::AppHandle) {
             Ok::<_, String>(())
         })
         .await;
-        if let Ok(Err(error)) = result {
-            eprintln!("退出清理有待确认资源：{error}");
+        match &result {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => tracing::warn!(
+                target: "latte_work_desktop::quit",
+                "quit cleanup left unconfirmed resources: {error}"
+            ),
+            Err(_) => tracing::error!(
+                target: "latte_work_desktop::quit",
+                "quit cleanup exceeded 8s overall deadline"
+            ),
         }
         // Compaction is optional once the full record is durable. If another
         // recovery is holding the lock, leave the original record for retry.
@@ -295,7 +310,10 @@ pub fn quit(app: tauri::AppHandle) {
                 .map(|_| ()),
         };
         if let Err(error) = saved {
-            eprintln!("退出关闭记录未更新：{error}");
+            tracing::error!(
+                target: "latte_work_desktop::quit",
+                "failed to update quit journal on exit: {error}"
+            );
         }
         state.close_ack.lock().await.take();
         crate::browser::close_all(&app);

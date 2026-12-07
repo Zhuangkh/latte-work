@@ -1,7 +1,7 @@
 [workspace]
 resolver = "2"
-members = ["crates/latte-work-protocol", "crates/latte-work-client", "crates/latte-work-config", "crates/latte-work-server", "apps/desktop/src-tauri"]
-default-members = ["crates/latte-work-protocol", "crates/latte-work-client", "crates/latte-work-config", "crates/latte-work-server"]
+members = ["crates/latte-work-log", "crates/latte-work-protocol", "crates/latte-work-client", "crates/latte-work-config", "crates/latte-work-server", "apps/desktop/src-tauri"]
+default-members = ["crates/latte-work-log", "crates/latte-work-protocol", "crates/latte-work-client", "crates/latte-work-config", "crates/latte-work-server"]
 
 [workspace.package]
 version = "0.1.0"
@@ -9,15 +9,21 @@ edition = "2024"
 rust-version = "1.97"
 
 [workspace.dependencies]
+latte-work-log = { path = "crates/latte-work-log" }
 latte-work-config = { path = "crates/latte-work-config" }
 latte-work-protocol = { path = "crates/latte-work-protocol" }
 latte-work-client = { path = "crates/latte-work-client" }
+aho-corasick = "1.1"
+base64 = "0.22"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+serde_json = { version = "1", features = ["raw_value"] }
 anyhow = "1"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "process", "io-util", "io-std", "sync", "time", "signal", "fs"] }
 tokio-util = { version = "0.7", features = ["codec"] }
 futures-util = { version = "0.3", features = ["sink"] }
+tracing = { version = "0.1", default-features = false, features = ["std"] }
+tracing-core = { version = "0.1", default-features = false, features = ["std"] }
 uuid = { version = "1", features = ["v4"] }
 ts-rs = { version = "11", features = ["serde-json-impl"] }
 
@@ -28,8 +34,12 @@ all = "warn"
 
 [profile.dev]
 debug = 1
+[profile.dev.package.sha2]
+opt-level = 3
 [profile.test]
 debug = 1
+[profile.test.package.sha2]
+opt-level = 3
 [profile.release]
 lto = "thin"
 codegen-units = 1

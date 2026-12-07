@@ -252,11 +252,201 @@ impl SubagentPageCache {
     }
 }
 
+#[derive(Default)]
+struct RuntimeDirtyLog {
+    seq: u64,
+    evicted_through: u64,
+    entries: std::collections::VecDeque<(u64, String)>,
+}
+
+#[derive(Default)]
+pub struct StateHub {
+    latest_db_seq: std::sync::atomic::AtomicU64,
+    runtime_seq: std::sync::atomic::AtomicU64,
+    runtime_dirty: std::sync::Mutex<RuntimeDirtyLog>,
+    pub notify: tokio::sync::Notify,
+}
+
+impl StateHub {
+    pub fn current_watermarks(&self) -> (u64, u64) {
+        (
+            self.latest_db_seq.load(std::sync::atomic::Ordering::SeqCst),
+            self.runtime_seq.load(std::sync::atomic::Ordering::Acquire),
+        )
+    }
+
+    pub fn update_db_seq(&self, seq: u64) {
+        let prev = self
+            .latest_db_seq
+            .fetch_max(seq, std::sync::atomic::Ordering::SeqCst);
+        if seq > prev {
+            self.notify.notify_waiters();
+        }
+    }
+
+    pub fn bump_runtime(&self, session_id: &str) {
+        {
+            let mut guard = match self.runtime_dirty.lock() {
+                Ok(g) => g,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            let next = guard.seq.saturating_add(1);
+            guard.seq = next;
+            guard.entries.push_back((next, session_id.to_owned()));
+            while guard.entries.len() > 256 {
+                if let Some((evicted_seq, _)) = guard.entries.pop_front() {
+                    guard.evicted_through = guard.evicted_through.max(evicted_seq);
+                }
+            }
+            // Publish the atomic watermark only after the dirty entry is committed
+            // under the same mutex so readers never acknowledge an unpublished seq.
+            self.runtime_seq
+                .store(next, std::sync::atomic::Ordering::Release);
+        }
+        self.notify.notify_waiters();
+    }
+
+    pub fn runtime_changed_since(&self, after_rt_seq: u64) -> Option<(u64, Vec<String>)> {
+        let guard = match self.runtime_dirty.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        let current_rt = guard.seq;
+        if after_rt_seq > current_rt || after_rt_seq < guard.evicted_through {
+            return None;
+        }
+        if after_rt_seq == current_rt {
+            return Some((current_rt, Vec::new()));
+        }
+        let mut ids = Vec::new();
+        for (seq, sid) in &guard.entries {
+            if *seq > after_rt_seq && !ids.contains(sid) {
+                ids.push(sid.clone());
+            }
+        }
+        Some((current_rt, ids))
+    }
+}
+
 pub struct Store {
     pub(crate) db: Connection,
+    pub(crate) db_path: std::path::PathBuf,
     pub(crate) snapshot_dir: std::path::PathBuf,
-    content_cache: std::cell::RefCell<PayloadCache>,
-    subagent_pages: std::cell::RefCell<SubagentPageCache>,
+    content_cache: std::sync::Arc<std::sync::Mutex<PayloadCache>>,
+    subagent_pages: std::sync::Arc<std::sync::Mutex<SubagentPageCache>>,
+    state_hub: std::sync::Arc<StateHub>,
+    shared_read_pool: std::sync::Mutex<std::sync::Weak<ReadPool>>,
+}
+
+/// Concurrent read-only WAL connection pool isolated from the writer mutex and Tokio workers.
+pub struct ReadPool {
+    path: std::path::PathBuf,
+    snapshot_dir: std::path::PathBuf,
+    content_cache: std::sync::Arc<std::sync::Mutex<PayloadCache>>,
+    subagent_pages: std::sync::Arc<std::sync::Mutex<SubagentPageCache>>,
+    state_hub: std::sync::Arc<StateHub>,
+    connections: std::sync::Mutex<Vec<Store>>,
+    permits: std::sync::Arc<tokio::sync::Semaphore>,
+    capacity: usize,
+}
+
+impl ReadPool {
+    /// Execute a read-only query closure on an independent WAL connection inside `spawn_blocking`.
+    pub async fn read<T, F>(self: &std::sync::Arc<Self>, f: F) -> Result<T>
+    where
+        T: Send + 'static,
+        F: FnOnce(&Store) -> Result<T> + Send + 'static,
+    {
+        let wait_started = std::time::Instant::now();
+        // Hold an owned permit inside `spawn_blocking` so cancelling the awaiting task
+        // never releases the slot before the blocking SQLite query finishes and returns
+        // its connection to the pool.
+        let permit = std::sync::Arc::clone(&self.permits)
+            .acquire_owned()
+            .await
+            .map_err(|_| anyhow::anyhow!("只读数据库池已关闭"))?;
+        let pool = std::sync::Arc::clone(self);
+        let result = tokio::task::spawn_blocking(move || {
+            struct ReaderLease {
+                pool: std::sync::Arc<ReadPool>,
+                store: Option<Store>,
+                _permit: tokio::sync::OwnedSemaphorePermit,
+            }
+            impl Drop for ReaderLease {
+                fn drop(&mut self) {
+                    if let Some(store) = self.store.take() {
+                        if !store.db.is_autocommit() {
+                            let _ = store.db.execute_batch("ROLLBACK;");
+                        }
+                        let mut list = match self.pool.connections.lock() {
+                            Ok(list) => list,
+                            Err(poisoned) => poisoned.into_inner(),
+                        };
+                        if list.len() < self.pool.capacity {
+                            list.push(store);
+                        }
+                    }
+                    // `_permit` drops after `Drop::drop` returns, strictly after
+                    // `store` is returned to `pool.connections`.
+                }
+            }
+
+            let reader = match pool.connections.lock() {
+                Ok(mut list) => list.pop(),
+                Err(poisoned) => poisoned.into_inner().pop(),
+            };
+            let store = match reader {
+                Some(store) => store,
+                None => Store::open_reader(
+                    &pool.path,
+                    &pool.snapshot_dir,
+                    std::sync::Arc::clone(&pool.content_cache),
+                    std::sync::Arc::clone(&pool.subagent_pages),
+                    std::sync::Arc::clone(&pool.state_hub),
+                )?,
+            };
+            let lease = ReaderLease {
+                pool,
+                store: Some(store),
+                _permit: permit,
+            };
+            let store = lease.store.as_ref().expect("leased reader");
+            let exec_started = std::time::Instant::now();
+            let out = store
+                .db
+                .execute_batch("BEGIN DEFERRED;")
+                .map_err(Into::into)
+                .and_then(|()| {
+                    let res = f(store);
+                    if res.is_ok() && !store.db.is_autocommit() {
+                        let _ = store.db.execute_batch("COMMIT;");
+                    }
+                    res
+                });
+            let exec_ms = exec_started.elapsed().as_millis() as u64;
+            if exec_ms >= 500 {
+                tracing::warn!(
+                    target: "latte_work_server::db_read",
+                    exec_ms = exec_ms,
+                    ok = out.is_ok(),
+                    "slow read-pool SQLite query observed"
+                );
+            }
+            drop(lease);
+            out
+        })
+        .await
+        .context("只读数据库工作线程异常")?;
+        let wait_ms = wait_started.elapsed().as_millis() as u64;
+        if wait_ms >= 1_000 {
+            tracing::warn!(
+                target: "latte_work_server::db_read",
+                total_ms = wait_ms,
+                "slow read-pool round-trip observed"
+            );
+        }
+        result
+    }
 }
 pub fn now() -> f64 {
     SystemTime::now()
@@ -272,9 +462,14 @@ pub struct PreparedProjectUpdate {
 }
 
 impl Store {
+    #[cfg(test)]
     pub fn open(path: &Path) -> Result<Self> {
+        Self::open_with_options(path, false)
+    }
+
+    pub fn open_with_options(path: &Path, defer_gc: bool) -> Result<Self> {
         let db = Connection::open(path)?;
-        db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000;
+        db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA wal_autocheckpoint=1000; PRAGMA temp_store=MEMORY; PRAGMA mmap_size=134217728; PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000;
         CREATE TABLE IF NOT EXISTS projects(id TEXT PRIMARY KEY, name TEXT NOT NULL, path TEXT NOT NULL UNIQUE);
         CREATE TABLE IF NOT EXISTS project_former_paths(project_id TEXT NOT NULL REFERENCES projects(id), path TEXT NOT NULL, updated_at REAL NOT NULL, PRIMARY KEY(project_id, path));
         CREATE TABLE IF NOT EXISTS hidden_projects(project_id TEXT PRIMARY KEY REFERENCES projects(id));
@@ -318,6 +513,20 @@ impl Store {
         CREATE TABLE IF NOT EXISTS requests(id TEXT PRIMARY KEY,session_id TEXT NOT NULL,text TEXT NOT NULL);")?;
         let migration =
             rusqlite::Transaction::new_unchecked(&db, rusqlite::TransactionBehavior::Immediate)?;
+        migration.execute_batch(
+            "DROP TRIGGER IF EXISTS trg_sessions_after_insert;
+             DROP TRIGGER IF EXISTS trg_sessions_after_update;
+             DROP TRIGGER IF EXISTS trg_sessions_after_delete;
+             DROP TRIGGER IF EXISTS trg_events_after_insert;
+             DROP TRIGGER IF EXISTS trg_events_after_update;
+             DROP TRIGGER IF EXISTS trg_events_after_delete;
+             DROP TRIGGER IF EXISTS trg_unconfirmed_closes_insert;
+             DROP TRIGGER IF EXISTS trg_unconfirmed_closes_delete;
+             DROP TRIGGER IF EXISTS trg_unconfirmed_bg_insert;
+             DROP TRIGGER IF EXISTS trg_unconfirmed_bg_delete;
+             DROP TRIGGER IF EXISTS trg_side_launch_writes_change;
+             DROP TRIGGER IF EXISTS trg_side_launch_writes_update;",
+        )?;
         if !migration.query_row(
             "SELECT EXISTS(SELECT 1 FROM pragma_table_info('native_session_contexts') WHERE name='environment_proof')",
             [],
@@ -501,7 +710,235 @@ impl Store {
                 SELECT close_id, session_id, 0, NULL FROM unconfirmed_agent_closes WHERE close_id IS NOT NULL;
             INSERT OR IGNORE INTO unconfirmed_write_windows(close_id, session_id, start_seq, verified_end)
                 SELECT close_id, session_id, 0, NULL FROM unconfirmed_background_writes;
-            CREATE INDEX IF NOT EXISTS requests_session_provider ON requests(session_id,provider_fingerprint);",
+            CREATE INDEX IF NOT EXISTS requests_session_provider ON requests(session_id,provider_fingerprint);
+            CREATE INDEX IF NOT EXISTS sessions_project_idx ON sessions(project_id);
+            CREATE INDEX IF NOT EXISTS sessions_status_expr ON sessions(json_extract(data, '$.status'));
+            CREATE INDEX IF NOT EXISTS sessions_pinned_expr ON sessions(json_extract(data, '$.pinned_at') DESC)
+                WHERE json_extract(data, '$.pinned_at') IS NOT NULL
+                  AND COALESCE(json_extract(data, '$.archived'), 0) = 0;
+            CREATE TABLE IF NOT EXISTS state_seq_counter(
+                id INTEGER PRIMARY KEY CHECK (id = 1),
+                seq INTEGER NOT NULL
+            );
+            INSERT OR IGNORE INTO state_seq_counter(id, seq) VALUES (1, 1);
+            UPDATE state_seq_counter SET seq = MAX(seq, 1) WHERE id = 1;
+            CREATE TABLE IF NOT EXISTS session_activity(
+                session_id TEXT PRIMARY KEY REFERENCES sessions(id),
+                updated_at REAL NOT NULL,
+                has_activity INTEGER NOT NULL DEFAULT 0,
+                last_event_seq INTEGER NOT NULL DEFAULT 0,
+                state_seq INTEGER NOT NULL DEFAULT 0,
+                meta_seq INTEGER NOT NULL DEFAULT 0
+            );",
+        )?;
+        if !migration.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('session_activity') WHERE name='has_activity')",
+            [],
+            |row| row.get::<_, bool>(0),
+        )? {
+            migration.execute(
+                "ALTER TABLE session_activity ADD COLUMN has_activity INTEGER NOT NULL DEFAULT 0",
+                [],
+            )?;
+        }
+        if !migration.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('session_activity') WHERE name='meta_seq')",
+            [],
+            |row| row.get::<_, bool>(0),
+        )? {
+            migration.execute(
+                "ALTER TABLE session_activity ADD COLUMN meta_seq INTEGER NOT NULL DEFAULT 0",
+                [],
+            )?;
+        }
+        migration.execute_batch(
+            "CREATE INDEX IF NOT EXISTS session_activity_recent
+                ON session_activity(updated_at DESC, session_id DESC);
+            CREATE INDEX IF NOT EXISTS session_activity_state_seq
+                ON session_activity(state_seq);
+            DELETE FROM session_activity WHERE session_id NOT IN (SELECT id FROM sessions);
+            INSERT INTO session_activity(session_id, updated_at, has_activity, last_event_seq, state_seq, meta_seq)
+                SELECT
+                    s.id,
+                    COALESCE(
+                        (SELECT e.at FROM events e WHERE e.session_id = s.id
+                         AND json_extract(e.data, '$.kind') IN ('user','queued_message_sent','text','tool','tool_result','approval','approval_resolved','subagent')
+                         ORDER BY e.seq DESC LIMIT 1),
+                        CAST(json_extract(s.data, '$.created_at') AS REAL),
+                        0.0
+                    ),
+                    CASE WHEN EXISTS(
+                        SELECT 1 FROM events e WHERE e.session_id = s.id
+                        AND json_extract(e.data, '$.kind') IN ('user','queued_message_sent','text','tool','tool_result','approval','approval_resolved','subagent')
+                    ) THEN 1 ELSE 0 END,
+                    COALESCE((SELECT MAX(e2.seq) FROM events e2 WHERE e2.session_id = s.id), 0),
+                    0,
+                    0
+                FROM sessions s
+                WHERE true
+                ON CONFLICT(session_id) DO UPDATE SET
+                    updated_at = excluded.updated_at,
+                    has_activity = excluded.has_activity,
+                    last_event_seq = excluded.last_event_seq;
+            DROP TRIGGER IF EXISTS trg_sessions_after_insert;
+            DROP TRIGGER IF EXISTS trg_sessions_after_update;
+            DROP TRIGGER IF EXISTS trg_sessions_after_delete;
+            DROP TRIGGER IF EXISTS trg_events_after_insert;
+            DROP TRIGGER IF EXISTS trg_events_after_update;
+            DROP TRIGGER IF EXISTS trg_events_after_delete;
+            DROP TRIGGER IF EXISTS trg_unconfirmed_closes_insert;
+            DROP TRIGGER IF EXISTS trg_unconfirmed_closes_delete;
+            DROP TRIGGER IF EXISTS trg_unconfirmed_bg_insert;
+            DROP TRIGGER IF EXISTS trg_unconfirmed_bg_delete;
+            DROP TRIGGER IF EXISTS trg_side_launch_writes_change;
+            DROP TRIGGER IF EXISTS trg_side_launch_writes_update;
+            CREATE TRIGGER trg_sessions_after_insert AFTER INSERT ON sessions
+            BEGIN
+                UPDATE state_seq_counter SET seq = seq + 1 WHERE id = 1;
+                INSERT INTO session_activity(session_id, updated_at, has_activity, last_event_seq, state_seq, meta_seq)
+                VALUES (
+                    NEW.id,
+                    COALESCE(CAST(json_extract(NEW.data, '$.created_at') AS REAL), 0.0),
+                    0,
+                    0,
+                    (SELECT seq FROM state_seq_counter WHERE id = 1),
+                    (SELECT seq FROM state_seq_counter WHERE id = 1)
+                )
+                ON CONFLICT(session_id) DO UPDATE SET
+                    updated_at = CASE WHEN session_activity.has_activity = 0 THEN excluded.updated_at ELSE session_activity.updated_at END,
+                    state_seq = excluded.state_seq,
+                    meta_seq = excluded.meta_seq;
+            END;
+            CREATE TRIGGER trg_sessions_after_update AFTER UPDATE ON sessions
+            BEGIN
+                UPDATE state_seq_counter SET seq = seq + 1 WHERE id = 1;
+                INSERT INTO session_activity(session_id, updated_at, has_activity, last_event_seq, state_seq, meta_seq)
+                VALUES (
+                    NEW.id,
+                    COALESCE(CAST(json_extract(NEW.data, '$.created_at') AS REAL), 0.0),
+                    0,
+                    0,
+                    (SELECT seq FROM state_seq_counter WHERE id = 1),
+                    (SELECT seq FROM state_seq_counter WHERE id = 1)
+                )
+                ON CONFLICT(session_id) DO UPDATE SET
+                    updated_at = CASE WHEN session_activity.has_activity = 0 THEN excluded.updated_at ELSE session_activity.updated_at END,
+                    state_seq = excluded.state_seq,
+                    meta_seq = CASE
+                        WHEN OLD.project_id IS NOT NEW.project_id
+                          OR json_extract(OLD.data, '$.title') IS NOT json_extract(NEW.data, '$.title')
+                          OR json_extract(OLD.data, '$.custom_title') IS NOT json_extract(NEW.data, '$.custom_title')
+                          OR json_extract(OLD.data, '$.model') IS NOT json_extract(NEW.data, '$.model')
+                          OR json_extract(OLD.data, '$.effort') IS NOT json_extract(NEW.data, '$.effort')
+                          OR json_extract(OLD.data, '$.permission_mode') IS NOT json_extract(NEW.data, '$.permission_mode')
+                          OR json_extract(OLD.data, '$.pinned_at') IS NOT json_extract(NEW.data, '$.pinned_at')
+                          OR json_extract(OLD.data, '$.archived') IS NOT json_extract(NEW.data, '$.archived')
+                          OR json_extract(OLD.data, '$.parent_session_id') IS NOT json_extract(NEW.data, '$.parent_session_id')
+                          OR (
+                              json_extract(OLD.data, '$.status') IS NOT json_extract(NEW.data, '$.status')
+                              AND json_extract(NEW.data, '$.status') IN ('running', 'waiting', 'completed', 'failed')
+                          )
+                        THEN excluded.state_seq
+                        ELSE session_activity.meta_seq
+                    END;
+            END;
+            CREATE TRIGGER trg_sessions_after_delete AFTER DELETE ON sessions
+            BEGIN
+                UPDATE state_seq_counter SET seq = seq + 1 WHERE id = 1;
+                DELETE FROM session_activity WHERE session_id = OLD.id;
+            END;
+            CREATE TRIGGER trg_events_after_insert AFTER INSERT ON events
+            BEGIN
+                UPDATE state_seq_counter SET seq = seq + 1 WHERE id = 1;
+                UPDATE session_activity
+                SET updated_at = CASE
+                        WHEN json_extract(NEW.data, '$.kind') IN ('user','queued_message_sent','text','tool','tool_result','approval','approval_resolved','subagent')
+                        THEN NEW.at
+                        ELSE updated_at
+                    END,
+                    has_activity = CASE
+                        WHEN json_extract(NEW.data, '$.kind') IN ('user','queued_message_sent','text','tool','tool_result','approval','approval_resolved','subagent')
+                        THEN 1
+                        ELSE has_activity
+                    END,
+                    last_event_seq = NEW.seq,
+                    state_seq = (SELECT seq FROM state_seq_counter WHERE id = 1)
+                WHERE session_id = NEW.session_id;
+            END;
+            CREATE TRIGGER trg_events_after_update AFTER UPDATE ON events
+            BEGIN
+                UPDATE state_seq_counter SET seq = seq + 1 WHERE id = 1;
+                UPDATE session_activity
+                SET updated_at = COALESCE(
+                        (SELECT e.at FROM events e WHERE e.session_id = NEW.session_id
+                         AND json_extract(e.data, '$.kind') IN ('user','queued_message_sent','text','tool','tool_result','approval','approval_resolved','subagent')
+                         ORDER BY e.seq DESC LIMIT 1),
+                        (SELECT CAST(json_extract(s.data, '$.created_at') AS REAL) FROM sessions s WHERE s.id = NEW.session_id),
+                        0.0
+                    ),
+                    has_activity = CASE WHEN EXISTS(
+                        SELECT 1 FROM events e WHERE e.session_id = NEW.session_id
+                        AND json_extract(e.data, '$.kind') IN ('user','queued_message_sent','text','tool','tool_result','approval','approval_resolved','subagent')
+                    ) THEN 1 ELSE 0 END,
+                    last_event_seq = COALESCE((SELECT MAX(e2.seq) FROM events e2 WHERE e2.session_id = NEW.session_id), 0),
+                    state_seq = (SELECT seq FROM state_seq_counter WHERE id = 1)
+                WHERE session_id = NEW.session_id;
+            END;
+            CREATE TRIGGER trg_events_after_delete AFTER DELETE ON events
+            BEGIN
+                UPDATE state_seq_counter SET seq = seq + 1 WHERE id = 1;
+                UPDATE session_activity
+                SET updated_at = COALESCE(
+                        (SELECT e.at FROM events e WHERE e.session_id = OLD.session_id
+                         AND json_extract(e.data, '$.kind') IN ('user','queued_message_sent','text','tool','tool_result','approval','approval_resolved','subagent')
+                         ORDER BY e.seq DESC LIMIT 1),
+                        (SELECT CAST(json_extract(s.data, '$.created_at') AS REAL) FROM sessions s WHERE s.id = OLD.session_id),
+                        0.0
+                    ),
+                    has_activity = CASE WHEN EXISTS(
+                        SELECT 1 FROM events e WHERE e.session_id = OLD.session_id
+                        AND json_extract(e.data, '$.kind') IN ('user','queued_message_sent','text','tool','tool_result','approval','approval_resolved','subagent')
+                    ) THEN 1 ELSE 0 END,
+                    last_event_seq = COALESCE((SELECT MAX(e2.seq) FROM events e2 WHERE e2.session_id = OLD.session_id), 0),
+                    state_seq = (SELECT seq FROM state_seq_counter WHERE id = 1)
+                WHERE session_id = OLD.session_id;
+            END;
+            CREATE TRIGGER trg_unconfirmed_closes_insert AFTER INSERT ON unconfirmed_agent_closes
+            BEGIN
+                UPDATE state_seq_counter SET seq = seq + 1 WHERE id = 1;
+                UPDATE session_activity SET state_seq = (SELECT seq FROM state_seq_counter WHERE id = 1)
+                WHERE session_id = NEW.session_id;
+            END;
+            CREATE TRIGGER trg_unconfirmed_closes_delete AFTER DELETE ON unconfirmed_agent_closes
+            BEGIN
+                UPDATE state_seq_counter SET seq = seq + 1 WHERE id = 1;
+                UPDATE session_activity SET state_seq = (SELECT seq FROM state_seq_counter WHERE id = 1)
+                WHERE session_id = OLD.session_id;
+            END;
+            CREATE TRIGGER trg_unconfirmed_bg_insert AFTER INSERT ON unconfirmed_background_writes
+            BEGIN
+                UPDATE state_seq_counter SET seq = seq + 1 WHERE id = 1;
+                UPDATE session_activity SET state_seq = (SELECT seq FROM state_seq_counter WHERE id = 1)
+                WHERE session_id = NEW.session_id;
+            END;
+            CREATE TRIGGER trg_unconfirmed_bg_delete AFTER DELETE ON unconfirmed_background_writes
+            BEGIN
+                UPDATE state_seq_counter SET seq = seq + 1 WHERE id = 1;
+                UPDATE session_activity SET state_seq = (SELECT seq FROM state_seq_counter WHERE id = 1)
+                WHERE session_id = OLD.session_id;
+            END;
+            CREATE TRIGGER trg_side_launch_writes_change AFTER INSERT ON side_launch_writes
+            BEGIN
+                UPDATE state_seq_counter SET seq = seq + 1 WHERE id = 1;
+                UPDATE session_activity SET state_seq = (SELECT seq FROM state_seq_counter WHERE id = 1)
+                WHERE session_id = NEW.session_id;
+            END;
+            CREATE TRIGGER trg_side_launch_writes_update AFTER UPDATE ON side_launch_writes
+            BEGIN
+                UPDATE state_seq_counter SET seq = seq + 1 WHERE id = 1;
+                UPDATE session_activity SET state_seq = (SELECT seq FROM state_seq_counter WHERE id = 1)
+                WHERE session_id = NEW.session_id;
+            END;",
         )?;
         migration.commit()?;
         crate::message_queue::initialize(&db)?;
@@ -509,9 +946,12 @@ impl Store {
         crate::snapshot_migration::migrate(&db, &snapshot_dir)?;
         let store = Self {
             db,
+            db_path: path.to_path_buf(),
             snapshot_dir,
-            content_cache: std::cell::RefCell::default(),
-            subagent_pages: std::cell::RefCell::default(),
+            content_cache: std::sync::Arc::default(),
+            subagent_pages: std::sync::Arc::default(),
+            state_hub: std::sync::Arc::default(),
+            shared_read_pool: std::sync::Mutex::new(std::sync::Weak::new()),
         };
         let forwarded = store
             .db
@@ -553,6 +993,8 @@ impl Store {
                 truncated: false,
                 baseline_at: None,
                 unavailable: Some("Server 已重启，此轮结束时的文件快照未知；请核对工作区。".into()),
+                rev: None,
+                unchanged: None,
             };
             store.event(
                 &id,
@@ -573,6 +1015,12 @@ impl Store {
         }
         let interrupted = store.all_sessions()?;
         for mut session in interrupted.into_iter().filter(|s| s.status.active()) {
+            tracing::warn!(
+                target: "latte_work_server::store",
+                session_id = %session.id,
+                previous_status = ?session.status,
+                "active session marked Unknown after server restart"
+            );
             session.status = Status::Unknown;
             store.save(&session)?;
             store.event(
@@ -583,13 +1031,308 @@ impl Store {
                 },
             )?;
         }
-        if let Err(error) = store.collect_snapshot_garbage() {
-            eprintln!("snapshot cleanup skipped: {error}");
+        if !defer_gc && let Err(error) = store.collect_snapshot_garbage(None) {
+            tracing::warn!(
+                target: "latte_work_server::store",
+                "snapshot garbage collection skipped: {error:#}"
+            );
         }
         if let Err(error) = store.backfill_title_requested() {
-            eprintln!("title-request backfill skipped: {error}");
+            tracing::warn!(
+                target: "latte_work_server::store",
+                "title-request backfill skipped: {error:#}"
+            );
         }
+        store.publish_state_seq();
         Ok(store)
+    }
+
+    pub fn state_hub(&self) -> std::sync::Arc<StateHub> {
+        std::sync::Arc::clone(&self.state_hub)
+    }
+
+    pub fn publish_state_seq(&self) {
+        if let Ok(seq) = self
+            .db
+            .prepare_cached("SELECT seq FROM state_seq_counter WHERE id = 1")
+            .and_then(|mut s| s.query_row([], |r| r.get::<_, i64>(0)))
+        {
+            self.state_hub
+                .update_db_seq(u64::try_from(seq.max(1)).unwrap_or(1));
+        }
+    }
+
+    pub fn sync_session_states(
+        &self,
+        server_id: &str,
+        after_state_seq: u64,
+        after_runtime_seq: u64,
+    ) -> Result<latte_work_protocol::Response> {
+        use latte_work_protocol::{Response, SessionStatePatch, SessionStateUpsert};
+        let raw_seq: i64 = self
+            .db
+            .prepare_cached("SELECT seq FROM state_seq_counter WHERE id = 1")?
+            .query_row([], |r| r.get(0))?;
+        let db_seq = u64::try_from(raw_seq.max(1)).unwrap_or(1);
+        self.state_hub.update_db_seq(db_seq);
+
+        let rt_delta = if after_state_seq > 0 && after_state_seq <= db_seq {
+            self.state_hub.runtime_changed_since(after_runtime_seq)
+        } else {
+            None
+        };
+
+        if let Some((rt_seq, rt_ids)) = rt_delta {
+            if after_state_seq == db_seq && rt_ids.is_empty() {
+                return Ok(Response::SessionStates {
+                    server_id: server_id.to_owned(),
+                    state_seq: db_seq,
+                    runtime_seq: rt_seq,
+                    reset: false,
+                    patches: Vec::new(),
+                    upserts: Vec::new(),
+                });
+            }
+            let after_i64 = i64::try_from(after_state_seq).unwrap_or(i64::MAX);
+            let mut stmt = self.db.prepare_cached(
+                "SELECT s.data, a.updated_at, a.last_event_seq, a.meta_seq
+                 FROM session_activity a
+                 JOIN sessions s ON s.id = a.session_id
+                 WHERE a.state_seq > ?1
+                   AND s.project_id NOT IN (SELECT project_id FROM hidden_projects)
+                 ORDER BY a.state_seq ASC
+                 LIMIT 257",
+            )?;
+            let mut rows = stmt
+                .query_map([after_i64], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, f64>(1)?,
+                        r.get::<_, i64>(2)?,
+                        r.get::<_, i64>(3)?,
+                    ))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+
+            if rows.len() <= 256 {
+                let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+                let mut parsed: Vec<(Session, f64, i64, u64)> =
+                    Vec::with_capacity(rows.len() + rt_ids.len());
+                for (data, updated_at, last_event_seq, meta_seq) in rows.drain(..) {
+                    let session: Session = serde_json::from_str(&data)?;
+                    seen.insert(session.id.clone());
+                    parsed.push((
+                        session,
+                        updated_at,
+                        last_event_seq,
+                        u64::try_from(meta_seq.max(0)).unwrap_or(0),
+                    ));
+                }
+                if !rt_ids.is_empty() {
+                    let mut single_stmt = self.db.prepare_cached(
+                        "SELECT s.data, a.updated_at, a.last_event_seq, a.meta_seq
+                         FROM session_activity a
+                         JOIN sessions s ON s.id = a.session_id
+                         WHERE a.session_id = ?1
+                           AND s.project_id NOT IN (SELECT project_id FROM hidden_projects)",
+                    )?;
+                    for sid in rt_ids {
+                        if seen.contains(&sid) {
+                            continue;
+                        }
+                        if let Some((data, updated_at, last_event_seq, meta_seq)) = single_stmt
+                            .query_row([&sid], |r| {
+                                Ok((
+                                    r.get::<_, String>(0)?,
+                                    r.get::<_, f64>(1)?,
+                                    r.get::<_, i64>(2)?,
+                                    r.get::<_, i64>(3)?,
+                                ))
+                            })
+                            .optional()?
+                        {
+                            let session: Session = serde_json::from_str(&data)?;
+                            seen.insert(sid);
+                            parsed.push((
+                                session,
+                                updated_at,
+                                last_event_seq,
+                                u64::try_from(meta_seq.max(0)).unwrap_or(0),
+                            ));
+                        }
+                    }
+                }
+                let mut sessions_only: Vec<Session> =
+                    parsed.iter().map(|(s, ..)| s.clone()).collect();
+                self.project_session_recovery_batch(&mut sessions_only)?;
+                let mut patches = Vec::new();
+                let mut upserts = Vec::new();
+                for (session, (_, updated_at, last_event_seq, meta_seq)) in
+                    sessions_only.into_iter().zip(parsed)
+                {
+                    if meta_seq > after_state_seq {
+                        upserts.push(SessionStateUpsert {
+                            session,
+                            updated_at,
+                            last_event_seq,
+                        });
+                    } else {
+                        patches.push(SessionStatePatch {
+                            id: session.id,
+                            project_id: session.project_id,
+                            status: session.status,
+                            unread: session.unread,
+                            archived: session.archived,
+                            pinned_at: session.pinned_at,
+                            updated_at,
+                            last_event_seq,
+                            native_id: session.native_id,
+                            parent_session_id: session.parent_session_id,
+                            side_chat_status: session.side_chat_status,
+                            agent_session_open: session.agent_session_open,
+                            agent_session_busy: session.agent_session_busy,
+                            side_write_pending: session.side_write_pending,
+                            agent_close_pending: session.agent_close_pending,
+                            idle_ms: session.idle_ms,
+                        });
+                    }
+                }
+                return Ok(Response::SessionStates {
+                    server_id: server_id.to_owned(),
+                    state_seq: db_seq,
+                    runtime_seq: rt_seq,
+                    reset: false,
+                    patches,
+                    upserts,
+                });
+            }
+        }
+
+        // Initial connect, server restart, or burst > 256 rows: return bounded baseline.
+        let (_, rt_seq) = self.state_hub.current_watermarks();
+        let mut baseline_stmt = self.db.prepare_cached(
+            "SELECT s.data, a.updated_at, a.last_event_seq
+             FROM session_activity a
+             JOIN sessions s ON s.id = a.session_id
+             WHERE a.session_id NOT IN (SELECT session_id FROM side_chats)
+               AND s.project_id NOT IN (SELECT project_id FROM hidden_projects)
+               AND COALESCE(json_extract(s.data, '$.archived'), 0) = 0
+             ORDER BY
+               CASE WHEN json_extract(s.data, '$.pinned_at') IS NOT NULL THEN 0
+                    WHEN json_extract(s.data, '$.status') IN ('running', 'waiting') THEN 1
+                    WHEN COALESCE(json_extract(s.data, '$.unread'), 0) = 1 THEN 2
+                    ELSE 3 END ASC,
+               a.updated_at DESC,
+               a.session_id DESC
+             LIMIT 200",
+        )?;
+        let rows = baseline_stmt
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, f64>(1)?,
+                    r.get::<_, i64>(2)?,
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let mut sessions_only = Vec::with_capacity(rows.len());
+        let mut watermarks = Vec::with_capacity(rows.len());
+        for (data, updated_at, last_event_seq) in rows {
+            sessions_only.push(serde_json::from_str::<Session>(&data)?);
+            watermarks.push((updated_at, last_event_seq));
+        }
+        self.project_session_recovery_batch(&mut sessions_only)?;
+        let upserts = sessions_only
+            .into_iter()
+            .zip(watermarks)
+            .map(
+                |(session, (updated_at, last_event_seq))| SessionStateUpsert {
+                    session,
+                    updated_at,
+                    last_event_seq,
+                },
+            )
+            .collect();
+        Ok(Response::SessionStates {
+            server_id: server_id.to_owned(),
+            state_seq: db_seq,
+            runtime_seq: rt_seq,
+            reset: true,
+            patches: Vec::new(),
+            upserts,
+        })
+    }
+
+    fn open_reader(
+        path: &Path,
+        snapshot_dir: &Path,
+        content_cache: std::sync::Arc<std::sync::Mutex<PayloadCache>>,
+        subagent_pages: std::sync::Arc<std::sync::Mutex<SubagentPageCache>>,
+        state_hub: std::sync::Arc<StateHub>,
+    ) -> Result<Self> {
+        use rusqlite::OpenFlags;
+        let db = Connection::open_with_flags(
+            path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?;
+        db.execute_batch(
+            "PRAGMA busy_timeout=5000; PRAGMA temp_store=MEMORY; PRAGMA mmap_size=134217728; PRAGMA query_only=ON;",
+        )?;
+        Ok(Self {
+            db,
+            db_path: path.to_path_buf(),
+            snapshot_dir: snapshot_dir.to_path_buf(),
+            content_cache,
+            subagent_pages,
+            state_hub,
+            shared_read_pool: std::sync::Mutex::new(std::sync::Weak::new()),
+        })
+    }
+
+    pub fn open_read_pool(&self, count: usize) -> Result<std::sync::Arc<ReadPool>> {
+        let concurrency = count.max(1);
+        let mut connections = Vec::with_capacity(concurrency);
+        for _ in 0..concurrency {
+            connections.push(Self::open_reader(
+                &self.db_path,
+                &self.snapshot_dir,
+                std::sync::Arc::clone(&self.content_cache),
+                std::sync::Arc::clone(&self.subagent_pages),
+                std::sync::Arc::clone(&self.state_hub),
+            )?);
+        }
+        let pool = std::sync::Arc::new(ReadPool {
+            path: self.db_path.clone(),
+            snapshot_dir: self.snapshot_dir.clone(),
+            content_cache: std::sync::Arc::clone(&self.content_cache),
+            subagent_pages: std::sync::Arc::clone(&self.subagent_pages),
+            state_hub: std::sync::Arc::clone(&self.state_hub),
+            connections: std::sync::Mutex::new(connections),
+            permits: std::sync::Arc::new(tokio::sync::Semaphore::new(concurrency)),
+            capacity: concurrency,
+        });
+        if let Ok(mut slot) = self.shared_read_pool.lock() {
+            *slot = std::sync::Arc::downgrade(&pool);
+        }
+        Ok(pool)
+    }
+
+    pub fn shared_read_pool(&self) -> Option<std::sync::Arc<ReadPool>> {
+        self.shared_read_pool
+            .lock()
+            .ok()
+            .and_then(|slot| slot.upgrade())
+    }
+
+    pub fn run_deferred_snapshot_gc(&self, cutoff: std::time::SystemTime) -> Result<()> {
+        struct FinishGuard;
+        impl Drop for FinishGuard {
+            fn drop(&mut self) {
+                crate::snapshot_storage::finish_startup_gc_window();
+            }
+        }
+        let _finish = FinishGuard;
+        self.collect_snapshot_garbage(Some(cutoff))
     }
     /// One-time upgrade for rows written before `title_requested` existed. A
     /// saved title that already differs from the stored first-prompt prefix
@@ -914,12 +1657,17 @@ impl Store {
         Ok(())
     }
     pub fn has_active_sessions(&self) -> Result<bool> {
-        Ok(self.db.query_row("SELECT EXISTS(SELECT 1 FROM sessions WHERE json_extract(data, '$.status') IN ('running', 'waiting'))", [], |row| row.get(0))?)
+        Ok(self
+            .db
+            .prepare_cached(
+                "SELECT EXISTS(SELECT 1 FROM sessions WHERE json_extract(data, '$.status') IN ('running', 'waiting'))",
+            )?
+            .query_row([], |row| row.get(0))?)
     }
     fn all_sessions(&self) -> Result<Vec<Session>> {
         let rows = self
             .db
-            .prepare("SELECT data FROM sessions ORDER BY rowid DESC")?
+            .prepare_cached("SELECT data FROM sessions ORDER BY rowid DESC")?
             .query_map([], |r| r.get::<_, String>(0))?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         rows.into_iter()
@@ -928,7 +1676,9 @@ impl Store {
     }
     pub fn sessions(&self, project: &str) -> Result<Vec<Session>> {
         self.project(project)?;
-        let mut query = self.db.prepare("SELECT data FROM sessions WHERE project_id=?1 AND id NOT IN (SELECT session_id FROM side_chats) ORDER BY rowid DESC LIMIT 500")?;
+        let mut query = self.db.prepare_cached(
+            "SELECT data FROM sessions WHERE project_id=?1 AND id NOT IN (SELECT session_id FROM side_chats) ORDER BY rowid DESC LIMIT 500",
+        )?;
         query
             .query_map([project], |row| row.get::<_, String>(0))?
             .map(|row| Ok(serde_json::from_str(&row?)?))
@@ -995,18 +1745,27 @@ impl Store {
         }) {
             bail!("最近记录游标无效");
         }
-        // Lifecycle/reading metadata does not make an old conversation recent.
-        // The partial event index also supports histories created before this feature.
-        let rows = self.db.prepare("WITH recent AS (
-            SELECT s.id,s.data,COALESCE((SELECT e.at FROM events e WHERE e.session_id=s.id
-                AND json_extract(e.data,'$.kind') IN ('user','queued_message_sent','text','tool','tool_result','approval','approval_resolved','subagent')
-                ORDER BY e.seq DESC LIMIT 1),json_extract(s.data,'$.created_at')) AS updated_at
-            FROM sessions s WHERE COALESCE(json_extract(s.data,'$.archived'),0)=0 AND s.id NOT IN (SELECT session_id FROM side_chats)
-                AND s.project_id NOT IN (SELECT project_id FROM hidden_projects))
-            SELECT data,updated_at FROM recent
-            WHERE ?1 IS NULL OR updated_at<?1 OR (updated_at=?1 AND id<?2)
-            ORDER BY updated_at DESC,id DESC LIMIT 101")?
-            .query_map(params![before.map(|cursor|cursor.updated_at), before.map(|cursor|cursor.id.as_str())], |row| Ok((row.get::<_,String>(0)?, row.get::<_,f64>(1)?)))?
+        // Indexed walk over `session_activity(updated_at DESC, session_id DESC)`
+        // avoids correlated `events` subqueries and full-table sorts.
+        let mut stmt = self.db.prepare_cached(
+            "SELECT s.data, a.updated_at
+             FROM session_activity a
+             JOIN sessions s ON s.id = a.session_id
+             WHERE (?1 IS NULL OR a.updated_at < ?1 OR (a.updated_at = ?1 AND a.session_id < ?2))
+               AND COALESCE(json_extract(s.data, '$.archived'), 0) = 0
+               AND a.session_id NOT IN (SELECT session_id FROM side_chats)
+               AND s.project_id NOT IN (SELECT project_id FROM hidden_projects)
+             ORDER BY a.updated_at DESC, a.session_id DESC
+             LIMIT 101",
+        )?;
+        let rows = stmt
+            .query_map(
+                params![
+                    before.map(|cursor| cursor.updated_at),
+                    before.map(|cursor| cursor.id.as_str())
+                ],
+                |row| Ok((row.get::<_, String>(0)?, row.get::<_, f64>(1)?)),
+            )?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         let mut sessions = rows
             .into_iter()
@@ -1031,11 +1790,20 @@ impl Store {
     pub fn session(&self, id: &str) -> Result<Session> {
         let data: String = self
             .db
-            .query_row("SELECT data FROM sessions WHERE id=?1", [id], |r| r.get(0))
+            .prepare_cached("SELECT data FROM sessions WHERE id=?1")?
+            .query_row([id], |r| r.get(0))
             .context("会话不存在")?;
         Ok(serde_json::from_str(&data)?)
     }
     pub fn session_updated_at(&self, id: &str, created_at: f64) -> Result<f64> {
+        let fast: Option<f64> = self
+            .db
+            .prepare_cached("SELECT updated_at FROM session_activity WHERE session_id=?1")?
+            .query_row([id], |r| r.get(0))
+            .optional()?;
+        if let Some(updated) = fast {
+            return Ok(updated);
+        }
         let updated: Option<f64> = self
             .db
             .query_row(
@@ -1188,7 +1956,10 @@ impl Store {
         Ok(side)
     }
     pub fn pinned_sessions(&self) -> Result<Vec<Session>> {
-        let rows = self.db.prepare("SELECT data FROM sessions WHERE id NOT IN (SELECT session_id FROM side_chats) AND json_extract(data, '$.pinned_at') IS NOT NULL AND COALESCE(json_extract(data, '$.archived'),0)=0 AND project_id NOT IN (SELECT project_id FROM hidden_projects) ORDER BY json_extract(data, '$.pinned_at') DESC LIMIT 100")?
+        let mut stmt = self.db.prepare_cached(
+            "SELECT data FROM sessions WHERE id NOT IN (SELECT session_id FROM side_chats) AND json_extract(data, '$.pinned_at') IS NOT NULL AND COALESCE(json_extract(data, '$.archived'),0)=0 AND project_id NOT IN (SELECT project_id FROM hidden_projects) ORDER BY json_extract(data, '$.pinned_at') DESC LIMIT 100",
+        )?;
+        let rows = stmt
             .query_map([], |r| r.get::<_, String>(0))?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         rows.into_iter()
@@ -1365,10 +2136,17 @@ impl Store {
         Ok(session)
     }
     pub fn save(&self, session: &Session) -> Result<()> {
-        self.db.execute(
-            "UPDATE sessions SET data=?2 WHERE id=?1",
-            params![session.id, serde_json::to_string(session)?],
-        )?;
+        self.db
+            .prepare_cached("UPDATE sessions SET data=?2 WHERE id=?1")?
+            .execute(params![session.id, serde_json::to_string(session)?])?;
+        let _ = self
+            .db
+            .prepare_cached(
+                "UPDATE session_activity
+                 SET state_seq = (SELECT seq FROM state_seq_counter WHERE id = 1)
+                 WHERE session_id IN (SELECT parent_id FROM side_chats WHERE session_id = ?1)",
+            )
+            .and_then(|mut stmt| stmt.execute([&session.id]));
         Ok(())
     }
     #[cfg(test)]
@@ -1406,7 +2184,8 @@ impl Store {
         let requested_snapshot = offset > 0 && req_snapshot_id > 0;
         let cached_snapshot = if requested_snapshot {
             self.subagent_pages
-                .borrow_mut()
+                .lock()
+                .map_err(|_| anyhow::anyhow!("子智能体分页缓存锁异常"))?
                 .claim(req_snapshot_id, id)
                 .map(|rowids| (req_snapshot_id, rowids))
         } else {
@@ -1470,7 +2249,8 @@ impl Store {
                 Some(snap_id) => snap_id,
                 None => self
                     .subagent_pages
-                    .borrow_mut()
+                    .lock()
+                    .map_err(|_| anyhow::anyhow!("子智能体分页缓存锁异常"))?
                     .insert(id, rowids, req_snapshot_id, reset),
             };
             let encoded = ((snap_id as usize) << SUBAGENT_CURSOR_POS_BITS) | next_pos;
@@ -1480,8 +2260,10 @@ impl Store {
                 None
             }
         } else {
-            if let Some(snap_id) = existing_id {
-                self.subagent_pages.borrow_mut().remove(snap_id, id);
+            if let Some(snap_id) = existing_id
+                && let Ok(mut pages) = self.subagent_pages.lock()
+            {
+                pages.remove(snap_id, id);
             }
             None
         };
@@ -2161,7 +2943,101 @@ impl Store {
         tx.commit()?;
         Ok(())
     }
-    fn collect_snapshot_garbage(&self) -> Result<()> {
+    pub fn events_batch(&self, id: &str, mut batch: Vec<EventKind>) -> Result<()> {
+        if batch.is_empty() {
+            return Ok(());
+        }
+        if batch.len() == 1 {
+            return self.event(id, batch.pop().unwrap());
+        }
+        for event in &batch {
+            if matches!(event, EventKind::TurnChanges { .. }) {
+                crate::snapshot_storage::small_json(event)?;
+            }
+        }
+        let at = now();
+        let tx = self.db.unchecked_transaction()?;
+        for mut event in batch {
+            if let EventKind::Subagent { update } = &mut event {
+                let data = tx
+                    .query_row(
+                        "SELECT data FROM subagents WHERE session_id=?1 AND (id=?2 OR native_id=?2 OR (tool_use_id IS NOT NULL AND tool_use_id=?3)) ORDER BY at DESC LIMIT 1",
+                        params![id, update.id, update.tool_use_id],
+                        |row| row.get::<_, String>(0),
+                    )
+                    .optional()?;
+                let mut task = if let Some(data) = data {
+                    serde_json::from_str::<Subagent>(&data)?
+                } else {
+                    Subagent {
+                        id: update.id.clone(),
+                        native_id: update.id.clone(),
+                        tool_use_id: update.tool_use_id.clone(),
+                        title: "子智能体".into(),
+                        agent_type: None,
+                        status: SubagentStatus::Unknown,
+                        summary: None,
+                        last_tool: None,
+                        started_at: None,
+                        updated_at: at,
+                    }
+                };
+                task.native_id = update.id.clone();
+                if let Some(tool) = &update.tool_use_id {
+                    task.tool_use_id = Some(tool.clone());
+                }
+                if let Some(title) = &update.title {
+                    task.title = title.clone();
+                }
+                if let Some(agent_type) = &update.agent_type {
+                    task.agent_type = Some(agent_type.clone());
+                }
+                if let Some(status) = update.status {
+                    if task.status.active()
+                        || task.status == SubagentStatus::Unknown
+                        || !status.active()
+                    {
+                        task.status = status;
+                    }
+                    if status.active() && task.started_at.is_none() {
+                        task.started_at = Some(at);
+                    }
+                }
+                if let Some(summary) = &update.summary {
+                    task.summary = Some(summary.clone());
+                }
+                if let Some(tool) = &update.last_tool {
+                    task.last_tool = Some(tool.clone());
+                }
+                task.updated_at = at;
+                tx.execute(
+                    "INSERT INTO subagents(session_id,id,native_id,tool_use_id,active,at,data) VALUES (?1,?2,?3,?4,?5,?6,?7)
+                     ON CONFLICT(session_id,id) DO UPDATE SET native_id=excluded.native_id,tool_use_id=excluded.tool_use_id,active=excluded.active,at=excluded.at,data=excluded.data",
+                    params![
+                        id,
+                        task.id,
+                        task.native_id,
+                        task.tool_use_id,
+                        task.status.active(),
+                        at,
+                        serde_json::to_string(&task)?
+                    ],
+                )?;
+                update.id = task.id;
+            }
+            tx.execute(
+                "INSERT INTO events(session_id,at,data) VALUES (?1,?2,?3)",
+                params![id, at, serde_json::to_string(&event)?],
+            )?;
+            index_event(&tx, id, &event)?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+    fn collect_snapshot_garbage(
+        &self,
+        only_older_than: Option<std::time::SystemTime>,
+    ) -> Result<()> {
         let mut keys = std::collections::HashSet::new();
         for query in [
             "SELECT data FROM task_baselines",
@@ -2186,8 +3062,9 @@ impl Store {
             turn.attach(&self.snapshot_dir);
             turn.referenced_objects(&mut keys)?;
         }
-        // Run only during startup, before any capture can publish new objects.
         // Unknown files and the append-only legacy archive are never touched.
+        // Deferred background GC additionally ignores any object written at or after
+        // `only_older_than` so concurrent in-flight captures are never collected.
         for entry in std::fs::read_dir(&self.snapshot_dir)? {
             let entry = entry?;
             let name = entry.file_name();
@@ -2199,7 +3076,20 @@ impl Store {
                 && entry.file_type()?.is_file()
                 && !keys.contains(key)
             {
-                std::fs::remove_file(entry.path())?;
+                if let Some(cutoff) = only_older_than {
+                    let is_older = entry
+                        .metadata()
+                        .ok()
+                        .and_then(|meta| meta.modified().ok())
+                        .is_some_and(|mtime| mtime < cutoff);
+                    if !is_older {
+                        continue;
+                    }
+                    let _ =
+                        crate::snapshot_storage::remove_unreferenced_if_unused(&entry.path(), key);
+                } else {
+                    let _ = std::fs::remove_file(entry.path());
+                }
             }
         }
         Ok(())
@@ -2428,23 +3318,148 @@ impl Store {
         session.side_write_pending = self.pending_side_write(&session.id)?;
         session.agent_close_pending = match self
             .db
-            .query_row(
-                "SELECT close_id FROM unconfirmed_agent_closes WHERE session_id=?1",
-                [&session.id],
-                |row| row.get(0),
-            )
+            .prepare_cached("SELECT close_id FROM unconfirmed_agent_closes WHERE session_id=?1")?
+            .query_row([&session.id], |row| row.get(0))
             .optional()?
         {
             Some(close_id) => Some(close_id),
             None => self
                 .db
-                .query_row(
+                .prepare_cached(
                     "SELECT close_id FROM unconfirmed_background_writes WHERE session_id=?1",
-                    [&session.id],
-                    |row| row.get(0),
-                )
+                )?
+                .query_row([&session.id], |row| row.get(0))
                 .optional()?,
         };
+        Ok(())
+    }
+
+    /// Populate live recovery projections for a whole slice of sessions without N+1 queries.
+    pub fn project_session_recovery_batch(&self, sessions: &mut [Session]) -> Result<()> {
+        if sessions.is_empty() {
+            return Ok(());
+        }
+        if sessions.len() == 1 {
+            return self.project_session_recovery(&mut sessions[0]);
+        }
+        use std::collections::HashMap;
+
+        let mut parent_by_child: HashMap<String, String> = HashMap::new();
+        {
+            let mut stmt = self
+                .db
+                .prepare_cached("SELECT session_id, parent_id FROM side_chats")?;
+            let rows = stmt.query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })?;
+            for row in rows {
+                let (child, parent) = row?;
+                parent_by_child.insert(child, parent);
+            }
+        }
+
+        let mut active_side_by_parent: HashMap<String, Status> = HashMap::new();
+        if !parent_by_child.is_empty() {
+            let mut stmt = self.db.prepare_cached(
+                "SELECT c.parent_id, json_extract(s.data, '$.status')
+                 FROM side_chats c
+                 JOIN sessions s ON s.id = c.session_id
+                 WHERE json_extract(s.data, '$.status') IN ('running', 'waiting')",
+            )?;
+            let rows = stmt.query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })?;
+            for row in rows {
+                let (parent, raw_status) = row?;
+                let next = match raw_status.as_str() {
+                    "running" => Status::Running,
+                    "waiting" => Status::Waiting,
+                    _ => continue,
+                };
+                match active_side_by_parent.get(&parent) {
+                    Some(Status::Running) => {}
+                    _ => {
+                        active_side_by_parent.insert(parent, next);
+                    }
+                }
+            }
+        }
+
+        let mut pending_side_writes: HashMap<String, (i64, i64, String)> = HashMap::new();
+        if !parent_by_child.is_empty() {
+            let mut stmt = self.db.prepare_cached(
+                "SELECT c.session_id, r.id, COALESCE(r.side_write_start,
+                    (SELECT MIN(seq) FROM events WHERE session_id=r.session_id
+                     AND json_extract(data,'$.kind')='user'
+                     AND json_extract(data,'$.request_id')=r.id), 0) AS start_seq,
+                    0 AS launch_order
+                 FROM side_chats c JOIN requests r ON r.session_id=c.session_id
+                 WHERE r.permission_mode IS NOT NULL
+                   AND r.side_write_end IS NOT 0 AND r.side_write_verified_end IS NULL
+                 UNION ALL
+                 SELECT session_id, id, start_seq, rowid AS launch_order
+                 FROM side_launch_writes
+                 WHERE verified_end IS NULL",
+            )?;
+            let rows = stmt.query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, i64>(2)?,
+                    row.get::<_, i64>(3)?,
+                ))
+            })?;
+            for row in rows {
+                let (sid, req_id, start_seq, launch_order) = row?;
+                let replace =
+                    pending_side_writes
+                        .get(&sid)
+                        .is_none_or(|(prev_seq, prev_order, _)| {
+                            (start_seq, launch_order) > (*prev_seq, *prev_order)
+                        });
+                if replace {
+                    pending_side_writes.insert(sid, (start_seq, launch_order, req_id));
+                }
+            }
+        }
+
+        let mut close_pending: HashMap<String, String> = HashMap::new();
+        {
+            let mut bg_stmt = self
+                .db
+                .prepare_cached("SELECT session_id, close_id FROM unconfirmed_background_writes")?;
+            let rows = bg_stmt.query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })?;
+            for row in rows {
+                let (sid, cid) = row?;
+                close_pending.insert(sid, cid);
+            }
+            // `unconfirmed_agent_closes` takes precedence over `unconfirmed_background_writes`.
+            let mut agent_stmt = self
+                .db
+                .prepare_cached("SELECT session_id, close_id FROM unconfirmed_agent_closes")?;
+            let rows = agent_stmt.query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })?;
+            for row in rows {
+                let (sid, cid) = row?;
+                close_pending.insert(sid, cid);
+            }
+        }
+
+        for session in sessions {
+            session.parent_session_id = parent_by_child.get(&session.id).cloned();
+            session.side_chat_status = if session.parent_session_id.is_none() {
+                active_side_by_parent.get(&session.id).cloned()
+            } else {
+                None
+            };
+            session.side_write_pending = pending_side_writes
+                .get(&session.id)
+                .map(|(_, _, req_id)| req_id.clone());
+            session.agent_close_pending = close_pending.get(&session.id).cloned();
+        }
         Ok(())
     }
     pub fn unconfirmed_agent_close(&self, id: &str) -> Result<Option<String>> {
@@ -3183,7 +4198,10 @@ impl Store {
     /// under the shared database lock.
     fn streamed_payload(&self, id: &str, seq: i64) -> Result<std::sync::Arc<CachedPayload>> {
         {
-            let mut cache = self.content_cache.borrow_mut();
+            let mut cache = self
+                .content_cache
+                .lock()
+                .map_err(|_| anyhow::anyhow!("事件内容缓存锁异常"))?;
             if let Some(index) = cache
                 .entries
                 .iter()
@@ -3196,11 +4214,8 @@ impl Store {
         }
         let data: Option<String> = self
             .db
-            .query_row(
-                "SELECT data FROM events WHERE session_id=?1 AND seq=?2",
-                params![id, seq],
-                |row| row.get(0),
-            )
+            .prepare_cached("SELECT data FROM events WHERE session_id=?1 AND seq=?2")?
+            .query_row(params![id, seq], |row| row.get(0))
             .optional()?;
         let Some(data) = data else {
             bail!("事件不存在");
@@ -3213,7 +4228,10 @@ impl Store {
             encoding,
             text,
         });
-        let mut cache = self.content_cache.borrow_mut();
+        let mut cache = self
+            .content_cache
+            .lock()
+            .map_err(|_| anyhow::anyhow!("事件内容缓存锁异常"))?;
         cache.bytes += entry.text.len();
         cache.entries.push_back(entry.clone());
         while cache.bytes > CACHE_BYTES {
@@ -3393,14 +4411,17 @@ impl Store {
         if !after.is_finite() || after < 0.0 {
             bail!("事件游标无效");
         }
-        let mut statement = self.db.prepare(
+        let mut statement = self.db.prepare_cached(
             "SELECT seq,at,octet_length(data),CASE WHEN octet_length(data)>?3 THEN NULL ELSE data END \
-             FROM events WHERE session_id=?1 AND seq>?2 ORDER BY seq LIMIT 201",
+             FROM events WHERE session_id=?1 AND seq>?2 ORDER BY seq LIMIT 513",
         )?;
         let mut rows = statement.query(params![id, after, ROW_READ_BYTES])?;
-        let mut events = Vec::new();
+        let mut events: Vec<Event> = Vec::new();
         let mut bytes = 0;
+        let mut scanned = 0usize;
         while let Some(row) = rows.next()? {
+            let row_seq = row.get::<_, i64>(0)? as f64;
+            let row_at: f64 = row.get(1)?;
             let row_bytes = row.get::<_, i64>(2)?;
             let (event, content_size, wire) = match row.get::<_, Option<String>>(3)? {
                 Some(data) => self.present_event(id, &data)?,
@@ -3414,18 +4435,19 @@ impl Store {
                     (notice, Some(row_bytes as usize), wire)
                 }
             };
-            // Budget the serialized bytes actually delivered; previews stream
-            // as bounded heads. Always admit at least one event so an
-            // oversized row can never stall the cursor behind the byte budget.
             let size = wire + id.len() + 96;
-            if events.len() == 200 || (bytes + size > 1024 * 1024 && !events.is_empty()) {
+            if scanned == 512
+                || events.len() == 200
+                || (bytes + size > 1024 * 1024 && !events.is_empty())
+            {
                 return Ok((events, true));
             }
+            scanned += 1;
             bytes += size;
             events.push(Event {
-                seq: row.get::<_, i64>(0)? as f64,
+                seq: row_seq,
                 session_id: id.into(),
-                at: row.get(1)?,
+                at: row_at,
                 event,
                 content_size,
             });
@@ -7120,6 +8142,117 @@ mod legacy_snapshot_compatibility {
     }
 
     #[test]
+    fn synchronous_full_and_deferred_gc_and_sync_pin_unarchive_upserts() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("state.sqlite");
+        let store = Store::open(&db_path).unwrap();
+
+        // 1. PRAGMA synchronous must remain FULL (2) so admissions and undo records survive power loss.
+        let sync_mode: i64 = store
+            .db
+            .query_row("PRAGMA synchronous", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(sync_mode, 2, "SQLite synchronous pragma must be FULL (2)");
+
+        // 2. Pinning and unarchiving must advance meta_seq and emit full upserts so other clients
+        // never miss sessions that were previously absent from their pinned/active lists.
+        let project_dir = dir.path().join("proj");
+        std::fs::create_dir(&project_dir).unwrap();
+        let project = store.add_project(&project_dir).unwrap();
+        let session = store
+            .create_session(project.id.clone(), "claude".into())
+            .unwrap();
+        let latte_work_protocol::Response::SessionStates {
+            state_seq: seq_created,
+            ..
+        } = store.sync_session_states("srv-test", 0, 0).unwrap()
+        else {
+            panic!("expected initial session_states");
+        };
+
+        store.pin_session(&session.id, true).unwrap();
+        let latte_work_protocol::Response::SessionStates {
+            state_seq: seq_pinned,
+            patches: pin_patches,
+            upserts: pin_upserts,
+            ..
+        } = store
+            .sync_session_states("srv-test", seq_created, 0)
+            .unwrap()
+        else {
+            panic!("expected pin session_states");
+        };
+        assert!(pin_patches.is_empty());
+        assert_eq!(pin_upserts.len(), 1);
+        assert!(pin_upserts[0].session.pinned_at.is_some());
+
+        store.archive_session(&session.id, true).unwrap();
+        let latte_work_protocol::Response::SessionStates {
+            state_seq: seq_archived,
+            upserts: arch_upserts,
+            ..
+        } = store
+            .sync_session_states("srv-test", seq_pinned, 0)
+            .unwrap()
+        else {
+            panic!("expected archive session_states");
+        };
+        assert_eq!(arch_upserts.len(), 1);
+        assert!(arch_upserts[0].session.archived);
+
+        store.archive_session(&session.id, false).unwrap();
+        let latte_work_protocol::Response::SessionStates {
+            patches: unarch_patches,
+            upserts: unarch_upserts,
+            ..
+        } = store
+            .sync_session_states("srv-test", seq_archived, 0)
+            .unwrap()
+        else {
+            panic!("expected unarchive session_states");
+        };
+        assert!(unarch_patches.is_empty());
+        assert_eq!(unarch_upserts.len(), 1);
+        assert!(!unarch_upserts[0].session.archived);
+
+        // 3. Deferred background GC must never remove an older orphan object that a concurrent
+        // capture already reused via existing_object() before committing SQLite references.
+        let reused_obj =
+            crate::snapshot_storage::save_bytes(&store.snapshot_dir, b"reused-orphan").unwrap();
+        let stale_obj =
+            crate::snapshot_storage::save_bytes(&store.snapshot_dir, b"stale-orphan").unwrap();
+        let old_time = std::time::SystemTime::now() - std::time::Duration::from_secs(300);
+        for obj in [&reused_obj, &stale_obj] {
+            let p = obj.path().unwrap();
+            std::fs::OpenOptions::new()
+                .write(true)
+                .open(&p)
+                .unwrap()
+                .set_modified(old_time)
+                .unwrap();
+        }
+        crate::snapshot_storage::begin_startup_gc_window();
+        assert!(
+            crate::snapshot_storage::existing_object(
+                &store.snapshot_dir,
+                reused_obj.key(),
+                b"reused-orphan".len() as u64,
+            )
+            .is_some()
+        );
+        let cutoff = std::time::SystemTime::now() - std::time::Duration::from_secs(60);
+        store.run_deferred_snapshot_gc(cutoff).unwrap();
+        assert!(
+            reused_obj.path().is_ok(),
+            "reused orphan object must survive deferred background GC"
+        );
+        assert!(
+            stale_obj.path().is_err(),
+            "unreferenced stale orphan object must be collected"
+        );
+    }
+
+    #[test]
     fn side_chat_initial_title_ignores_quotes_and_manifests_and_respects_manual_rename() {
         assert_eq!(
             initial_prompt_title(
@@ -7228,6 +8361,144 @@ mod legacy_snapshot_compatibility {
         assert!(
             upgraded.session(&already_named.id).unwrap().title_requested,
             "legacy session whose title already moved past prompt prefix marks title_requested"
+        );
+    }
+
+    #[test]
+    fn state_hub_never_acknowledges_unpublished_runtime_bump() {
+        let hub = std::sync::Arc::new(StateHub::default());
+        let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mut writers = Vec::new();
+        for worker in 0..4 {
+            let hub = std::sync::Arc::clone(&hub);
+            writers.push(std::thread::spawn(move || {
+                for i in 0..1000 {
+                    hub.bump_runtime(&format!("s-{worker}-{i}"));
+                }
+            }));
+        }
+        let reader_hub = std::sync::Arc::clone(&hub);
+        let reader_done = std::sync::Arc::clone(&done);
+        let reader = std::thread::spawn(move || {
+            let mut cursor = 0u64;
+            while !reader_done.load(std::sync::atomic::Ordering::Relaxed) {
+                match reader_hub.runtime_changed_since(cursor) {
+                    Some((next, ids)) => {
+                        if next > cursor {
+                            assert!(
+                                !ids.is_empty(),
+                                "runtime_seq advanced {cursor} -> {next} without any dirty session id"
+                            );
+                            cursor = next;
+                        }
+                    }
+                    None => {
+                        // Overflowed 256-entry ring; reset to current published watermark.
+                        cursor = reader_hub.current_watermarks().1;
+                    }
+                }
+            }
+        });
+        for w in writers {
+            w.join().unwrap();
+        }
+        done.store(true, std::sync::atomic::Ordering::Relaxed);
+        reader.join().unwrap();
+        assert_eq!(hub.current_watermarks().1, 4000);
+    }
+
+    #[tokio::test]
+    async fn read_pool_holds_permit_until_cancelled_blocking_query_finishes() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("state.sqlite");
+        let store = Store::open(&db_path).unwrap();
+        let pool = store.open_read_pool(4).unwrap();
+
+        let (entered_tx, mut entered_rx) = tokio::sync::mpsc::unbounded_channel::<usize>();
+        let mut release_txs = Vec::new();
+        let mut handles = Vec::new();
+
+        for idx in 0..4 {
+            let p = std::sync::Arc::clone(&pool);
+            let entered = entered_tx.clone();
+            let (rel_tx, rel_rx) = std::sync::mpsc::channel::<()>();
+            release_txs.push(rel_tx);
+            handles.push(tokio::spawn(async move {
+                p.read(move |s| {
+                    let _ = entered.send(idx);
+                    let _ = rel_rx.recv();
+                    let v: i64 = s.db.query_row("SELECT 1", [], |r| r.get(0))?;
+                    Ok(v)
+                })
+                .await
+            }));
+        }
+
+        // Wait until all 4 pool slots are actively executing inside SQLite.
+        for _ in 0..4 {
+            tokio::time::timeout(std::time::Duration::from_secs(5), entered_rx.recv())
+                .await
+                .expect("blocking reader should start")
+                .expect("channel open");
+        }
+        assert_eq!(pool.permits.available_permits(), 0);
+        assert_eq!(pool.connections.lock().unwrap().len(), 0);
+
+        // Start a 5th reader that must wait for a real query to complete.
+        let fifth_entered = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let fifth_flag = std::sync::Arc::clone(&fifth_entered);
+        let fifth_pool = std::sync::Arc::clone(&pool);
+        let fifth_handle = tokio::spawn(async move {
+            fifth_pool
+                .read(move |s| {
+                    fifth_flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                    let v: i64 = s.db.query_row("SELECT 5", [], |r| r.get(0))?;
+                    Ok(v)
+                })
+                .await
+        });
+
+        tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+        assert!(
+            !fifth_entered.load(std::sync::atomic::Ordering::SeqCst),
+            "5th reader must block while all 4 connections are busy"
+        );
+
+        // Abort the first async task (simulating client disconnect aborting `push_task`)
+        // while its blocking SQLite query is still executing.
+        handles[0].abort();
+        let _ = (&mut handles[0]).await;
+
+        tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+        assert!(
+            !fifth_entered.load(std::sync::atomic::Ordering::SeqCst),
+            "5th reader must NOT enter before the aborted task's blocking query actually finishes"
+        );
+        assert_eq!(pool.permits.available_permits(), 0);
+
+        // Now unblock the aborted query's blocking thread: its lease must return the
+        // connection and release the permit so the 5th reader can proceed.
+        release_txs[0].send(()).unwrap();
+        let fifth_res = tokio::time::timeout(std::time::Duration::from_secs(5), fifth_handle)
+            .await
+            .expect("5th reader should complete once aborted query finishes")
+            .unwrap()
+            .unwrap();
+        assert_eq!(fifth_res, 5);
+        assert!(fifth_entered.load(std::sync::atomic::Ordering::SeqCst));
+
+        // Release remaining 3 readers and verify idle pool size stays strictly capped at 4.
+        for tx in release_txs.into_iter().skip(1) {
+            tx.send(()).unwrap();
+        }
+        for handle in handles.into_iter().skip(1) {
+            assert_eq!(handle.await.unwrap().unwrap(), 1);
+        }
+        assert_eq!(pool.permits.available_permits(), 4);
+        assert_eq!(
+            pool.connections.lock().unwrap().len(),
+            4,
+            "idle connection pool must never exceed configured concurrency cap (4)"
         );
     }
 }

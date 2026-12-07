@@ -10,6 +10,7 @@ import type {
   TurnChanges,
 } from "./protocol";
 import { request, message } from "./api";
+import { supportsIncrementalSync } from "./hostCapabilities";
 import { ChangeScopePicker, type ReviewScope } from "./ChangeScopePicker";
 import {
   formatGitRepositoryOption,
@@ -23,11 +24,88 @@ import {
 } from "./gitRepositories";
 import { ReviewOptions } from "./ReviewOptions";
 import { ReviewWorkspace } from "./ReviewWorkspace";
-import { loadChangeImage } from "./changeImageLoader";
+import { loadChangeImage, type ChangeImage } from "./changeImageLoader";
 import { formatMessageTimestamp } from "./MessageTimestamp";
 import { Select } from "./Select";
 import { useStatusIssues } from "./statusNotices";
 import { Button, IconButton, NoticeBanner } from "./ui";
+
+const MAX_DIFF_CACHE_ENTRIES = 128;
+const MAX_DIFF_CACHE_BYTES = 8 * 1024 * 1024;
+const diffContentCache = new Map<
+  string,
+  { text: string; truncated: boolean; bytes: number }
+>();
+let diffContentBytes = 0;
+
+function getCachedDiffContent(key: string) {
+  const hit = diffContentCache.get(key);
+  if (!hit) return undefined;
+  diffContentCache.delete(key);
+  diffContentCache.set(key, hit);
+  return { kind: "content" as const, text: hit.text, truncated: hit.truncated };
+}
+
+function setCachedDiffContent(
+  key: string,
+  value: { text: string; truncated: boolean },
+) {
+  const bytes = value.text.length * 2 + 64;
+  if (bytes > MAX_DIFF_CACHE_BYTES) return;
+  const prev = diffContentCache.get(key);
+  if (prev) {
+    diffContentBytes -= prev.bytes;
+    diffContentCache.delete(key);
+  }
+  diffContentCache.set(key, { ...value, bytes });
+  diffContentBytes += bytes;
+  while (
+    diffContentCache.size > MAX_DIFF_CACHE_ENTRIES ||
+    diffContentBytes > MAX_DIFF_CACHE_BYTES
+  ) {
+    const oldest = diffContentCache.keys().next().value;
+    if (oldest === undefined) break;
+    diffContentBytes -= diffContentCache.get(oldest)!.bytes;
+    diffContentCache.delete(oldest);
+  }
+}
+
+const MAX_IMAGE_CACHE_ENTRIES = 32;
+const MAX_IMAGE_CACHE_BYTES = 16 * 1024 * 1024;
+const diffImageCache = new Map<
+  string,
+  { value: ChangeImage | null; bytes: number }
+>();
+let diffImageBytes = 0;
+
+function getCachedDiffImage(key: string) {
+  const hit = diffImageCache.get(key);
+  if (!hit) return undefined;
+  diffImageCache.delete(key);
+  diffImageCache.set(key, hit);
+  return hit;
+}
+
+function setCachedDiffImage(key: string, value: ChangeImage | null) {
+  const bytes = (value?.bytes.byteLength ?? 0) + 64;
+  if (bytes > MAX_IMAGE_CACHE_BYTES) return;
+  const prev = diffImageCache.get(key);
+  if (prev) {
+    diffImageBytes -= prev.bytes;
+    diffImageCache.delete(key);
+  }
+  diffImageCache.set(key, { value, bytes });
+  diffImageBytes += bytes;
+  while (
+    diffImageCache.size > MAX_IMAGE_CACHE_ENTRIES ||
+    diffImageBytes > MAX_IMAGE_CACHE_BYTES
+  ) {
+    const oldest = diffImageCache.keys().next().value;
+    if (oldest === undefined) break;
+    diffImageBytes -= diffImageCache.get(oldest)!.bytes;
+    diffImageCache.delete(oldest);
+  }
+}
 type Snapshot = {
   scope: ReviewScope;
   context: string;
@@ -426,6 +504,16 @@ export function ChangesView({
       select("");
       return;
     }
+    const previousForContext =
+      snapshot?.context === context ? snapshot : undefined;
+    const canAckRev =
+      supportsIncrementalSync(hostId) &&
+      pageOffset === undefined &&
+      initialPath === undefined;
+    const prevSummaryRev = canAckRev
+      ? previousForContext?.summary?.rev
+      : undefined;
+    const prevGitRev = canAckRev ? previousForContext?.review.rev : undefined;
     void request(
       hostId,
       scope === "lastTurn"
@@ -450,6 +538,7 @@ export function ChangesView({
                 session_id: sessionId!,
                 offset: pageOffset,
                 path: pageOffset === undefined ? initialPath : undefined,
+                ...(prevSummaryRev ? { ack_rev: prevSummaryRev } : {}),
               }
             : {
                 method: "git_review",
@@ -465,10 +554,20 @@ export function ChangesView({
                       ? commit.oid
                       : null,
                 ...(repoArg ? { repo_path: repoArg } : {}),
+                ...(prevGitRev ? { ack_rev: prevGitRev } : {}),
               },
     )
       .then((response) => {
         if (disposed) return;
+        if (
+          previousForContext &&
+          ((response.kind === "change_summary" &&
+            response.summary.unchanged === true) ||
+            (response.kind === "git_review" &&
+              response.review.unchanged === true))
+        ) {
+          return;
+        }
         if (
           scope === "lastTurn" &&
           response.kind === "last_turn_changes" &&
@@ -562,8 +661,26 @@ export function ChangesView({
     pageOffset,
     initialPath,
   ]);
+  const immutableCacheScope =
+    scope === "turn" ||
+    scope === "lastTurn" ||
+    scope === "branch" ||
+    scope === "commit";
   const loadDiff = useCallback(
     async (path: string) => {
+      // Only cache immutable scopes (frozen turns and resolved Git commits).
+      // Live task/worktree diffs read mutable disk bytes that can advance after
+      // the summary was computed and must never pollute frozen turn entries.
+      const diffKey = immutableCacheScope
+        ? review?.entries.find((e) => e.path === path)?.diff_key
+        : undefined;
+      const cacheKey = diffKey
+        ? `${hostId}\0${gitMode ? "git" : "turn"}\0${path}\0${diffKey}\0${gitMode ? String(fullContext) : "snap"}`
+        : undefined;
+      if (cacheKey) {
+        const cached = getCachedDiffContent(cacheKey);
+        if (cached) return cached;
+      }
       const response = await request(
         hostId,
         scope === "lastTurn" || scope === "turn"
@@ -594,6 +711,12 @@ export function ChangesView({
               },
       );
       if (response.kind !== "content") throw new Error("无法读取文件差异");
+      if (cacheKey) {
+        setCachedDiffContent(cacheKey, {
+          text: response.text,
+          truncated: response.truncated,
+        });
+      }
       return response;
     },
     [
@@ -602,15 +725,30 @@ export function ChangesView({
       project.path,
       repoArg,
       scope,
+      immutableCacheScope,
       snapshot,
       turn,
       review,
       fullContext,
+      gitMode,
     ],
   );
   const loadImage = useCallback(
-    (path: string, before: boolean, valid: () => boolean) =>
-      loadChangeImage(
+    async (path: string, before: boolean, valid: () => boolean) => {
+      const diffKey = immutableCacheScope
+        ? review?.entries.find((e) => e.path === path)?.diff_key
+        : undefined;
+      const cacheKey = diffKey
+        ? `${hostId}\0${gitMode ? "git" : "turn"}\0${path}\0${diffKey}\0${String(before)}`
+        : undefined;
+      if (cacheKey) {
+        const cached = getCachedDiffImage(cacheKey);
+        if (cached) {
+          if (!valid()) throw new Error("图片预览已取消");
+          return cached.value;
+        }
+      }
+      const loaded = await loadChangeImage(
         hostId,
         scope === "turn" || scope === "lastTurn"
           ? {
@@ -634,8 +772,24 @@ export function ChangesView({
         path,
         before,
         valid,
-      ),
-    [hostId, project.id, project.path, repoArg, scope, snapshot, turn, review],
+      );
+      if (cacheKey) {
+        setCachedDiffImage(cacheKey, loaded);
+      }
+      return loaded;
+    },
+    [
+      hostId,
+      project.id,
+      project.path,
+      repoArg,
+      scope,
+      immutableCacheScope,
+      gitMode,
+      snapshot,
+      turn,
+      review,
+    ],
   );
   const options = info
     ? [

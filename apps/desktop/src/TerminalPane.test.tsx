@@ -394,3 +394,23 @@ it("emits onTerminalChange only when cwd or foreground_busy changes and routes i
     data: Array.from(new TextEncoder().encode("\x05\x15cd -- '/work/root'\r")),
   });
 });
+
+it("pauses xterm cursor blinking while hidden and resumes when shown without disposing", async () => {
+  const props = {
+    hostId: "local",
+    terminal,
+    active: true,
+    connected: true,
+    onExited: mocks.onExited,
+  };
+  const view = render(<TerminalPane {...props} />);
+  await act(async () => {});
+  expect(mocks.options.cursorBlink).toBe(true);
+  view.rerender(<TerminalPane {...props} active={false} />);
+  await act(async () => {});
+  expect(mocks.options.cursorBlink).toBe(false);
+  expect(mocks.dispose).not.toHaveBeenCalled();
+  view.rerender(<TerminalPane {...props} active />);
+  await act(async () => {});
+  expect(mocks.options.cursorBlink).toBe(true);
+});

@@ -181,6 +181,51 @@ const labels = {
   subagent: "子智能体",
 };
 const NOOP = () => {};
+/** Maximum number of non-selected non-empty workspace pages kept mounted for quick switching. */
+export const MAX_RETAINED_IDLE_WORKSPACE_PAGES = 4;
+
+type WorkspacePageEntry = {
+  key: string;
+  hostId: string;
+  hostName: string;
+  project?: Project;
+  sessionId?: string;
+  lastVisited: number;
+};
+
+function hasLiveMountedTab(workspaceId: string): boolean {
+  return readWorkspace(workspaceId).tabs.some(
+    (tab) =>
+      (tab.kind === "terminal" && !tab.terminal.exited) ||
+      tab.kind === "browser",
+  );
+}
+
+function pruneRetainedWorkspacePages(
+  pages: WorkspacePageEntry[],
+  selectedKey: string,
+): WorkspacePageEntry[] {
+  const idleCandidates = pages
+    .filter(
+      (page) =>
+        page.key !== selectedKey &&
+        !hasLiveMountedTab(page.key) &&
+        readWorkspace(page.key).tabs.length > 0,
+    )
+    .sort((a, b) => b.lastVisited - a.lastVisited);
+  const keepIdle = new Set(
+    idleCandidates
+      .slice(0, MAX_RETAINED_IDLE_WORKSPACE_PAGES)
+      .map((page) => page.key),
+  );
+  return pages.filter(
+    (page) =>
+      page.key === selectedKey ||
+      hasLiveMountedTab(page.key) ||
+      keepIdle.has(page.key),
+  );
+}
+
 const icons = {
   taskInfo: Info,
   sideChat: MessageCircle,
@@ -250,33 +295,40 @@ export function Workspace({
     () => update((current) => ({ expanded: !current.expanded })),
     [update],
   );
-  // Keep visited conversation workspaces mounted so open tabs (including
-  // unanswered/draft side chats, file trees, diff scopes, and scroll state)
-  // remain intact until explicitly closed; memoized non-selected pages stay inert.
-  const [pages, setPages] = useState<
-    {
-      key: string;
-      hostId: string;
-      hostName: string;
-      project?: Project;
-      sessionId?: string;
-    }[]
-  >([]);
+  // Keep live terminal/browser workspaces and a bounded MRU window of recent
+  // non-empty workspaces mounted so tab state survives switching without
+  // accumulating unbounded DOM trees as the user opens many conversations.
+  // Evicted conversations retain all persisted tabs (including draft side chats,
+  // file locations, and diff scopes) in workspaceState and remount cleanly.
+  const visitCounter = useRef(0);
+  const [pages, setPages] = useState<WorkspacePageEntry[]>([]);
   useEffect(() => {
     const key = workspaceId;
-    setPages((pages) => {
-      const updated = pages.map((page) =>
+    const visit = ++visitCounter.current;
+    setPages((currentPages) => {
+      const updated = currentPages.map((page) =>
         page.key === key
-          ? { key, hostId, hostName, project, sessionId }
+          ? { key, hostId, hostName, project, sessionId, lastVisited: visit }
           : page.hostId === hostId && project && page.project?.id === project.id
             ? { ...page, hostName, project }
             : page,
       );
-      return updated.some((page) => page.key === key)
+      const next = updated.some((page) => page.key === key)
         ? updated
-        : [...updated, { key, hostId, hostName, project, sessionId }];
+        : [
+            ...updated,
+            { key, hostId, hostName, project, sessionId, lastVisited: visit },
+          ];
+      return pruneRetainedWorkspacePages(next, key);
     });
   }, [workspaceId, hostId, hostName, project, sessionId]);
+  const recentNonSelectedKeys = new Set(
+    pages
+      .filter((page) => page.key !== workspaceId)
+      .sort((a, b) => b.lastVisited - a.lastVisited)
+      .slice(0, MAX_RETAINED_IDLE_WORKSPACE_PAGES)
+      .map((page) => page.key),
+  );
   return (
     <aside
       id="project-workspace"
@@ -285,6 +337,7 @@ export function Workspace({
     >
       {pages.map((page) => {
         const selected = page.key === workspaceId;
+        const retainRichPanes = selected || recentNonSelectedKeys.has(page.key);
         return (
           <WorkspacePage
             key={page.key}
@@ -309,6 +362,7 @@ export function Workspace({
             hostName={selected ? hostName : page.hostName}
             project={selected ? project : page.project}
             selected={selected}
+            retainRichPanes={retainRichPanes}
             active={selected && visible}
             connected={selected && connected && !!project}
             expanded={selected && expanded}
@@ -343,6 +397,7 @@ const WorkspacePage = memo(function WorkspacePage({
   hostName,
   project,
   selected,
+  retainRichPanes,
   active,
   connected,
   expanded,
@@ -370,6 +425,7 @@ const WorkspacePage = memo(function WorkspacePage({
   sidebarPreview?: SidebarPreview;
   project?: Project;
   selected: boolean;
+  retainRichPanes: boolean;
   active: boolean;
   connected: boolean;
   expanded: boolean;
@@ -1594,35 +1650,6 @@ const WorkspacePage = memo(function WorkspacePage({
               )
             ) : tab.kind === "taskInfo" ? (
               taskInfo
-            ) : tab.kind === "artifact" ? (
-              tabProject ? (
-                <SourcePreview
-                  hostId={tabHostId}
-                  projectId={tabProject.id}
-                  projectPath={tabProject.path}
-                  sessionId={tab.sessionId ?? sessionId}
-                  source={{
-                    path: tab.path,
-                    name: tab.name,
-                    directory: tab.directory,
-                  }}
-                  active={
-                    active &&
-                    !conversationActive &&
-                    current === tab.id &&
-                    connected
-                  }
-                  open={(file) =>
-                    openArtifact(workspaceId, file, {
-                      hostId: tabHostId,
-                      project: tabProject,
-                      sessionId: tab.sessionId ?? sessionId,
-                    })
-                  }
-                />
-              ) : (
-                <div className="workspace-empty">选择项目后查看文件产物。</div>
-              )
             ) : tab.kind === "browser" ? (
               <BrowserPane
                 workspaceId={workspaceId}
@@ -1661,6 +1688,35 @@ const WorkspacePage = memo(function WorkspacePage({
                   );
                 }}
               />
+            ) : !retainRichPanes ? null : tab.kind === "artifact" ? (
+              tabProject ? (
+                <SourcePreview
+                  hostId={tabHostId}
+                  projectId={tabProject.id}
+                  projectPath={tabProject.path}
+                  sessionId={tab.sessionId ?? sessionId}
+                  source={{
+                    path: tab.path,
+                    name: tab.name,
+                    directory: tab.directory,
+                  }}
+                  active={
+                    active &&
+                    !conversationActive &&
+                    current === tab.id &&
+                    connected
+                  }
+                  open={(file) =>
+                    openArtifact(workspaceId, file, {
+                      hostId: tabHostId,
+                      project: tabProject,
+                      sessionId: tab.sessionId ?? sessionId,
+                    })
+                  }
+                />
+              ) : (
+                <div className="workspace-empty">选择项目后查看文件产物。</div>
+              )
             ) : tab.kind === "turnChanges" ? (
               <TaskChangesView
                 hostId={hostId}

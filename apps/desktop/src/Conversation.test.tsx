@@ -3336,3 +3336,213 @@ it("marks launch-receipt background tasks as unconfirmed instead of completed wh
   );
   expect(screen.getByText(/探索 1 处 · 1 项待确认/)).toBeTruthy();
 });
+
+it("auto-fills earlier history when an initial mid-turn window omits the latest User event", async () => {
+  const load = vi.fn().mockResolvedValue(undefined);
+  const midTurnTail: Event[] = [
+    {
+      seq: 130,
+      at: 1000,
+      session_id: "a",
+      event: {
+        kind: "tool",
+        id: "t1",
+        name: "Read",
+        input: { file_path: "a.ts" },
+      },
+    },
+    {
+      seq: 131,
+      at: 2000,
+      session_id: "a",
+      event: { kind: "tool_result", id: "t1", content: "ok", is_error: false },
+    },
+    {
+      seq: 132,
+      at: 3000,
+      session_id: "a",
+      event: { kind: "text", text: "最新一轮最终回复" },
+    },
+    {
+      seq: 133,
+      at: 4000,
+      session_id: "a",
+      event: { kind: "state", status: "completed", message: null },
+    },
+  ];
+  const p = {
+    ...props(),
+    session: { ...session("a"), status: "completed" as const },
+    hasEarlierHistory: true,
+    autoFillTurnNavigator: true,
+    loadEarlierHistory: load,
+  };
+  const view = render(<Conversation {...p} events={midTurnTail} />);
+  const el = view.container.querySelector(
+    ".conversation-scroll",
+  ) as HTMLDivElement;
+  // Tall scrollHeight ensures fillViewport does not trigger; only autoFillTurnNavigator can.
+  Object.defineProperties(el, {
+    scrollHeight: { configurable: true, value: 2400 },
+    clientHeight: { configurable: true, value: 600 },
+  });
+  await waitFor(() => expect(el.getAttribute("aria-busy")).toBe("false"));
+  await waitFor(() => expect(load).toHaveBeenCalledWith(12));
+
+  const fullHistory: Event[] = [
+    {
+      seq: 1,
+      at: 100,
+      session_id: "a",
+      event: { kind: "user", text: "上一轮问题", request_id: "r1" },
+    },
+    {
+      seq: 2,
+      at: 200,
+      session_id: "a",
+      event: { kind: "text", text: "上一轮回复" },
+    },
+    {
+      seq: 3,
+      at: 300,
+      session_id: "a",
+      event: { kind: "state", status: "completed", message: null },
+    },
+    {
+      seq: 4,
+      at: 500,
+      session_id: "a",
+      event: { kind: "user", text: "最新一轮问题", request_id: "r2" },
+    },
+    ...midTurnTail,
+  ];
+  view.rerender(
+    <Conversation {...p} events={fullHistory} hasEarlierHistory={false} />,
+  );
+  await waitFor(() =>
+    expect(screen.getByRole("navigation", { name: "对话轮次" })).toBeTruthy(),
+  );
+  expect(
+    screen.getByRole("button", { name: "跳转到：上一轮问题" }),
+  ).toBeTruthy();
+  expect(
+    screen.getByRole("button", { name: "跳转到：最新一轮问题" }),
+  ).toBeTruthy();
+  expect(view.container.querySelector("details.turn-process")).toBeTruthy();
+  expect(screen.getByText(/探索 1 处/)).toBeTruthy();
+});
+
+it("clears stale non-following reading positions on accepted send and return-to-latest", async () => {
+  const p = props();
+  const positions = new Map<string, { top: number; follow: boolean }>();
+  const turn1: Event[] = [
+    {
+      seq: 1,
+      at: 1,
+      session_id: "a",
+      event: { kind: "user", text: "第一轮", request_id: "r1" },
+    },
+    {
+      seq: 2,
+      at: 2,
+      session_id: "a",
+      event: { kind: "text", text: "第一轮答复" },
+    },
+    {
+      seq: 3,
+      at: 3,
+      session_id: "a",
+      event: { kind: "state", status: "completed", message: null },
+    },
+  ];
+  const turn2: Event[] = [
+    ...turn1,
+    {
+      seq: 4,
+      at: 4,
+      session_id: "a",
+      event: { kind: "user", text: "第二轮", request_id: "r2" },
+    },
+    {
+      seq: 5,
+      at: 5,
+      session_id: "a",
+      event: { kind: "text", text: "第二轮答复" },
+    },
+    {
+      seq: 6,
+      at: 6,
+      session_id: "a",
+      event: { kind: "state", status: "completed", message: null },
+    },
+  ];
+  const bEvents: Event[] = [
+    {
+      seq: 1,
+      at: 1,
+      session_id: "b",
+      event: { kind: "text", text: "其他会话" },
+    },
+  ];
+  const view = render(
+    <Conversation
+      {...p}
+      session={{ ...session("a"), status: "completed" }}
+      events={turn1}
+      readingScope="a"
+      readingPositions={positions}
+    />,
+  );
+  const el = view.container.querySelector(
+    ".conversation-scroll",
+  ) as HTMLDivElement;
+  Object.defineProperties(el, {
+    scrollHeight: { configurable: true, value: 1800 },
+    clientHeight: { configurable: true, value: 400 },
+  });
+  await waitFor(() => expect(el.getAttribute("aria-busy")).toBe("false"));
+
+  // User scrolls up to read Turn 1 -> saved as non-following.
+  el.scrollTop = 200;
+  fireEvent.scroll(el);
+  expect(positions.get("a")).toEqual({ top: 200, follow: false });
+  expect(screen.getByRole("button", { name: "回到最新" })).toBeTruthy();
+
+  // User submits Turn 2 and switches away immediately before a scroll event fires.
+  fireEvent.change(input(), { target: { value: "第二轮" } });
+  fireEvent.click(screen.getByRole("button", { name: "发送任务" }));
+  await waitFor(() => expect(p.send).toHaveBeenCalledOnce());
+  expect(positions.has("a")).toBe(false);
+
+  view.rerender(
+    <Conversation
+      {...p}
+      session={{ ...session("b"), status: "completed" }}
+      events={bEvents}
+      readingScope="b"
+      readingPositions={positions}
+    />,
+  );
+  await waitFor(() => expect(el.getAttribute("aria-busy")).toBe("false"));
+
+  // Returning after Turn 2 completes follows to the latest turn instead of staying at top=200.
+  view.rerender(
+    <Conversation
+      {...p}
+      session={{ ...session("a"), status: "completed" }}
+      events={turn2}
+      readingScope="a"
+      readingPositions={positions}
+    />,
+  );
+  await waitFor(() => expect(el.getAttribute("aria-busy")).toBe("false"));
+  expect(el.scrollTop).toBe(1800);
+  expect(screen.queryByRole("button", { name: "回到最新" })).toBeNull();
+
+  // Clicking "回到最新" also clears stale non-following state immediately.
+  el.scrollTop = 150;
+  fireEvent.scroll(el);
+  expect(positions.get("a")).toEqual({ top: 150, follow: false });
+  fireEvent.click(screen.getByRole("button", { name: "回到最新" }));
+  expect(positions.has("a")).toBe(false);
+});

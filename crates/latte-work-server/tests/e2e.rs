@@ -6523,6 +6523,7 @@ async fn task_baselines_and_sources_integrate_with_real_process_reconnect_and_bo
         offset: None,
         project_id: task.project_id.clone(),
         session_id: Some(id.clone()),
+        ack_rev: None,
     };
     let Response::ChangeSummary { summary } = ask(&mut client, summary_request()).await else {
         panic!()
@@ -7119,6 +7120,7 @@ async fn git_review_wire_preserves_scope_and_branch_snapshot_after_reconnect() {
             scope: GitReviewScope::Branch,
             base: None,
             repo_path: None,
+            ack_rev: None,
         },
     )
     .await
@@ -7153,6 +7155,7 @@ async fn git_review_wire_preserves_scope_and_branch_snapshot_after_reconnect() {
             scope: GitReviewScope::Commit,
             base: Some(commits[0].oid.clone()),
             repo_path: None,
+            ack_rev: None,
         },
     )
     .await
@@ -7169,6 +7172,7 @@ async fn git_review_wire_preserves_scope_and_branch_snapshot_after_reconnect() {
             scope: GitReviewScope::Commit,
             base: Some(commits[1].oid.clone()),
             repo_path: None,
+            ack_rev: None,
         },
     )
     .await
@@ -7204,6 +7208,7 @@ async fn git_review_wire_preserves_scope_and_branch_snapshot_after_reconnect() {
             scope: GitReviewScope::Worktree,
             base: None,
             repo_path: None,
+            ack_rev: None,
         },
     )
     .await
@@ -7219,6 +7224,7 @@ async fn git_review_wire_preserves_scope_and_branch_snapshot_after_reconnect() {
                 scope: GitReviewScope::Branch,
                 base: Some("--output=/tmp/escape".into()),
                 repo_path: None,
+                ack_rev: None,
             }
         )
         .await,
@@ -7602,6 +7608,7 @@ async fn message_image_preview_reads_without_persisting_reference_grants() {
         size,
         next,
         has_more,
+        ..
     } = ask(
         &mut client,
         preview(image.to_string_lossy().into_owned(), 0),
@@ -10020,6 +10027,7 @@ async fn non_git_summary_error_is_typed_without_disabling_project_reads() {
                 scope: GitReviewScope::Branch,
                 base: None,
                 repo_path: None,
+                ack_rev: None,
             },
         )
         .await
@@ -10049,6 +10057,7 @@ async fn non_git_summary_error_is_typed_without_disabling_project_reads() {
             scope: GitReviewScope::Branch,
             base: None,
             repo_path: None,
+            ack_rev: None,
         },
     )
     .await
@@ -10154,6 +10163,7 @@ async fn non_git_summary_error_is_typed_without_disabling_project_reads() {
             scope: GitReviewScope::Branch,
             base: Some("refs/heads/main".into()),
             repo_path: wt_path.clone(),
+            ack_rev: None,
         },
     )
     .await
@@ -14020,4 +14030,50 @@ async fn terminal_bash_login_profile_and_overridden_prompt_hooks_never_leak_idle
         )
         .await;
     }
+}
+
+#[tokio::test]
+async fn bridge_exits_promptly_when_server_closes_socket_while_stdin_stays_open() {
+    let mut host = Host::start().await;
+    let mut client = host.client().await;
+    let mut events = client
+        .subscribe_events()
+        .expect("multiplexed client must expose transport events");
+
+    // Terminate the daemon while `client` still keeps the bridge's stdin pipe open.
+    assert!(client.shutdown_if_idle().await.unwrap());
+    let exit_deadline = Instant::now() + Duration::from_secs(5);
+    while host.process.try_wait().unwrap().is_none() {
+        assert!(Instant::now() < exit_deadline, "daemon did not exit");
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    // `connect-local` must flush and exit immediately on server EOF instead of blocking
+    // in Tokio runtime shutdown on `tokio::io::stdin()` (which used to keep stdout open
+    // and turn disconnects into 25-second RPC timeouts).
+    let disconnected = tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            match events.recv().await {
+                Ok(latte_work_client::TransportEvent::Disconnected(_)) | Err(_) => return,
+                Ok(latte_work_client::TransportEvent::Server(_)) => {}
+            }
+        }
+    })
+    .await;
+    assert!(
+        disconnected.is_ok(),
+        "bridge failed to close stdout promptly after daemon exit"
+    );
+
+    let started = Instant::now();
+    let err = client.request(Request::Projects).await.unwrap_err();
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "post-exit RPC waited too long: {:?}",
+        started.elapsed()
+    );
+    assert!(
+        !err.to_string().contains("超时"),
+        "expected immediate disconnect error, got timeout: {err:#}"
+    );
 }

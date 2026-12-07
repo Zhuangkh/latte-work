@@ -1374,3 +1374,99 @@ it("folds sequential file edits so reverting a file back to its original content
     removed: 0,
   });
 });
+
+it.each(["failed", "completed"] as const)(
+  "invalidates cached historical turns when an existing persisted subagent transitions to %s in a later turn",
+  (terminalStatus) => {
+    const baseTurn1: Event[] = [
+      { seq: 1, session_id: "s-sub", at: 1000, event: user("run subagent") },
+      {
+        seq: 2,
+        session_id: "s-sub",
+        at: 1100,
+        event: {
+          kind: "tool",
+          id: "sub-tool-1",
+          name: "Agent",
+          input: { description: "inspect repo", run_in_background: true },
+        },
+      },
+      {
+        seq: 3,
+        session_id: "s-sub",
+        at: 1200,
+        event: {
+          kind: "tool_result",
+          id: "sub-tool-1",
+          content: "Async agent launched",
+          is_error: false,
+        },
+      },
+      {
+        seq: 4,
+        session_id: "s-sub",
+        at: 1300,
+        event: {
+          kind: "subagent",
+          update: {
+            id: "sub-1",
+            tool_use_id: "sub-tool-1",
+            title: "Inspect repo",
+            agent_type: "Explore",
+            status: "running",
+            summary: null,
+            last_tool: "Read",
+          },
+        },
+      },
+      { seq: 5, session_id: "s-sub", at: 1500, event: text("Launched.") },
+      { seq: 6, session_id: "s-sub", at: 1600, event: state("completed") },
+    ];
+    const turn2Start: Event = {
+      seq: 7,
+      session_id: "s-sub",
+      at: 2000,
+      event: user("next question"),
+    };
+
+    // First pass caches historical Turn 1 while subagent `sub-1` is still running (unconfirmed without liveTasks).
+    const initialTurns = turnTranscript([...baseTurn1, turn2Start]);
+    const initialTool = initialTurns[0].process.find(
+      (item) => item.type === "tool",
+    );
+    expect(initialTool).toMatchObject({
+      id: "sub-tool-1",
+      status: "unconfirmed",
+    });
+
+    // Later turn appends a terminal status update for the SAME subagent id (count stays 1).
+    const subagentTerminalEvent: Event = {
+      seq: 8,
+      session_id: "s-sub",
+      at: 2500,
+      event: {
+        kind: "subagent",
+        update: {
+          id: "sub-1",
+          tool_use_id: null,
+          title: null,
+          status: terminalStatus,
+          summary: terminalStatus === "failed" ? "boom" : "done",
+          last_tool: null,
+        },
+      },
+    };
+    const updatedTurns = turnTranscript([
+      ...baseTurn1,
+      turn2Start,
+      subagentTerminalEvent,
+    ]);
+    const updatedTool = updatedTurns[0].process.find(
+      (item) => item.type === "tool",
+    );
+    expect(updatedTool).toMatchObject({
+      id: "sub-tool-1",
+      status: terminalStatus,
+    });
+  },
+);

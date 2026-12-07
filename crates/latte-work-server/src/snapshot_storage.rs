@@ -3,10 +3,68 @@ use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use sha2::{Digest, Sha256};
 use std::{
+    collections::HashSet,
     io::{BufReader, BufWriter, Read, Write},
     path::{Path, PathBuf},
+    sync::{
+        Mutex, OnceLock, RwLock,
+        atomic::{AtomicBool, Ordering},
+    },
 };
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncSeek, AsyncSeekExt, AsyncWriteExt};
+
+struct StartupGcGuard {
+    active: AtomicBool,
+    lock: RwLock<()>,
+    referenced: Mutex<HashSet<String>>,
+}
+
+fn startup_gc_guard() -> &'static StartupGcGuard {
+    static GUARD: OnceLock<StartupGcGuard> = OnceLock::new();
+    GUARD.get_or_init(|| StartupGcGuard {
+        active: AtomicBool::new(false),
+        lock: RwLock::new(()),
+        referenced: Mutex::new(HashSet::new()),
+    })
+}
+
+/// Begin tracking all snapshot objects created or reused while background startup GC runs.
+pub fn begin_startup_gc_window() {
+    let guard = startup_gc_guard();
+    let _exclusive = guard.lock.write().unwrap_or_else(|e| e.into_inner());
+    if let Ok(mut set) = guard.referenced.lock() {
+        set.clear();
+    }
+    guard.active.store(true, Ordering::Release);
+}
+
+/// End the startup GC tracking window and release its transient hash set.
+pub fn finish_startup_gc_window() {
+    let guard = startup_gc_guard();
+    let _exclusive = guard.lock.write().unwrap_or_else(|e| e.into_inner());
+    guard.active.store(false, Ordering::Release);
+    if let Ok(mut set) = guard.referenced.lock() {
+        set.clear();
+        set.shrink_to_fit();
+    }
+}
+
+/// Remove an unreferenced orphan object during deferred background GC only if no
+/// concurrent snapshot capture has created or reused that digest since startup.
+pub fn remove_unreferenced_if_unused(path: &Path, key: &str) -> bool {
+    let guard = startup_gc_guard();
+    let _exclusive = guard.lock.write().unwrap_or_else(|e| e.into_inner());
+    if guard.active.load(Ordering::Acquire)
+        && guard
+            .referenced
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(key)
+    {
+        return false;
+    }
+    std::fs::remove_file(path).is_ok()
+}
 
 pub const RECORD_LIMIT: usize = 256 * 1024;
 #[derive(Clone, Serialize, Deserialize)]
@@ -105,11 +163,70 @@ impl<W: Write> Write for HashedWriter<W> {
         self.output.flush()
     }
 }
-fn publish(temp: tempfile::NamedTempFile, root: &Path, key: String, size: u64) -> Result<Object> {
+pub fn existing_object(root: &Path, key: &str, size: u64) -> Option<Object> {
+    let guard = startup_gc_guard();
+    if guard.active.load(Ordering::Acquire) {
+        let _shared = guard.lock.read().unwrap_or_else(|e| e.into_inner());
+        let candidate = Object {
+            key: key.to_owned(),
+            size,
+            root: root.to_owned(),
+        };
+        let found = candidate.path().ok().map(|_| candidate);
+        if found.is_some()
+            && guard.active.load(Ordering::Acquire)
+            && let Ok(mut set) = guard.referenced.lock()
+        {
+            set.insert(key.to_owned());
+        }
+        return found;
+    }
+    let candidate = Object {
+        key: key.to_owned(),
+        size,
+        root: root.to_owned(),
+    };
+    candidate.path().ok().map(|_| candidate)
+}
+
+pub fn sync_dir(root: &Path) -> Result<()> {
+    std::fs::File::open(root)?.sync_all()?;
+    Ok(())
+}
+
+fn publish_inner(
+    temp: tempfile::NamedTempFile,
+    root: &Path,
+    key: String,
+    size: u64,
+    sync_parent_dir: bool,
+) -> Result<(Object, bool)> {
+    let guard = startup_gc_guard();
+    let _shared = guard
+        .active
+        .load(Ordering::Acquire)
+        .then(|| guard.lock.read().unwrap_or_else(|e| e.into_inner()));
+    if guard.active.load(Ordering::Acquire)
+        && let Ok(mut set) = guard.referenced.lock()
+    {
+        set.insert(key.clone());
+    }
+    let candidate = Object {
+        key: key.clone(),
+        size,
+        root: root.to_owned(),
+    };
+    if candidate.path().is_ok() {
+        return Ok((candidate, false));
+    }
     temp.as_file().sync_all()?;
+    let mut inserted = false;
     match temp.persist_noclobber(root.join(&key)) {
         Ok(_) => {
-            std::fs::File::open(root)?.sync_all()?;
+            inserted = true;
+            if sync_parent_dir {
+                sync_dir(root)?;
+            }
         }
         Err(e) if e.error.kind() == std::io::ErrorKind::AlreadyExists => {}
         Err(e) => return Err(e.error.into()),
@@ -120,7 +237,11 @@ fn publish(temp: tempfile::NamedTempFile, root: &Path, key: String, size: u64) -
         root: root.to_owned(),
     };
     object.path()?;
-    Ok(object)
+    Ok((object, inserted))
+}
+
+fn publish(temp: tempfile::NamedTempFile, root: &Path, key: String, size: u64) -> Result<Object> {
+    Ok(publish_inner(temp, root, key, size, true)?.0)
 }
 pub fn prepare(root: &Path) -> Result<PathBuf> {
     use std::os::unix::fs::PermissionsExt;
@@ -146,40 +267,194 @@ pub fn save_json(root: &Path, value: &impl Serialize) -> Result<Object> {
     drop(writer);
     publish(temp, root, key, size)
 }
-pub fn save_bytes(root: &Path, bytes: &[u8]) -> Result<Object> {
+pub fn save_bytes_batched(root: &Path, bytes: &[u8]) -> Result<(Object, bool)> {
+    let key = format!("{:x}", Sha256::digest(bytes));
+    let size = bytes.len() as u64;
+    if let Some(existing) = existing_object(root, &key, size) {
+        return Ok((existing, false));
+    }
     let mut temp = tempfile::NamedTempFile::new_in(root)?;
-    let mut writer = HashedWriter {
-        output: BufWriter::new(temp.as_file_mut()),
-        digest: Sha256::new(),
-        size: 0,
-    };
-    writer.write_all(bytes)?;
-    writer.flush()?;
-    let key = format!("{:x}", writer.digest.clone().finalize());
-    let size = writer.size;
-    drop(writer);
-    publish(temp, root, key, size)
+    temp.as_file_mut().write_all(bytes)?;
+    temp.as_file_mut().flush()?;
+    publish_inner(temp, root, key, size, false)
 }
-pub async fn save_file(root: &Path, mut source: impl AsyncRead + Unpin) -> Result<Object> {
-    let temp = tempfile::NamedTempFile::new_in(root)?;
-    let mut output = tokio::fs::File::from_std(temp.reopen()?);
+
+pub fn save_bytes(root: &Path, bytes: &[u8]) -> Result<Object> {
+    let (object, inserted) = save_bytes_batched(root, bytes)?;
+    if inserted {
+        sync_dir(root)?;
+    }
+    Ok(object)
+}
+
+/// Content-addressed storage for seekable workspace files (`tokio::fs::File`).
+/// Files <= 256 KiB deduplicate in memory in a single read pass. Larger files
+/// hash read-only first and check `existing_object` before touching disk, so
+/// unmodified >256 KiB files never allocate or write a temporary snapshot file.
+pub async fn save_seekable_file_batched(
+    root: &Path,
+    mut source: impl AsyncRead + AsyncSeek + Unpin,
+) -> Result<(Object, bool)> {
+    const INLINE_DEDUP_LIMIT: usize = 256 * 1024;
     let mut digest = Sha256::new();
-    let mut size = 0;
-    let mut chunk = vec![0; 64 * 1024];
+    let mut size = 0u64;
+    let mut chunk = vec![0u8; 64 * 1024];
+    let mut small_buf: Option<Vec<u8>> = Some(Vec::new());
+
     loop {
         let n = source.read(&mut chunk).await?;
         if n == 0 {
             break;
         }
         digest.update(&chunk[..n]);
-        output.write_all(&chunk[..n]).await?;
         size += n as u64;
+        if let Some(buf) = small_buf.as_mut() {
+            if buf.len().saturating_add(n) <= INLINE_DEDUP_LIMIT {
+                buf.extend_from_slice(&chunk[..n]);
+            } else {
+                // Exceeded inline limit: stay strictly read-only until the full
+                // digest is checked against existing_object() so unmodified large
+                // files incur zero tempfile writes on disk.
+                small_buf = None;
+            }
+        }
         tokio::task::yield_now().await;
     }
+
+    let key = format!("{:x}", digest.finalize());
+    let root_owned = root.to_owned();
+    if let Some(buf) = small_buf {
+        return tokio::task::spawn_blocking(move || {
+            if let Some(existing) = existing_object(&root_owned, &key, size) {
+                return Ok((existing, false));
+            }
+            let mut temp = tempfile::NamedTempFile::new_in(&root_owned)?;
+            temp.as_file_mut().write_all(&buf)?;
+            temp.as_file_mut().flush()?;
+            publish_inner(temp, &root_owned, key, size, false)
+        })
+        .await?;
+    }
+
+    let root_check = root_owned.clone();
+    let key_check = key.clone();
+    if let Some(existing) =
+        tokio::task::spawn_blocking(move || existing_object(&root_check, &key_check, size)).await?
+    {
+        return Ok((existing, false));
+    }
+
+    // Genuine cache miss for a >256 KiB file: rewind the already-opened descriptor
+    // (avoiding path re-open TOCTOU) and re-hash the exact bytes copied into the
+    // temporary file so concurrent mutations never publish a mismatched digest.
+    source.seek(std::io::SeekFrom::Start(0)).await?;
+    let root_create = root_owned.clone();
+    let created = tokio::task::spawn_blocking(
+        move || -> Result<(tempfile::NamedTempFile, std::fs::File)> {
+            let temp = tempfile::NamedTempFile::new_in(&root_create)?;
+            let reopened = temp.reopen()?;
+            Ok((temp, reopened))
+        },
+    )
+    .await??;
+    let mut async_file = tokio::fs::File::from_std(created.1);
+    let mut pass2_digest = Sha256::new();
+    let mut pass2_size = 0u64;
+    loop {
+        let n = source.read(&mut chunk).await?;
+        if n == 0 {
+            break;
+        }
+        pass2_digest.update(&chunk[..n]);
+        pass2_size += n as u64;
+        async_file.write_all(&chunk[..n]).await?;
+        tokio::task::yield_now().await;
+    }
+    async_file.flush().await?;
+    drop(async_file);
+    let pass2_key = format!("{:x}", pass2_digest.finalize());
+    let temp = created.0;
+    tokio::task::spawn_blocking(move || {
+        publish_inner(temp, &root_owned, pass2_key, pass2_size, false)
+    })
+    .await?
+}
+
+#[cfg(test)]
+pub async fn save_file_batched(
+    root: &Path,
+    mut source: impl AsyncRead + Unpin,
+) -> Result<(Object, bool)> {
+    const INLINE_DEDUP_LIMIT: usize = 256 * 1024;
+    let mut digest = Sha256::new();
+    let mut size = 0u64;
+    let mut chunk = vec![0u8; 64 * 1024];
+    let mut small_buf: Option<Vec<u8>> = Some(Vec::new());
+    let mut temp_writer: Option<(tempfile::NamedTempFile, tokio::fs::File)> = None;
+
+    loop {
+        let n = source.read(&mut chunk).await?;
+        if n == 0 {
+            break;
+        }
+        digest.update(&chunk[..n]);
+        size += n as u64;
+        if let Some(buf) = small_buf.as_mut() {
+            if buf.len().saturating_add(n) <= INLINE_DEDUP_LIMIT {
+                buf.extend_from_slice(&chunk[..n]);
+            } else {
+                let spilled = small_buf.take().unwrap_or_default();
+                let root_buf = root.to_owned();
+                let created = tokio::task::spawn_blocking(
+                    move || -> Result<(tempfile::NamedTempFile, std::fs::File)> {
+                        let temp = tempfile::NamedTempFile::new_in(&root_buf)?;
+                        let reopened = temp.reopen()?;
+                        Ok((temp, reopened))
+                    },
+                )
+                .await??;
+                let mut async_file = tokio::fs::File::from_std(created.1);
+                if !spilled.is_empty() {
+                    async_file.write_all(&spilled).await?;
+                }
+                async_file.write_all(&chunk[..n]).await?;
+                temp_writer = Some((created.0, async_file));
+            }
+        } else if let Some((_, async_file)) = temp_writer.as_mut() {
+            async_file.write_all(&chunk[..n]).await?;
+        }
+        tokio::task::yield_now().await;
+    }
+
+    let key = format!("{:x}", digest.finalize());
+    let root_owned = root.to_owned();
+    if let Some(buf) = small_buf {
+        return tokio::task::spawn_blocking(move || {
+            if let Some(existing) = existing_object(&root_owned, &key, size) {
+                return Ok((existing, false));
+            }
+            let mut temp = tempfile::NamedTempFile::new_in(&root_owned)?;
+            temp.as_file_mut().write_all(&buf)?;
+            temp.as_file_mut().flush()?;
+            publish_inner(temp, &root_owned, key, size, false)
+        })
+        .await?;
+    }
+
+    let (temp, mut output) = temp_writer.context("临时快照写入器缺失")?;
     output.flush().await?;
-    output.sync_all().await?;
     drop(output);
-    publish(temp, root, format!("{:x}", digest.finalize()), size)
+    tokio::task::spawn_blocking(move || publish_inner(temp, &root_owned, key, size, false)).await?
+}
+
+#[cfg(test)]
+pub async fn save_file(root: &Path, source: impl AsyncRead + Unpin) -> Result<Object> {
+    let (object, inserted) = save_file_batched(root, source).await?;
+    if inserted {
+        let root_owned = root.to_owned();
+        tokio::task::spawn_blocking(move || sync_dir(&root_owned)).await??;
+    }
+    Ok(object)
 }
 #[derive(Clone, Serialize)]
 #[serde(untagged)]
@@ -257,7 +532,7 @@ impl Contents {
             None
         }
     }
-    fn digest(&self) -> String {
+    pub fn digest(&self) -> String {
         match self {
             Self::Legacy(bytes) => format!("{:x}", Sha256::digest(bytes)),
             Self::Object(o) => o.key.clone(),
@@ -297,6 +572,23 @@ impl Contents {
             digest.update(&chunk[..n]);
         }
         Ok(count == self.len() && format!("{:x}", digest.finalize()) == self.digest())
+    }
+    pub fn stream_chunks(&self, mut f: impl FnMut(&[u8]) -> Result<()>) -> Result<()> {
+        match self {
+            Self::Legacy(bytes) => f(bytes),
+            Self::Object(o) => {
+                let mut input = CheckedReader::new(o)?;
+                let mut buf = [0u8; 64 * 1024];
+                loop {
+                    let n = input.read(&mut buf)?;
+                    if n == 0 {
+                        break;
+                    }
+                    f(&buf[..n])?;
+                }
+                input.finish()
+            }
+        }
     }
     pub fn write_to_file(&self, file: &mut std::fs::File) -> Result<()> {
         match self {
@@ -349,5 +641,39 @@ mod tests {
         let mut file = std::fs::OpenOptions::new().write(true).open(path).unwrap();
         file.write_all(b"x").unwrap();
         assert!(object.copy_to(&root.join("copy")).is_err());
+    }
+    #[tokio::test]
+    async fn unmodified_large_file_deduplicates_without_creating_tempfiles() {
+        use std::os::unix::fs::PermissionsExt;
+        let directory = tempfile::tempdir().unwrap();
+        let root = prepare(&directory.path().join("snapshots")).unwrap();
+        let src_path = directory.path().join("large.bin");
+        let payload: Vec<u8> = (0..(512 * 1024)).map(|i| (i % 251) as u8).collect();
+        std::fs::write(&src_path, &payload).unwrap();
+
+        let (first, inserted_first) =
+            save_seekable_file_batched(&root, tokio::fs::File::open(&src_path).await.unwrap())
+                .await
+                .unwrap();
+        assert!(inserted_first);
+        assert_eq!(first.size, payload.len() as u64);
+
+        // Make the snapshot directory read-only so any tempfile creation fails with EACCES.
+        let mut perms = std::fs::metadata(&root).unwrap().permissions();
+        perms.set_mode(0o500);
+        std::fs::set_permissions(&root, perms).unwrap();
+
+        let result =
+            save_seekable_file_batched(&root, tokio::fs::File::open(&src_path).await.unwrap())
+                .await;
+
+        let mut restore = std::fs::metadata(&root).unwrap().permissions();
+        restore.set_mode(0o700);
+        std::fs::set_permissions(&root, restore).unwrap();
+
+        let (second, inserted_second) = result
+            .expect("deduplicating an existing >256 KiB file must not create or write tempfiles");
+        assert!(!inserted_second);
+        assert_eq!(second.key(), first.key());
     }
 }

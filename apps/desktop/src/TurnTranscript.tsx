@@ -106,9 +106,330 @@ function collectTurnTools(items: readonly ActivityItem[]): ToolActivity[] {
   return result;
 }
 
+interface CachedTurnEntry {
+  events: Event[];
+  receiptSig: string;
+  liveTasks: LiveTurnTasks | undefined;
+  persistedSubagentSig: string;
+  noticeBgSig: string;
+  laterGroupInterrupted: boolean;
+  matchedToolIds: string[];
+  matchedBgIds: string[];
+  turn: TranscriptTurn;
+}
+
+const settledTurnCache = new WeakMap<Event, CachedTurnEntry>();
+
+interface TurnBuildContext {
+  receipts: ReturnType<typeof queuedInputReceipts>;
+  liveTasks?: LiveTurnTasks;
+  bgByToolId: Map<string, BackgroundTask>;
+  bgByTaskId: Map<string, BackgroundTask>;
+  subagentByToolId: Map<string, Subagent>;
+  persistedSubagentByToolId: Map<string, SubagentStatus>;
+  noticeBgToolIds: Set<string>;
+  confirmedLive: boolean;
+  unresolvedBackgroundTasks: BackgroundTask[];
+  matchedToolIdsAcrossTurns: Set<string>;
+  matchedBgIdsAcrossTurns: Set<string>;
+  usedSyntheticKeys: Set<number>;
+  isLatestGroup: boolean;
+  laterGroupInterrupted: boolean;
+}
+
+function buildSingleTurn(events: Event[], ctx: TurnBuildContext) {
+  const {
+    receipts,
+    liveTasks,
+    bgByToolId,
+    bgByTaskId,
+    subagentByToolId,
+    persistedSubagentByToolId,
+    noticeBgToolIds,
+    confirmedLive,
+    unresolvedBackgroundTasks,
+    matchedToolIdsAcrossTurns,
+    matchedBgIdsAcrossTurns,
+    usedSyntheticKeys,
+    isLatestGroup,
+    laterGroupInterrupted,
+  } = ctx;
+  let items = activityTranscript(events, receipts).filter(
+    (item) =>
+      !(
+        item.type === "event" &&
+        item.value.kind === "notice" &&
+        (/^模型：/.test(item.value.text) ||
+          /^Provider：.* · 模型：/.test(item.value.text))
+      ),
+  );
+  const first = items[0];
+  const user = first?.type === "user" && !first.handoff ? first : undefined;
+  if (user) items.shift();
+
+  let end: Event | undefined;
+  for (let i = events.length - 1; i >= 0; i--) {
+    if (events[i].event.kind === "state") {
+      end = events[i];
+      break;
+    }
+  }
+  let latestTurnChanges: TurnChanges | undefined;
+  for (const ev of events) {
+    if (ev.event.kind === "turn_changes") {
+      latestTurnChanges = ev.event.changes;
+    }
+  }
+  const turnInterrupted =
+    (end?.event.kind === "state" &&
+      (end.event.status === "unknown" || end.event.status === "stopped")) ||
+    latestTurnChanges?.interrupted === true ||
+    laterGroupInterrupted ||
+    liveTasks?.sessionStatus === "unknown" ||
+    (isLatestGroup && liveTasks?.sessionStatus === "stopped");
+
+  const turnTools = collectTurnTools(items);
+  const latestTurnToolIds = new Set<string>();
+  const latestTurnBgIds = new Set<string>();
+  for (const tool of turnTools) {
+    const receiptTaskId = extractLaunchReceiptTaskId(tool.output);
+    if (tool.id) {
+      latestTurnToolIds.add(tool.id);
+      matchedToolIdsAcrossTurns.add(tool.id);
+    }
+    const bg =
+      (tool.id ? bgByToolId.get(tool.id) : undefined) ??
+      (receiptTaskId ? bgByTaskId.get(receiptTaskId) : undefined);
+    if (bg) {
+      latestTurnBgIds.add(bg.id);
+      matchedBgIdsAcrossTurns.add(bg.id);
+      tool.background = true;
+      if (bg.status === "failed") {
+        tool.status = "failed";
+      } else if (bg.status === "unknown" || bg.status === "stopped") {
+        tool.status = "unconfirmed";
+      } else if (bg.status === "running" || bg.status === "paused") {
+        tool.status =
+          !confirmedLive || turnInterrupted ? "unconfirmed" : "pending";
+      } else if (bg.status === "completed") {
+        tool.status = !confirmedLive ? "unconfirmed" : "completed";
+      }
+      if (bg.summary?.trim() && tool.output === undefined) {
+        tool.output = bg.summary;
+      }
+      continue;
+    }
+    const sub = tool.id ? subagentByToolId.get(tool.id) : undefined;
+    const persistedSubStatus = tool.id
+      ? persistedSubagentByToolId.get(tool.id)
+      : undefined;
+    const subStatus = sub?.status ?? persistedSubStatus;
+    if (subStatus) {
+      if (subStatus === "failed") {
+        tool.status = "failed";
+      } else if (subStatus === "unknown" || subStatus === "stopped") {
+        tool.status = "unconfirmed";
+      } else if (subStatus === "running" || subStatus === "paused") {
+        tool.status =
+          !confirmedLive || turnInterrupted ? "unconfirmed" : "pending";
+      } else if (subStatus === "completed") {
+        tool.status =
+          persistedSubStatus === "completed" || confirmedLive
+            ? "completed"
+            : "unconfirmed";
+      }
+      continue;
+    }
+    if (
+      tool.status === "completed" &&
+      isBackgroundLaunchReceipt(tool, noticeBgToolIds)
+    ) {
+      tool.background = true;
+      // Launch receipts only confirm start, never completion; without an explicit
+      // `completed` record in `backgroundTasks` / `settledBackgroundTasks` or `subagents`,
+      // disappearance from the active list stays `unconfirmed`.
+      tool.status = "unconfirmed";
+    }
+  }
+
+  const completed =
+    end?.event.kind === "state" && end.event.status === "completed";
+  const stopped = end?.event.kind === "state" && end.event.status === "stopped";
+  if (stopped)
+    items = items.filter(
+      (item) =>
+        !(
+          item.type === "event" &&
+          item.value.kind === "state" &&
+          item.value.status === "stopped"
+        ),
+    );
+  const isTool = (item: ActivityItem) =>
+    item.type === "tool" ||
+    item.type === "tools" ||
+    item.type === "tool_images";
+  const duration = end && user ? end.at - events[0].at : null;
+  const durationCompact =
+    duration != null ? formatCompactDuration(duration) : "";
+  const elapsed = stopped
+    ? `已停止${durationCompact && duration! >= 1000 ? ` · ${durationCompact}` : ""}`
+    : duration != null
+      ? formatElapsed(duration)
+      : "执行过程";
+  let turnUsage: TurnUsage | null = null;
+  for (const ev of events) {
+    if (ev.event.kind === "usage" && ev.event.totals) {
+      turnUsage = ev.event.totals;
+    }
+  }
+  const reply = finalReplyItems(items);
+  const lastAssistant = reply.at(-1);
+  const finalIndex = reply.length ? items.indexOf(reply[0]) : -1;
+  // Plain text has no semantic phase. Keep the whole terminal reply, and
+  // retain earlier prose in the explicitly labelled, expandable process.
+  const hasFinal =
+    !!user &&
+    completed &&
+    finalIndex >= 0 &&
+    !items.some(
+      (item) =>
+        item.type === "event" &&
+        (item.value.kind === "approval" || item.value.kind === "question") &&
+        !item.resolved,
+    );
+
+  if (isLatestGroup && !stopped && unresolvedBackgroundTasks.length > 0) {
+    const unmatched = unresolvedBackgroundTasks.filter((bg) =>
+      hasFinal
+        ? !matchedBgIdsAcrossTurns.has(bg.id) &&
+          (!bg.tool_use_id || !matchedToolIdsAcrossTurns.has(bg.tool_use_id))
+        : !latestTurnBgIds.has(bg.id) &&
+          (!bg.tool_use_id || !latestTurnToolIds.has(bg.tool_use_id)),
+    );
+    if (unmatched.length > 0) {
+      const searchLimit = hasFinal ? finalIndex : items.length;
+      let targetIdx = -1;
+      for (let i = searchLimit - 1; i >= 0; i--) {
+        const entry = items[i];
+        if (
+          entry.type === "tools" ||
+          (entry.type === "tool" &&
+            ["pending", "completed", "failed", "unconfirmed"].includes(
+              entry.status,
+            ))
+        ) {
+          targetIdx = i;
+          break;
+        }
+      }
+      if (targetIdx >= 0) {
+        const syntheticTools: ToolActivity[] = unmatched.map((bg) => ({
+          key: stableSyntheticToolKey(bg.id, usedSyntheticKeys),
+          id: bg.tool_use_id ?? `bg:${bg.id}`,
+          type: "tool",
+          name: "Bash",
+          background: true,
+          input: {
+            ...(bg.command ? { command: bg.command } : {}),
+            ...(bg.title ? { description: bg.title } : {}),
+            run_in_background: true,
+          },
+          ...(bg.summary?.trim() ? { output: bg.summary } : {}),
+          status:
+            bg.status === "unknown" || !confirmedLive || turnInterrupted
+              ? "unconfirmed"
+              : "pending",
+        }));
+        const existing = items[targetIdx];
+        if (existing.type === "tools") {
+          existing.tools.push(...syntheticTools);
+        } else if (existing.type === "tool") {
+          items.splice(targetIdx, 1, {
+            key: existing.key,
+            type: "tools",
+            tools: [existing, ...syntheticTools],
+          });
+        }
+      }
+    }
+  }
+
+  const segments = activitySegments(items, (item, index) =>
+    stopped
+      ? isTool(item)
+      : hasFinal && index < finalIndex && isProcessActivity(item),
+  );
+  const turnStats = summarizeProcessItems(items, stopped);
+  const authoritativeTurnDiff:
+    | { known: true; diff: { added: number; removed: number } | undefined }
+    | undefined = latestTurnChanges
+    ? latestTurnChanges.undo === "reverted"
+      ? { known: true, diff: undefined }
+      : !latestTurnChanges.interrupted &&
+          !latestTurnChanges.summary.unavailable &&
+          !latestTurnChanges.summary.truncated
+        ? {
+            known: true,
+            diff:
+              latestTurnChanges.summary.added > 0 ||
+              latestTurnChanges.summary.removed > 0
+                ? {
+                    added: latestTurnChanges.summary.added,
+                    removed: latestTurnChanges.summary.removed,
+                  }
+                : undefined,
+          }
+        : undefined
+    : undefined;
+  const confirmedDiff = authoritativeTurnDiff
+    ? authoritativeTurnDiff.diff
+    : turnStats.diff;
+  return {
+    turn: {
+      key: `${events[0].session_id}:${events[0].seq}`,
+      user,
+      status: end?.event.kind === "state" ? end.event.status : undefined,
+      finalKey: hasFinal ? lastAssistant?.key : undefined,
+      finalText: hasFinal
+        ? reply.map((item) => item.text).join("\n\n")
+        : undefined,
+      finalAt: hasFinal ? end?.at : undefined,
+      stopped,
+      elapsed,
+      durationCompact,
+      usage: turnUsage,
+      stepCount: turnStats.stepCount,
+      confirmedDiff,
+      authoritativeTurnDiff,
+      segments,
+      processCount: segments.filter((part) => part.process).length,
+      process: segments
+        .filter((part) => part.process)
+        .flatMap((part) => part.items),
+      visible: segments
+        .filter((part) => !part.process)
+        .flatMap((part) => part.items),
+    },
+    matchedToolIds: [...latestTurnToolIds],
+    matchedBgIds: [...latestTurnBgIds],
+  };
+}
+
+export type TranscriptTurn = ReturnType<typeof buildSingleTurn>["turn"];
+
 /** Fold confirmed outcomes only; stopped turns retain their prose and approvals. */
-export function turnTranscript(events: Event[], liveTasks?: LiveTurnTasks) {
+export function turnTranscript(
+  events: Event[],
+  liveTasks?: LiveTurnTasks,
+): TranscriptTurn[] {
   const receipts = queuedInputReceipts(events);
+  const receiptSig =
+    receipts.size > 0
+      ? Array.from(
+          receipts,
+          ([key, receipt]) => `${key}\0${receipt.seq}\0${receipt.text}`,
+        ).join("\0")
+      : "";
   const groups: Event[][] = [];
   for (const event of events) {
     if (event.event.kind === "user" || !groups.length) groups.push([]);
@@ -175,282 +496,102 @@ export function turnTranscript(events: Event[], liveTasks?: LiveTurnTasks) {
   const matchedBgIdsAcrossTurns = new Set<string>();
   const usedSyntheticKeys = new Set<number>();
 
-  return groups.map((events, groupIndex) => {
+  let persistedSubagentSig = "";
+  if (persistedSubagentByToolId.size > 0) {
+    const parts: string[] = [];
+    for (const [toolId, status] of persistedSubagentByToolId) {
+      parts.push(`${toolId}\0${status}`);
+    }
+    persistedSubagentSig = parts.join("\0");
+  }
+  const noticeBgSig =
+    noticeBgToolIds.size > 0 ? Array.from(noticeBgToolIds).join("\0") : "";
+
+  // Precompute whether any later group has an interrupt/unknown state in O(N).
+  const hasLaterInterrupted = new Array<boolean>(groups.length).fill(false);
+  let suffixInterrupted = false;
+  for (let g = groups.length - 1; g >= 0; g--) {
+    hasLaterInterrupted[g] = suffixInterrupted;
+    if (
+      groups[g].some(
+        (e) =>
+          (e.event.kind === "state" &&
+            (e.event.status === "unknown" || e.event.status === "stopped")) ||
+          (e.event.kind === "turn_changes" && e.event.changes.interrupted),
+      )
+    ) {
+      suffixInterrupted = true;
+    }
+  }
+
+  return groups.map((group, groupIndex) => {
     const isLatestGroup = groupIndex === groups.length - 1;
-    let items = activityTranscript(events, receipts).filter(
-      (item) =>
-        !(
-          item.type === "event" &&
-          item.value.kind === "notice" &&
-          (/^模型：/.test(item.value.text) ||
-            /^Provider：.* · 模型：/.test(item.value.text))
-        ),
-    );
-    const first = items[0];
-    const user = first?.type === "user" && !first.handoff ? first : undefined;
-    if (user) items.shift();
-
-    let end: Event | undefined;
-    for (let i = events.length - 1; i >= 0; i--) {
-      if (events[i].event.kind === "state") {
-        end = events[i];
-        break;
-      }
-    }
-    let latestTurnChanges: TurnChanges | undefined;
-    for (const ev of events) {
-      if (ev.event.kind === "turn_changes") {
-        latestTurnChanges = ev.event.changes;
-      }
-    }
-    let laterGroupInterrupted = false;
-    for (let g = groupIndex + 1; g < groups.length; g++) {
+    const isHistorical = !isLatestGroup;
+    const laterGroupInterrupted = hasLaterInterrupted[groupIndex];
+    const anchor = group[0];
+    if (isHistorical && anchor) {
+      const cached = settledTurnCache.get(anchor);
       if (
-        groups[g].some(
-          (e) =>
-            (e.event.kind === "state" &&
-              (e.event.status === "unknown" || e.event.status === "stopped")) ||
-            (e.event.kind === "turn_changes" && e.event.changes.interrupted),
-        )
+        cached &&
+        cached.events.length === group.length &&
+        cached.receiptSig === receiptSig &&
+        cached.liveTasks === liveTasks &&
+        cached.persistedSubagentSig === persistedSubagentSig &&
+        cached.noticeBgSig === noticeBgSig &&
+        cached.laterGroupInterrupted === laterGroupInterrupted &&
+        cached.events.every((event, index) => event === group[index])
       ) {
-        laterGroupInterrupted = true;
-        break;
+        for (const id of cached.matchedToolIds) {
+          matchedToolIdsAcrossTurns.add(id);
+        }
+        for (const id of cached.matchedBgIds) {
+          matchedBgIdsAcrossTurns.add(id);
+        }
+        return cached.turn;
       }
     }
-    const turnInterrupted =
-      (end?.event.kind === "state" &&
-        (end.event.status === "unknown" || end.event.status === "stopped")) ||
-      latestTurnChanges?.interrupted === true ||
-      laterGroupInterrupted ||
-      liveTasks?.sessionStatus === "unknown" ||
-      (isLatestGroup && liveTasks?.sessionStatus === "stopped");
-
-    const turnTools = collectTurnTools(items);
-    const latestTurnToolIds = new Set<string>();
-    const latestTurnBgIds = new Set<string>();
-    for (const tool of turnTools) {
-      const receiptTaskId = extractLaunchReceiptTaskId(tool.output);
-      if (tool.id) {
-        latestTurnToolIds.add(tool.id);
-        matchedToolIdsAcrossTurns.add(tool.id);
-      }
-      const bg =
-        (tool.id ? bgByToolId.get(tool.id) : undefined) ??
-        (receiptTaskId ? bgByTaskId.get(receiptTaskId) : undefined);
-      if (bg) {
-        latestTurnBgIds.add(bg.id);
-        matchedBgIdsAcrossTurns.add(bg.id);
-        tool.background = true;
-        if (bg.status === "failed") {
-          tool.status = "failed";
-        } else if (bg.status === "unknown" || bg.status === "stopped") {
-          tool.status = "unconfirmed";
-        } else if (bg.status === "running" || bg.status === "paused") {
-          tool.status =
-            !confirmedLive || turnInterrupted ? "unconfirmed" : "pending";
-        } else if (bg.status === "completed") {
-          tool.status = !confirmedLive ? "unconfirmed" : "completed";
-        }
-        if (bg.summary?.trim() && tool.output === undefined) {
-          tool.output = bg.summary;
-        }
-        continue;
-      }
-      const sub = tool.id ? subagentByToolId.get(tool.id) : undefined;
-      const persistedSubStatus = tool.id
-        ? persistedSubagentByToolId.get(tool.id)
-        : undefined;
-      const subStatus = sub?.status ?? persistedSubStatus;
-      if (subStatus) {
-        if (subStatus === "failed") {
-          tool.status = "failed";
-        } else if (subStatus === "unknown" || subStatus === "stopped") {
-          tool.status = "unconfirmed";
-        } else if (subStatus === "running" || subStatus === "paused") {
-          tool.status =
-            !confirmedLive || turnInterrupted ? "unconfirmed" : "pending";
-        } else if (subStatus === "completed") {
-          tool.status =
-            persistedSubStatus === "completed" || confirmedLive
-              ? "completed"
-              : "unconfirmed";
-        }
-        continue;
-      }
-      if (
-        tool.status === "completed" &&
-        isBackgroundLaunchReceipt(tool, noticeBgToolIds)
-      ) {
-        tool.background = true;
-        // Launch receipts only confirm start, never completion; without an explicit
-        // `completed` record in `backgroundTasks` / `settledBackgroundTasks` or `subagents`,
-        // disappearance from the active list stays `unconfirmed`.
-        tool.status = "unconfirmed";
-      }
+    const {
+      turn: built,
+      matchedToolIds,
+      matchedBgIds,
+    } = buildSingleTurn(group, {
+      receipts,
+      liveTasks,
+      bgByToolId,
+      bgByTaskId,
+      subagentByToolId,
+      persistedSubagentByToolId,
+      noticeBgToolIds,
+      confirmedLive,
+      unresolvedBackgroundTasks,
+      matchedToolIdsAcrossTurns,
+      matchedBgIdsAcrossTurns,
+      usedSyntheticKeys,
+      isLatestGroup,
+      laterGroupInterrupted,
+    });
+    if (
+      isHistorical &&
+      anchor &&
+      (built.status === "completed" ||
+        built.status === "stopped" ||
+        built.status === "failed")
+    ) {
+      settledTurnCache.set(anchor, {
+        events: group,
+        receiptSig,
+        liveTasks,
+        persistedSubagentSig,
+        noticeBgSig,
+        laterGroupInterrupted,
+        matchedToolIds,
+        matchedBgIds,
+        turn: built,
+      });
     }
-
-    const completed =
-      end?.event.kind === "state" && end.event.status === "completed";
-    const stopped =
-      end?.event.kind === "state" && end.event.status === "stopped";
-    if (stopped)
-      items = items.filter(
-        (item) =>
-          !(
-            item.type === "event" &&
-            item.value.kind === "state" &&
-            item.value.status === "stopped"
-          ),
-      );
-    const isTool = (item: ActivityItem) =>
-      item.type === "tool" ||
-      item.type === "tools" ||
-      item.type === "tool_images";
-    const duration = end && user ? end.at - events[0].at : null;
-    const durationCompact =
-      duration != null ? formatCompactDuration(duration) : "";
-    const elapsed = stopped
-      ? `已停止${durationCompact && duration! >= 1000 ? ` · ${durationCompact}` : ""}`
-      : duration != null
-        ? formatElapsed(duration)
-        : "执行过程";
-    let turnUsage: TurnUsage | null = null;
-    for (const ev of events) {
-      if (ev.event.kind === "usage" && ev.event.totals) {
-        turnUsage = ev.event.totals;
-      }
-    }
-    const reply = finalReplyItems(items);
-    const lastAssistant = reply.at(-1);
-    const finalIndex = reply.length ? items.indexOf(reply[0]) : -1;
-    // Plain text has no semantic phase. Keep the whole terminal reply, and
-    // retain earlier prose in the explicitly labelled, expandable process.
-    const hasFinal =
-      !!user &&
-      completed &&
-      finalIndex >= 0 &&
-      !items.some(
-        (item) =>
-          item.type === "event" &&
-          (item.value.kind === "approval" || item.value.kind === "question") &&
-          !item.resolved,
-      );
-
-    if (isLatestGroup && !stopped && unresolvedBackgroundTasks.length > 0) {
-      const unmatched = unresolvedBackgroundTasks.filter((bg) =>
-        hasFinal
-          ? !matchedBgIdsAcrossTurns.has(bg.id) &&
-            (!bg.tool_use_id || !matchedToolIdsAcrossTurns.has(bg.tool_use_id))
-          : !latestTurnBgIds.has(bg.id) &&
-            (!bg.tool_use_id || !latestTurnToolIds.has(bg.tool_use_id)),
-      );
-      if (unmatched.length > 0) {
-        const searchLimit = hasFinal ? finalIndex : items.length;
-        let targetIdx = -1;
-        for (let i = searchLimit - 1; i >= 0; i--) {
-          const entry = items[i];
-          if (
-            entry.type === "tools" ||
-            (entry.type === "tool" &&
-              ["pending", "completed", "failed", "unconfirmed"].includes(
-                entry.status,
-              ))
-          ) {
-            targetIdx = i;
-            break;
-          }
-        }
-        if (targetIdx >= 0) {
-          const syntheticTools: ToolActivity[] = unmatched.map((bg) => ({
-            key: stableSyntheticToolKey(bg.id, usedSyntheticKeys),
-            id: bg.tool_use_id ?? `bg:${bg.id}`,
-            type: "tool",
-            name: "Bash",
-            background: true,
-            input: {
-              ...(bg.command ? { command: bg.command } : {}),
-              ...(bg.title ? { description: bg.title } : {}),
-              run_in_background: true,
-            },
-            ...(bg.summary?.trim() ? { output: bg.summary } : {}),
-            status:
-              bg.status === "unknown" || !confirmedLive || turnInterrupted
-                ? "unconfirmed"
-                : "pending",
-          }));
-          const existing = items[targetIdx];
-          if (existing.type === "tools") {
-            existing.tools.push(...syntheticTools);
-          } else if (existing.type === "tool") {
-            items.splice(targetIdx, 1, {
-              key: existing.key,
-              type: "tools",
-              tools: [existing, ...syntheticTools],
-            });
-          }
-        }
-      }
-    }
-
-    const segments = activitySegments(items, (item, index) =>
-      stopped
-        ? isTool(item)
-        : hasFinal && index < finalIndex && isProcessActivity(item),
-    );
-    const turnStats = summarizeProcessItems(items, stopped);
-    const authoritativeTurnDiff:
-      | { known: true; diff: { added: number; removed: number } | undefined }
-      | undefined = latestTurnChanges
-      ? latestTurnChanges.undo === "reverted"
-        ? { known: true, diff: undefined }
-        : !latestTurnChanges.interrupted &&
-            !latestTurnChanges.summary.unavailable &&
-            !latestTurnChanges.summary.truncated
-          ? {
-              known: true,
-              diff:
-                latestTurnChanges.summary.added > 0 ||
-                latestTurnChanges.summary.removed > 0
-                  ? {
-                      added: latestTurnChanges.summary.added,
-                      removed: latestTurnChanges.summary.removed,
-                    }
-                  : undefined,
-            }
-          : undefined
-      : undefined;
-    const confirmedDiff = authoritativeTurnDiff
-      ? authoritativeTurnDiff.diff
-      : turnStats.diff;
-    return {
-      key: `${events[0].session_id}:${events[0].seq}`,
-      user,
-      status: end?.event.kind === "state" ? end.event.status : undefined,
-      finalKey: hasFinal ? lastAssistant?.key : undefined,
-      finalText: hasFinal
-        ? reply.map((item) => item.text).join("\n\n")
-        : undefined,
-      finalAt: hasFinal ? end?.at : undefined,
-      stopped,
-      elapsed,
-      durationCompact,
-      usage: turnUsage,
-      stepCount: turnStats.stepCount,
-      confirmedDiff,
-      authoritativeTurnDiff,
-      segments,
-      processCount: segments.filter((part) => part.process).length,
-      process: segments
-        .filter((part) => part.process)
-        .flatMap((part) => part.items),
-      visible: segments
-        .filter((part) => !part.process)
-        .flatMap((part) => part.items),
-    };
+    return built;
   });
 }
-
-export type TranscriptTurn = ReturnType<typeof turnTranscript>[number];
 
 export interface TurnRenderContext {
   turn: TranscriptTurn;

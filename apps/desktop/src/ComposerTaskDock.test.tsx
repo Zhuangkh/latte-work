@@ -328,4 +328,64 @@ describe("ComposerTaskDock", () => {
         .getAttribute("aria-expanded"),
     ).toBe("false");
   });
+
+  it("ticks running task durations inside leaf rows without re-rendering the host component every second", () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date(203_000));
+    const activeState: SubagentsState = {
+      tasks: [],
+      backgroundTasks: [
+        makeBackgroundTask({
+          id: "bg-timer",
+          status: "running",
+          started_at: 100_000,
+        }),
+      ],
+      loading: false,
+      error: "",
+      truncated: false,
+    };
+
+    let hostRenders = 0;
+    function CountingHost({ hidden = false }: { hidden?: boolean }) {
+      hostRenders += 1;
+      const dock = useComposerTaskDock("local:s-timer", activeState, hidden);
+      return (
+        <div className="composer-context">
+          <ComposerTaskTriggers dock={dock} />
+          <ComposerTaskDrawer dock={dock} />
+        </div>
+      );
+    }
+
+    const view = render(<CountingHost />);
+    fireEvent.click(screen.getByRole("button", { name: /后台任务/ }));
+    expect(screen.getByText("1m43s")).toBeTruthy();
+
+    const rendersAfterOpen = hostRenders;
+    act(() => {
+      vi.advanceTimersByTime(3_000);
+    });
+    expect(screen.getByText("1m46s")).toBeTruthy();
+    expect(hostRenders).toBe(rendersAfterOpen);
+
+    // Pausing when hidden stops ticking leaf duration rows as well.
+    view.rerender(<CountingHost hidden />);
+    const rendersWhenHidden = hostRenders;
+    act(() => {
+      vi.advanceTimersByTime(5_000);
+    });
+    expect(screen.getByText("1m46s")).toBeTruthy();
+    expect(hostRenders).toBe(rendersWhenHidden);
+
+    // Returning from hidden immediately catches up without triggering extra host ticks.
+    view.rerender(<CountingHost hidden={false} />);
+    expect(screen.getByText("1m51s")).toBeTruthy();
+    const rendersAfterResume = hostRenders;
+    act(() => {
+      vi.advanceTimersByTime(2_000);
+    });
+    expect(screen.getByText("1m53s")).toBeTruthy();
+    expect(hostRenders).toBe(rendersAfterResume);
+  });
 });

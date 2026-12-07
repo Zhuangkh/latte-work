@@ -123,7 +123,10 @@ impl Drop for Guard {
                 }
             }
             // A poisoned registry fails future reservations/rejections closed.
-            Err(_) => eprintln!("消息准入状态锁异常，无法释放核对记录"),
+            Err(_) => tracing::error!(
+                target: "latte_work_server::admission",
+                "admission registry mutex poisoned while releasing guard"
+            ),
         }
     }
 }

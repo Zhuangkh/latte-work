@@ -764,9 +764,10 @@ pub fn platform_instructions(directory: &Path) -> String {
     let prefs = match Skills::new(directory).and_then(|manager| manager.preferences()) {
         Ok(prefs) => prefs,
         Err(error) => {
-            eprintln!(
-                "Continue：平台技能注入已跳过，请核对 {}：{error}",
-                directory.join("skills.json").display()
+            tracing::warn!(
+                target: "latte_work_server::skills",
+                path = %directory.join("skills.json").display(),
+                "platform skill injection skipped: {error:#}"
             );
             return String::new();
         }

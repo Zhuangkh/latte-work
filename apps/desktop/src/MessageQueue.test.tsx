@@ -865,7 +865,7 @@ it("never claims an ambiguous dispatch timeout was unsent and clears once conver
   await waitFor(() =>
     expect(screen.queryByRole("region", { name: "待发送消息" })).toBeNull(),
   );
-  fireEvent.click(screen.getByRole("button", { name: "状态提示" }));
+  fireEvent.click(await screen.findByRole("button", { name: "状态提示" }));
   expect(screen.queryByText(/队列操作结果待确认/)).toBeNull();
 });
 
@@ -949,7 +949,7 @@ it.each([false, true])(
       />,
     );
     await waitFor(() => expect(screen.queryByRole("alert")).toBeNull());
-    fireEvent.click(screen.getByRole("button", { name: "状态提示" }));
+    fireEvent.click(await screen.findByRole("button", { name: "状态提示" }));
     expect(screen.queryByText(/队列操作结果待确认/)).toBeNull();
   },
 );
@@ -1062,7 +1062,7 @@ it.each([
       />,
     );
     await waitFor(() => expect(screen.queryByRole("alert")).toBeNull());
-    fireEvent.click(screen.getByRole("button", { name: "状态提示" }));
+    fireEvent.click(await screen.findByRole("button", { name: "状态提示" }));
     expect(screen.queryByText(/队列操作结果待确认/)).toBeNull();
   },
 );

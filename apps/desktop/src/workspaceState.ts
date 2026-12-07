@@ -98,9 +98,78 @@ export function clampWorkspaceWidth(
   );
 }
 const prefix = "latte-work.conversation-workspace.v1:";
+const DRAFT_KEY_PREFIX = "draft:";
+const DEFAULT_WORKSPACE_WIDTH = 350;
+const MAX_CACHED_WORKSPACES = 128;
+const DEFAULT_WORKSPACE_STATE: WorkspaceState = Object.freeze({
+  tabs: Object.freeze([]) as unknown as WorkspaceTab[],
+  current: "",
+  visible: false,
+  expanded: false,
+  conversationActive: false,
+  width: DEFAULT_WORKSPACE_WIDTH,
+});
 const cache = new Map<string, WorkspaceState>();
+const subscribedKeys = new Map<string, number>();
 const listeners = new Set<() => void>();
 let nextMarkdownPreviewRequest = 0;
+
+function isDefaultWorkspace(state: WorkspaceState): boolean {
+  return (
+    state.tabs.length === 0 &&
+    state.current === "" &&
+    !state.visible &&
+    !state.expanded &&
+    !state.conversationActive &&
+    state.width === DEFAULT_WORKSPACE_WIDTH
+  );
+}
+
+function hasLegacyWorkspaceKey(key: string): boolean {
+  if (key.startsWith(DRAFT_KEY_PREFIX)) return false;
+  try {
+    for (let i = 0; i < localStorage.length; i++) {
+      const oldKey = localStorage.key(i);
+      if (!oldKey?.startsWith(prefix + "[")) continue;
+      try {
+        const scope = JSON.parse(oldKey.slice(prefix.length));
+        if (Array.isArray(scope) && scope.length === 3 && scope[2] === key) {
+          return true;
+        }
+      } catch {
+        /* Ignore unrelated or invalid legacy entries. */
+      }
+    }
+  } catch {
+    return false;
+  }
+  return false;
+}
+
+function setCachedWorkspace(key: string, state: WorkspaceState) {
+  if (isDefaultWorkspace(state)) {
+    cache.delete(key);
+    return;
+  }
+  cache.delete(key);
+  cache.set(key, state);
+  if (cache.size <= MAX_CACHED_WORKSPACES) return;
+  for (const oldest of Array.from(cache.keys())) {
+    if (cache.size <= MAX_CACHED_WORKSPACES) break;
+    if (oldest === key || (subscribedKeys.get(oldest) ?? 0) > 0) continue;
+    try {
+      if (localStorage.getItem(prefix + oldest) !== null) {
+        cache.delete(oldest);
+      }
+    } catch {
+      break;
+    }
+  }
+}
+
+export function workspaceCacheSizeForTests(): number {
+  return cache.size;
+}
 
 function serializeWorkspace(state: WorkspaceState) {
   return JSON.stringify({
@@ -118,19 +187,17 @@ export function workspaceKey(conversation: string) {
 }
 export function readWorkspace(key: string): WorkspaceState {
   const cached = cache.get(key);
-  if (cached) return cached;
-  let state: WorkspaceState = {
-    tabs: [],
-    current: "",
-    visible: false,
-    expanded: false,
-    conversationActive: false,
-    width: 350,
-  };
+  if (cached) {
+    cache.delete(key);
+    cache.set(key, cached);
+    return cached;
+  }
+  let state: WorkspaceState = DEFAULT_WORKSPACE_STATE;
   try {
     let serialized = localStorage.getItem(prefix + key);
     // Preserve preview state written by the earlier host/project-scoped build.
-    if (serialized === null) {
+    // Ephemeral draft workspaces never exist under legacy keys, so skip the scan.
+    if (serialized === null && !key.startsWith(DRAFT_KEY_PREFIX)) {
       for (let i = 0; i < localStorage.length; i++) {
         const oldKey = localStorage.key(i);
         if (!oldKey?.startsWith(prefix + "[")) continue;
@@ -147,7 +214,8 @@ export function readWorkspace(key: string): WorkspaceState {
         }
       }
     }
-    const saved = JSON.parse(serialized ?? "null");
+    if (serialized === null) return DEFAULT_WORKSPACE_STATE;
+    const saved = JSON.parse(serialized);
     if (saved && Array.isArray(saved.tabs)) {
       const ids = new Set<string>();
       let tabs: WorkspaceTab[] = saved.tabs.filter((tab: WorkspaceTab) => {
@@ -261,7 +329,8 @@ export function readWorkspace(key: string): WorkspaceState {
   } catch {
     /* Invalid or unavailable storage falls back to a new empty sidebar. */
   }
-  cache.set(key, state);
+  if (isDefaultWorkspace(state)) return DEFAULT_WORKSPACE_STATE;
+  setCachedWorkspace(key, state);
   return state;
 }
 export function updateWorkspace(
@@ -284,24 +353,91 @@ export function updateWorkspace(
   } else if (next.expanded && !next.tabs.length) {
     next.conversationActive = true;
   }
-  cache.set(key, next);
-  try {
-    localStorage.setItem(prefix + key, serializeWorkspace(next));
-  } catch {
-    /* Keep in-memory state if storage is unavailable. */
+  const nextIsDefault = isDefaultWorkspace(next);
+  if (nextIsDefault && isDefaultWorkspace(previous)) {
+    return;
+  }
+  if (nextIsDefault) {
+    cache.delete(key);
+    try {
+      if (hasLegacyWorkspaceKey(key)) {
+        localStorage.setItem(prefix + key, serializeWorkspace(next));
+      } else {
+        localStorage.removeItem(prefix + key);
+      }
+    } catch {
+      /* Keep in-memory state if storage is unavailable. */
+    }
+  } else {
+    setCachedWorkspace(key, next);
+    try {
+      localStorage.setItem(prefix + key, serializeWorkspace(next));
+    } catch {
+      /* Keep in-memory state if storage is unavailable. */
+    }
   }
   listeners.forEach((listener) => listener());
 }
+export function removeWorkspace(key: string) {
+  const existedInCache = cache.delete(key);
+  let existedInStorage = false;
+  try {
+    existedInStorage = localStorage.getItem(prefix + key) !== null;
+    if (existedInStorage) localStorage.removeItem(prefix + key);
+  } catch {
+    /* Ignore unavailable storage. */
+  }
+  if (existedInCache || existedInStorage) {
+    listeners.forEach((listener) => listener());
+  }
+}
+export function pruneDraftWorkspaces(keepKey?: string) {
+  let changed = false;
+  for (const key of Array.from(cache.keys())) {
+    if (key.startsWith(DRAFT_KEY_PREFIX) && key !== keepKey) {
+      cache.delete(key);
+      changed = true;
+    }
+  }
+  try {
+    const draftStoragePrefix = prefix + DRAFT_KEY_PREFIX;
+    const toRemove: string[] = [];
+    for (let i = 0; i < localStorage.length; i++) {
+      const storageKey = localStorage.key(i);
+      if (
+        storageKey?.startsWith(draftStoragePrefix) &&
+        storageKey !== (keepKey ? prefix + keepKey : "")
+      ) {
+        toRemove.push(storageKey);
+      }
+    }
+    for (const storageKey of toRemove) {
+      localStorage.removeItem(storageKey);
+      changed = true;
+    }
+  } catch {
+    /* Ignore unavailable storage. */
+  }
+  if (changed) listeners.forEach((listener) => listener());
+}
 export function copyWorkspace(from: string, to: string) {
   // The first submitted message turns a draft into a persisted conversation.
-  updateWorkspace(to, readWorkspace(from));
+  const source = readWorkspace(from);
+  if (isDefaultWorkspace(source) && isDefaultWorkspace(readWorkspace(to))) {
+    return;
+  }
+  updateWorkspace(to, source);
 }
 export function useWorkspaceState(key: string) {
   const state = useSyncExternalStore(
     (callback) => {
+      subscribedKeys.set(key, (subscribedKeys.get(key) ?? 0) + 1);
       listeners.add(callback);
       return () => {
         listeners.delete(callback);
+        const remaining = (subscribedKeys.get(key) ?? 1) - 1;
+        if (remaining > 0) subscribedKeys.set(key, remaining);
+        else subscribedKeys.delete(key);
       };
     },
     () => readWorkspace(key),
@@ -737,11 +873,24 @@ export function syncProjectInWorkspaces(
     } else if (next.expanded && !next.tabs.length) {
       next.conversationActive = true;
     }
-    cache.set(key, next);
-    try {
-      localStorage.setItem(prefix + key, serializeWorkspace(next));
-    } catch {
-      /* Keep synchronized in-memory state when storage is unavailable. */
+    if (isDefaultWorkspace(next)) {
+      cache.delete(key);
+      try {
+        if (hasLegacyWorkspaceKey(key)) {
+          localStorage.setItem(prefix + key, serializeWorkspace(next));
+        } else {
+          localStorage.removeItem(prefix + key);
+        }
+      } catch {
+        /* Keep synchronized in-memory state when storage is unavailable. */
+      }
+    } else {
+      setCachedWorkspace(key, next);
+      try {
+        localStorage.setItem(prefix + key, serializeWorkspace(next));
+      } catch {
+        /* Keep synchronized in-memory state when storage is unavailable. */
+      }
     }
     changed = true;
   }

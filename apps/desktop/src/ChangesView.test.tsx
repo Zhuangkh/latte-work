@@ -1439,3 +1439,103 @@ it("keeps the selected nested repository when .git/HEAD is temporarily unreadabl
   ).toBeTruthy();
   expect(getSelectedGitRepository("local", project)).toBe("nested-sub");
 });
+
+it("never lets live task diffs pollute cached frozen historical turn diffs", async () => {
+  const sharedKey = "snap:old-sha:turn1-sha";
+  mocks.request.mockImplementation(async (_host: string, req: Request) => {
+    if (req.method === "git_info") return info;
+    if (req.method === "git_repositories")
+      return { kind: "git_repositories", repositories: [], truncated: false };
+    if (req.method === "change_summary") {
+      return {
+        kind: "change_summary",
+        summary: {
+          entries: [
+            {
+              path: "app.ts",
+              status: "M",
+              added: 1,
+              removed: 1,
+              diff_key: sharedKey,
+            },
+          ],
+          added: 1,
+          removed: 1,
+          binary_files: 0,
+          truncated: false,
+          baseline_at: 1,
+          unavailable: null,
+        },
+      };
+    }
+    if (req.method === "task_change_diff") {
+      return {
+        kind: "content",
+        text: "--- a/app.ts\n+++ b/app.ts\n@@ -1 +1 @@\n-v1\n+v3-later-live-edit\n",
+        truncated: false,
+      };
+    }
+    if (req.method === "turn_change_summary") {
+      return {
+        kind: "turn_changes",
+        changes: {
+          request_id: "turn-1",
+          captured_at: 2,
+          summary: {
+            entries: [
+              {
+                path: "app.ts",
+                status: "M",
+                added: 1,
+                removed: 1,
+                diff_key: sharedKey,
+              },
+            ],
+            added: 1,
+            removed: 1,
+            binary_files: 0,
+            truncated: false,
+            baseline_at: 1,
+            unavailable: null,
+          },
+          undoable: true,
+          undo_reason: null,
+          undone_at: null,
+        },
+      };
+    }
+    if (req.method === "turn_change_diff") {
+      return {
+        kind: "content",
+        text: "--- a/app.ts\n+++ b/app.ts\n@@ -1 +1 @@\n-v1\n+v2-historical-turn\n",
+        truncated: false,
+      };
+    }
+    throw new Error(`unexpected ${req.method}`);
+  });
+
+  const view = render(
+    <ChangesView
+      hostId="local"
+      project={project}
+      sessionId="s-cache"
+      initialScope="task"
+      active
+    />,
+  );
+  await screen.findByText("+v3-later-live-edit");
+  view.unmount();
+
+  render(
+    <ChangesView
+      hostId="local"
+      project={project}
+      sessionId="s-cache"
+      initialScope="turn"
+      requestId="turn-1"
+      active
+    />,
+  );
+  await screen.findByText("+v2-historical-turn");
+  expect(screen.queryByText("+v3-later-live-edit")).toBeNull();
+});

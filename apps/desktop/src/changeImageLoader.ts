@@ -1,4 +1,5 @@
 import { request } from "./api";
+import { decodeWireBytes } from "./binary";
 import type { ChangePreviewTarget } from "./protocol";
 export interface ChangeImage {
   bytes: Uint8Array;
@@ -40,32 +41,35 @@ export async function loadChangeImage(
       if (offset) throw new Error("此图片版本在读取期间消失，请刷新");
       return null;
     }
+    let chunkBytes: Uint8Array;
+    try {
+      chunkBytes = decodeWireBytes(chunk.data, chunk.data_base64);
+    } catch {
+      throw new Error("图片版本已改变或内容无效，请刷新");
+    }
     if (
       !Number.isSafeInteger(chunk.size) ||
       chunk.size <= 0 ||
       chunk.size > 16 * 1024 * 1024 ||
-      chunk.data.length > 65536 ||
-      chunk.next !== offset + chunk.data.length ||
+      chunkBytes.length > 65536 ||
+      chunk.next !== offset + chunkBytes.length ||
       chunk.next > chunk.size ||
       chunk.has_more !== chunk.next < chunk.size ||
-      (chunk.has_more && !chunk.data.length) ||
+      (chunk.has_more && !chunkBytes.length) ||
       !/^(image\/(png|jpeg|gif|webp))$/.test(chunk.mime_type) ||
       !chunk.version ||
       (offset &&
         (size !== chunk.size ||
           version !== chunk.version ||
           mime !== chunk.mime_type ||
-          hash !== chunk.sha256)) ||
-      chunk.data.some(
-        (byte) => !Number.isInteger(byte) || byte < 0 || byte > 255,
-      )
+          hash !== chunk.sha256))
     )
       throw new Error("图片版本已改变或内容无效，请刷新");
     size = chunk.size;
     version = chunk.version;
     mime = chunk.mime_type;
     hash = chunk.sha256;
-    chunks.push(new Uint8Array(chunk.data));
+    chunks.push(chunkBytes);
     offset = chunk.next;
     if (!chunk.has_more) {
       const bytes = new Uint8Array(offset);

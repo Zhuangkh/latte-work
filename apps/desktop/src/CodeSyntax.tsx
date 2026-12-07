@@ -5,7 +5,9 @@ const keywords = new Set(
     " ",
   ),
 );
-/** Render escaped lexical tokens; unfamiliar file types remain plain text. */
+const MAX_SYNTAX_HIGHLIGHT_CHARS = 128 * 1024;
+
+/** Render escaped lexical tokens; unfamiliar file types and huge tails remain plain text. */
 export const CodeSyntax = memo(function CodeSyntax({
   text,
   path,
@@ -15,11 +17,20 @@ export const CodeSyntax = memo(function CodeSyntax({
 }) {
   if (
     !path ||
+    !text ||
     !/\.(rs|[cm]?[jt]sx?|py|json|css|sh|bash|zsh|ya?ml|toml)$/.test(path)
   )
     return <>{text}</>;
+  let head = text;
+  let plainTail = "";
+  if (text.length > MAX_SYNTAX_HIGHLIGHT_CHARS) {
+    const splitAt = text.lastIndexOf("\n", MAX_SYNTAX_HIGHLIGHT_CHARS);
+    const cut = splitAt > 0 ? splitAt + 1 : MAX_SYNTAX_HIGHLIGHT_CHARS;
+    head = text.slice(0, cut);
+    plainTail = text.slice(cut);
+  }
   const hashComments = /\.(py|sh|bash|zsh|ya?ml|toml)$/.test(path);
-  const tokens = text.split(
+  const tokens = head.split(
     /(\/\/[^\n]*|#[^\n]*|\/\*[\s\S]*?\*\/|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|`(?:\\.|[^`\\])*`|\b\d+(?:\.\d+)?\b|\b[A-Za-z_][A-Za-z_0-9]*\b)/g,
   );
   return (
@@ -45,6 +56,7 @@ export const CodeSyntax = memo(function CodeSyntax({
           token
         );
       })}
+      {plainTail}
     </>
   );
 });

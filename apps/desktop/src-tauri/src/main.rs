@@ -34,12 +34,14 @@ struct Connections {
     clients: Mutex<HashMap<String, Arc<Mutex<Client>>>>,
     host_targets: Mutex<HashMap<String, Host>>,
     request_channels: Mutex<HashMap<String, Arc<request_channels::Channels<Client>>>>,
+    event_tasks: Mutex<HashMap<String, tauri::async_runtime::JoinHandle<()>>>,
     cleanup_admission: Mutex<()>,
     owner: std::sync::OnceLock<String>,
     server_ids: Mutex<HashMap<String, String>>,
     owned_instances: Mutex<HashMap<(String, latte_work_protocol::lifecycle::Resource), String>>,
     passwords: Mutex<HashMap<String, CachedPassword>>,
     turns: Mutex<HashMap<(String, String), String>>,
+    session_agents: Mutex<HashMap<(String, String), String>>,
     terminals: Mutex<HashSet<(String, String)>>,
     admission: RwLock<()>,
     agent_admission: Mutex<()>,
@@ -143,7 +145,18 @@ async fn connect_host(
     if state.quitting.load(Ordering::SeqCst) {
         return Err("正在停止任务并退出，请稍候".into());
     }
-    let client = open_host_client(&app, &state, &host, password.as_deref()).await?;
+    let client = open_host_client(&app, &state, &host, password.as_deref())
+        .await
+        .inspect_err(|err| {
+            if err != "SSH_PASSWORD_REQUIRED" {
+                tracing::error!(
+                    target: "latte_work_desktop::connect",
+                    host_id = %host.id,
+                    ssh = ?host.ssh,
+                    "failed to open host client: {err}"
+                );
+            }
+        })?;
     let mut client = client;
     state
         .host_targets
@@ -156,29 +169,41 @@ async fn connect_host(
         Vec::new()
     };
     let server_id = client.server_id().to_owned();
-    state
+    let prev_server_id = state
         .server_ids
         .lock()
         .await
         .insert(host.id.clone(), server_id.clone());
-    let response = client
-        .request(Request::Hello {
-            version: latte_work_protocol::VERSION,
-        })
-        .await
-        .map_err(|e| e.to_string())?;
     let host_label = if host.ssh.is_none() && host.name.trim().is_empty() {
         "本机".to_owned()
     } else {
         host.name.clone()
     };
+    if prev_server_id.as_deref() != Some(server_id.as_str()) {
+        state
+            .session_agents
+            .lock()
+            .await
+            .retain(|(hid, _), _| hid != &host.id);
+    }
+    let response = client.hello_response().clone();
     state
         .host_targets
         .lock()
         .await
         .insert(host.id.clone(), host.clone());
+    let mux_template = client.try_clone_multiplexed();
+    let events_rx = client.subscribe_events();
     let client = Arc::new(Mutex::new(client));
-    state.request_channels.lock().await.remove(&host.id);
+    let channels = Arc::new(request_channels::Channels::new_with_mux(
+        client.clone(),
+        mux_template,
+    ));
+    state
+        .request_channels
+        .lock()
+        .await
+        .insert(host.id.clone(), channels);
     state
         .clients
         .lock()
@@ -193,6 +218,19 @@ async fn connect_host(
             peer_handler_for_host(app.clone(), host.id.clone()),
         )
         .await;
+    if let Some(rx) = events_rx {
+        spawn_host_event_bridge(
+            app.clone(),
+            &state,
+            host.id.clone(),
+            server_id.clone(),
+            client.clone(),
+            rx,
+        )
+        .await;
+    } else if let Some(prev) = state.event_tasks.lock().await.remove(&host.id) {
+        prev.abort();
+    }
     if host.ssh.is_none() {
         let app = app.clone();
         let host = host.clone();
@@ -210,8 +248,16 @@ async fn connect_host(
             .await;
             match result {
                 Ok(Ok(())) => {}
-                Ok(Err(error)) => eprintln!("恢复本机关闭记录失败：{error}"),
-                Err(_) => eprintln!("恢复本机关闭记录超时，待下次连接处理"),
+                Ok(Err(error)) => tracing::error!(
+                    target: "latte_work_desktop::recovery",
+                    host_id = %host.id,
+                    "failed recovering local close journal: {error}"
+                ),
+                Err(_) => tracing::warn!(
+                    target: "latte_work_desktop::recovery",
+                    host_id = %host.id,
+                    "local close journal recovery timed out after 6s; deferred to next connect"
+                ),
             }
         });
     }
@@ -247,7 +293,7 @@ async fn connect_host(
             return;
         }
         let client = match control {
-            Ok(client) => client,
+            Ok(resolved) => resolved.client,
             Err(_) => return,
         };
         for key in sessions {
@@ -288,23 +334,32 @@ async fn connect_host(
                 break;
             }
             let target = host.id.clone();
+            let known_agent = state.session_agents.lock().await.get(&key).cloned();
             // Open is idempotent and contains no prompt. A surviving daemon keeps
             // the exact process; a restarted daemon resumes the persisted native ID.
-            let _ = latte_work_client::request_with_app_agent_config(
+            if let Ok((_, Some((sid, agent)))) = latte_work_client::request_with_known_agent_config(
                 &client,
+                known_agent,
                 Request::OpenAgentSession {
                     session_id: key.1,
                     provider: None,
                 },
                 |agent| async {
-                    providers::with_store(app.clone(), move |store| {
+                    providers::with_readonly_store(app.clone(), move |store| {
                         store.launch_for_host(&target, &agent)
                     })
                     .await
                     .map_err(anyhow::Error::msg)
                 },
             )
-            .await;
+            .await
+            {
+                state
+                    .session_agents
+                    .lock()
+                    .await
+                    .insert((host.id.clone(), sid), agent);
+            }
         }
     });
     Ok(response)
@@ -429,24 +484,33 @@ async fn local_client(
     if let Some(client) = existing {
         return Ok(client);
     }
-    let raw = connect_local(app).await?;
-    let server_id = raw.server_id().to_owned();
-    let candidate = Arc::new(Mutex::new(raw));
+    let connected = connect_local(app).await?;
+    let server_id = connected.server_id().to_owned();
+    let mux_template = connected.try_clone_multiplexed();
+    let events_rx = connected.subscribe_events();
+    let candidate = Arc::new(Mutex::new(connected));
     let (client, inserted_new) = {
         let mut clients = state.clients.lock().await;
         if let Some(existing) = clients.get("local").cloned() {
             (existing, false)
         } else {
+            state
+                .server_ids
+                .lock()
+                .await
+                .insert("local".into(), server_id.clone());
+            state.request_channels.lock().await.insert(
+                "local".into(),
+                Arc::new(request_channels::Channels::new_with_mux(
+                    candidate.clone(),
+                    mux_template,
+                )),
+            );
             clients.insert("local".into(), candidate.clone());
             (candidate, true)
         }
     };
     if inserted_new {
-        state
-            .server_ids
-            .lock()
-            .await
-            .insert("local".into(), server_id);
         let _ = client
             .lock()
             .await
@@ -456,6 +520,17 @@ async fn local_client(
                 peer_handler_for_host(app.clone(), "local".into()),
             )
             .await;
+        if let Some(rx) = events_rx {
+            spawn_host_event_bridge(
+                app.clone(),
+                state,
+                "local".into(),
+                server_id,
+                client.clone(),
+                rx,
+            )
+            .await;
+        }
     }
     Ok(client)
 }
@@ -549,7 +624,7 @@ fn peer_handler_for_host(
                         )
                         .await
                         {
-                            Ok(Ok(lane)) => Some(lane),
+                            Ok(Ok(resolved)) => Some(resolved.client),
                             Ok(Err(_)) => None,
                             Err(_) => {
                                 return latte_work_protocol::peer::QueryResult::Error {
@@ -563,6 +638,7 @@ fn peer_handler_for_host(
                         request_client(&app, &state, "local", primary, request_channels::Lane::Peer)
                             .await
                             .ok()
+                            .map(|resolved| resolved.client)
                     }
                     None => None,
                 }
@@ -632,7 +708,7 @@ fn peer_handler_for_host(
                             )
                             .await
                             {
-                                Ok(Ok(lane)) => Some(lane),
+                                Ok(Ok(resolved)) => Some(resolved.client),
                                 Ok(Err(_)) => None,
                                 Err(_) => {
                                     return latte_work_protocol::peer::QueryResult::Error {
@@ -651,7 +727,8 @@ fn peer_handler_for_host(
                             request_channels::Lane::Peer,
                         )
                         .await
-                        .ok(),
+                        .ok()
+                        .map(|resolved| resolved.client),
                         None => None,
                     }
                 } else {
@@ -685,6 +762,129 @@ fn peer_handler_for_host(
         })
     })
 }
+#[derive(Clone, Serialize)]
+struct HostStreamEventPayload {
+    host_id: String,
+    server_id: String,
+    event: latte_work_protocol::ServerEvent,
+}
+#[derive(Clone, Serialize)]
+struct HostDisconnectedEventPayload {
+    host_id: String,
+    server_id: String,
+    reason: String,
+}
+async fn remember_server_event_agents(
+    state: &Connections,
+    host_id: &str,
+    event: &latte_work_protocol::ServerEvent,
+) {
+    match event {
+        latte_work_protocol::ServerEvent::SessionStates { upserts, .. } => {
+            if upserts.is_empty() {
+                return;
+            }
+            let mut cache = state.session_agents.lock().await;
+            for entry in upserts {
+                cache.insert(
+                    (host_id.to_owned(), entry.session.id.clone()),
+                    entry.session.agent.clone(),
+                );
+            }
+        }
+        latte_work_protocol::ServerEvent::SessionEvents { session, .. } => {
+            state.session_agents.lock().await.insert(
+                (host_id.to_owned(), session.id.clone()),
+                session.agent.clone(),
+            );
+        }
+        latte_work_protocol::ServerEvent::SessionResyncRequired { .. } => {}
+    }
+}
+async fn spawn_host_event_bridge(
+    app: tauri::AppHandle,
+    state: &Connections,
+    host_id: String,
+    server_id: String,
+    primary: Arc<Mutex<Client>>,
+    mut rx: tokio::sync::broadcast::Receiver<latte_work_client::TransportEvent>,
+) {
+    let emit_app = app.clone();
+    let task_host_id = host_id.clone();
+    let task = tauri::async_runtime::spawn(async move {
+        use tokio::sync::broadcast::error::RecvError;
+        let disconnect_reason = loop {
+            match rx.recv().await {
+                Ok(latte_work_client::TransportEvent::Server(event)) => {
+                    let state = emit_app.state::<Connections>();
+                    remember_server_event_agents(&state, &task_host_id, &event).await;
+                    let _ = emit_app.emit_to(
+                        "main",
+                        "latte-work:host-event",
+                        HostStreamEventPayload {
+                            host_id: task_host_id.clone(),
+                            server_id: server_id.clone(),
+                            event,
+                        },
+                    );
+                }
+                Ok(latte_work_client::TransportEvent::Disconnected(reason)) => {
+                    break reason;
+                }
+                Err(RecvError::Lagged(skipped)) => {
+                    tracing::warn!(
+                        target: "latte_work_desktop::events",
+                        host_id = %task_host_id,
+                        skipped = skipped,
+                        "host push event receiver lagged; requesting frontend resync"
+                    );
+                    let _ = emit_app.emit_to(
+                        "main",
+                        "latte-work:host-event",
+                        HostStreamEventPayload {
+                            host_id: task_host_id.clone(),
+                            server_id: server_id.clone(),
+                            event: latte_work_protocol::ServerEvent::SessionResyncRequired {
+                                session_id: String::new(),
+                            },
+                        },
+                    );
+                }
+                Err(RecvError::Closed) => {
+                    break "Host 连接已关闭".to_owned();
+                }
+            }
+        };
+        let state = emit_app.state::<Connections>();
+        let is_current = state
+            .clients
+            .lock()
+            .await
+            .get(&task_host_id)
+            .is_some_and(|current| Arc::ptr_eq(current, &primary));
+        if is_current && !state.quitting.load(Ordering::SeqCst) {
+            tracing::warn!(
+                target: "latte_work_desktop::events",
+                host_id = %task_host_id,
+                server_id = %server_id,
+                reason = %disconnect_reason,
+                "host transport disconnected"
+            );
+            let _ = emit_app.emit_to(
+                "main",
+                "latte-work:host-disconnected",
+                HostDisconnectedEventPayload {
+                    host_id: task_host_id,
+                    server_id,
+                    reason: disconnect_reason,
+                },
+            );
+        }
+    });
+    if let Some(prev) = state.event_tasks.lock().await.insert(host_id, task) {
+        prev.abort();
+    }
+}
 async fn claim_resource(
     state: &Connections,
     host: &str,
@@ -711,6 +911,11 @@ async fn claim_resource(
         .await
         .map_err(|e| format!("{e:#}"))
 }
+struct ResolvedRequestClient {
+    channels: Arc<request_channels::Channels<Client>>,
+    client: Arc<Mutex<Client>>,
+    uses_shared_mux: bool,
+}
 // Extra lanes connect to the existing daemon only. They do not initialize projects,
 // restore sessions or upgrade a local daemon, and survive ordinary navigation.
 async fn request_client(
@@ -719,7 +924,7 @@ async fn request_client(
     host_id: &str,
     primary: Arc<Mutex<Client>>,
     lane: request_channels::Lane,
-) -> Result<Arc<Mutex<Client>>, String> {
+) -> Result<ResolvedRequestClient, String> {
     if !state
         .clients
         .lock()
@@ -737,11 +942,26 @@ async fn request_client(
         {
             hosts.insert(
                 host_id.to_owned(),
-                Arc::new(request_channels::Channels::new(primary.clone())),
+                Arc::new(request_channels::Channels::new_with_mux(
+                    primary.clone(),
+                    None,
+                )),
             );
         }
         hosts.get(host_id).unwrap().clone()
     };
+    if let Some(template) = channels.multiplexed_template() {
+        // Clone a fresh multiplexed handle directly from the immutable template without
+        // acquiring `primary`'s mutex, so long-polls never block Send/Cancel/Read/Metadata.
+        let cloned = template
+            .try_clone_multiplexed()
+            .ok_or_else(|| "HOST_CONNECTION_LOST:连接已失效，请重新连接".to_owned())?;
+        return Ok(ResolvedRequestClient {
+            channels,
+            client: Arc::new(Mutex::new(cloned)),
+            uses_shared_mux: true,
+        });
+    }
     let expected = state.server_ids.lock().await.get(host_id).cloned();
     let client = channels
         .client_checked(
@@ -750,6 +970,14 @@ async fn request_client(
             || async {
                 let client = reconnect_for_cleanup(app, state, host_id).await?;
                 if expected.as_deref() != Some(client.server_id()) {
+                    tracing::warn!(
+                        target: "latte_work_desktop::channels",
+                        host_id = host_id,
+                        lane = lane.as_str(),
+                        expected_server_id = ?expected,
+                        observed_server_id = %client.server_id(),
+                        "host server_id changed while initializing auxiliary lane"
+                    );
                     return Err("HOST_CONNECTION_LOST:后台实例已变化，请重新连接".to_owned());
                 }
                 Ok(client)
@@ -765,15 +993,220 @@ async fn request_client(
     {
         return Err("HOST_CONNECTION_LOST:连接已更新，请重试".into());
     }
-    Ok(client)
+    Ok(ResolvedRequestClient {
+        channels,
+        client,
+        uses_shared_mux: false,
+    })
 }
+fn request_method_name(request: &Request) -> &'static str {
+    match request {
+        Request::Hello { .. } => "hello",
+        Request::Projects => "projects",
+        Request::AddProject { .. } => "add_project",
+        Request::RenameProject { .. } => "rename_project",
+        Request::UpdateProject { .. } => "update_project",
+        Request::RemoveProject { .. } => "remove_project",
+        Request::BrowseDirectories { .. } => "browse_directories",
+        Request::Sessions { .. } => "sessions",
+        Request::PinnedSessions => "pinned_sessions",
+        Request::RecentSessions { .. } => "recent_sessions",
+        Request::SyncSessionStates { .. } => "sync_session_states",
+        Request::SubscribeHost { .. } => "subscribe_host",
+        Request::SetFocusSession { .. } => "set_focus_session",
+        Request::LocalSessionCatalog { .. } => "local_session_catalog",
+        Request::LocalSessionOverview { .. } => "local_session_overview",
+        Request::LocalSessionTurnDetail { .. } => "local_session_turn_detail",
+        Request::LocalSessionSearch { .. } => "local_session_search",
+        Request::LocalSessionSnapshot { .. } => "local_session_snapshot",
+        Request::LocalSessionLiveStatus { .. } => "local_session_live_status",
+        Request::StagePeerSessionSnapshots { .. } => "stage_peer_session_snapshots",
+        Request::DeliverPeerSessionNotice { .. } => "deliver_peer_session_notice",
+        Request::DeliverPeerSessionMessage { .. } => "deliver_peer_session_message",
+        Request::WatchPeerSession { .. } => "watch_peer_session",
+        Request::CreateSession { .. } => "create_session",
+        Request::RenameSession { .. } => "rename_session",
+        Request::PinSession { .. } => "pin_session",
+        Request::MarkSessionUnread { .. } => "mark_session_unread",
+        Request::ArchiveSession { .. } => "archive_session",
+        Request::OpenSideChat { .. } => "open_side_chat",
+        Request::SideChats { .. } => "side_chats",
+        Request::SideChatHistory { .. } => "side_chat_history",
+        Request::ProjectAgentSessions { .. } => "project_agent_sessions",
+        Request::Sources { .. } => "sources",
+        Request::AgentCommands { .. } => "agent_commands",
+        Request::AgentPermissions { .. } => "agent_permissions",
+        Request::Skills { .. } => "skills",
+        Request::SkillDetail { .. } => "skill_detail",
+        Request::SetSkillState { .. } => "set_skill_state",
+        Request::InstallSkill { .. } => "install_skill",
+        Request::ImportSkillFiles { .. } => "import_skill_files",
+        Request::SkillInfo { .. } => "skill_info",
+        Request::Models { .. } => "models",
+        Request::Session { .. } => "session",
+        Request::OpenAgentSession { .. } => "open_agent_session",
+        Request::CloseAgentSession { .. } => "close_agent_session",
+        Request::ConfirmSideWritesEnded { .. } => "confirm_side_writes_ended",
+        Request::ConfirmAgentClosed { .. } => "confirm_agent_closed",
+        Request::Send { .. } => "send",
+        Request::SendQueued { .. } => "send_queued",
+        Request::MessageQueue { .. } => "message_queue",
+        Request::TakeQueuedMessage { .. } => "take_queued_message",
+        Request::DispatchQueuedMessage { .. } => "dispatch_queued_message",
+        Request::ReorderMessageQueue { .. } => "reorder_message_queue",
+        Request::EditQueuedMessage { .. } => "edit_queued_message",
+        Request::CancelQueuedMessage { .. } => "cancel_queued_message",
+        Request::ClearMessageQueue { .. } => "clear_message_queue",
+        Request::ResumeMessageQueue { .. } => "resume_message_queue",
+        Request::Approve { .. } => "approve",
+        Request::AnswerQuestion { .. } => "answer_question",
+        Request::Cancel { .. } => "cancel",
+        Request::Poll { .. } => "poll",
+        Request::PollSync { .. } => "poll_sync",
+        Request::History { .. } => "history",
+        Request::EventContent { .. } => "event_content",
+        Request::Subagents { .. } => "subagents",
+        Request::SubagentHistory { .. } => "subagent_history",
+        Request::SubagentTranscript { .. } => "subagent_transcript",
+        Request::Files { .. } => "files",
+        Request::BeginAttachment { .. } => "begin_attachment",
+        Request::AttachmentChunk { .. } => "attachment_chunk",
+        Request::AttachmentChunkBase64 { .. } => "attachment_chunk_base64",
+        Request::FinishAttachment { .. } => "finish_attachment",
+        Request::AbortAttachment { .. } => "abort_attachment",
+        Request::ResolveReference { .. } => "resolve_reference",
+        Request::ReferenceAccess { .. } => "reference_access",
+        Request::RevokeReferenceAccess { .. } => "revoke_reference_access",
+        Request::ReadFile { .. } => "read_file",
+        Request::Changes { .. } => "changes",
+        Request::ChangeSummary { .. } => "change_summary",
+        Request::LastTurnChanges { .. } => "last_turn_changes",
+        Request::TurnChangeSummary { .. } => "turn_change_summary",
+        Request::TaskChangeDiff { .. } => "task_change_diff",
+        Request::TurnChangeDiff { .. } => "turn_change_diff",
+        Request::PreviewChange { .. } => "preview_change",
+        Request::PreviewSource { .. } => "preview_source",
+        Request::PreviewMessageImage { .. } => "preview_message_image",
+        Request::UndoTurnChanges { .. } => "undo_turn_changes",
+        Request::ChangeDiff { .. } => "change_diff",
+        Request::Diff { .. } => "diff",
+        Request::GitRepositories { .. } => "git_repositories",
+        Request::GitInfo { .. } => "git_info",
+        Request::GitCommits { .. } => "git_commits",
+        Request::GitReview { .. } => "git_review",
+        Request::GitReviewDiff { .. } => "git_review_diff",
+        Request::ComposerPrediction { .. } => "composer_prediction",
+        Request::Terminals { .. } => "terminals",
+        Request::TerminalWorkdir { .. } => "terminal_workdir",
+        Request::CreateTerminal { .. } => "create_terminal",
+        Request::WriteTerminal { .. } => "write_terminal",
+        Request::ResizeTerminal { .. } => "resize_terminal",
+        Request::ReadTerminal { .. } => "read_terminal",
+        Request::CloseTerminal { .. } => "close_terminal",
+        Request::Providers
+        | Request::SaveProvider { .. }
+        | Request::DeleteProvider { .. }
+        | Request::BindAgentProvider { .. }
+        | Request::ProvidersForHost { .. }
+        | Request::BindHostAgentProvider { .. }
+        | Request::ForgetHostProviders { .. }
+        | Request::ExportHostAgentProvider { .. }
+        | Request::SyncAgentProvider { .. }
+        | Request::ModelsForProvider { .. } => "provider",
+    }
+}
+async fn format_rpc_failure(
+    host_id: &str,
+    method: &'static str,
+    lane: request_channels::Lane,
+    resolved: &ResolvedRequestClient,
+    elapsed_ms: u64,
+    error: anyhow::Error,
+) -> String {
+    let detail = format!("{error:#}");
+    let broken = resolved.client.lock().await.is_broken();
+    // On legacy sequential servers, breaking an auxiliary lane (Metadata/Control/Sync)
+    // evicts only that lane for lazy reconnect + server_id verification instead of
+    // marking the entire host offline while the primary Read lane stays healthy.
+    let evicted_aux_lane =
+        if broken && !resolved.uses_shared_mux && lane != request_channels::Lane::Read {
+            resolved.channels.evict_lane(lane, &resolved.client).await
+        } else {
+            false
+        };
+    let host_lost = broken && (resolved.uses_shared_mux || lane == request_channels::Lane::Read);
+    tracing::error!(
+        target: "latte_work_desktop::rpc",
+        host_id = host_id,
+        rpc_method = method,
+        lane = lane.as_str(),
+        elapsed_ms = elapsed_ms,
+        broken = broken,
+        evicted_aux_lane = evicted_aux_lane,
+        host_lost = host_lost,
+        "host_request failed: {detail}"
+    );
+    if host_lost {
+        format!("HOST_CONNECTION_LOST:{detail}")
+    } else {
+        detail
+    }
+}
+#[derive(Serialize)]
+#[serde(untagged)]
+enum HostIpcResponse {
+    Parsed(Box<Response>),
+    Raw(Box<serde_json::value::RawValue>),
+}
+
+async fn remember_session_agents(state: &Connections, host_id: &str, response: &Response) {
+    let mut cache = state.session_agents.lock().await;
+    match response {
+        Response::Session { session }
+        | Response::Events { session, .. }
+        | Response::History { session, .. } => {
+            cache.insert(
+                (host_id.to_owned(), session.id.clone()),
+                session.agent.clone(),
+            );
+        }
+        Response::Sessions { sessions }
+        | Response::SideChatHistory { sessions, .. }
+        | Response::ProjectAgentSessions { sessions, .. } => {
+            for session in sessions {
+                cache.insert(
+                    (host_id.to_owned(), session.id.clone()),
+                    session.agent.clone(),
+                );
+            }
+        }
+        Response::RecentSessions { sessions, .. } => {
+            for entry in sessions {
+                cache.insert(
+                    (host_id.to_owned(), entry.session.id.clone()),
+                    entry.session.agent.clone(),
+                );
+            }
+        }
+        Response::SessionStates { upserts, .. } => {
+            for entry in upserts {
+                cache.insert(
+                    (host_id.to_owned(), entry.session.id.clone()),
+                    entry.session.agent.clone(),
+                );
+            }
+        }
+        _ => {}
+    }
+}
+
 #[tauri::command]
 async fn host_request(
     app: tauri::AppHandle,
     state: State<'_, Connections>,
     host_id: String,
     request: Request,
-) -> Result<Response, String> {
+) -> Result<HostIpcResponse, String> {
     let _admission = state.admission.read().await;
     if state.quitting.load(Ordering::SeqCst) && !matches!(request, Request::CloseTerminal { .. }) {
         return Err("正在停止任务并退出，请稍候".into());
@@ -797,7 +1230,7 @@ async fn host_request(
             host_id,
             latte_work_protocol::lifecycle::Resource::Terminal(terminal_id),
         ));
-        return Ok(Response::Ok);
+        return Ok(HostIpcResponse::Parsed(Box::new(Response::Ok)));
     }
     if matches!(
         request,
@@ -822,6 +1255,9 @@ async fn host_request(
     ) {
         return Err("此内部请求仅限后台服务桥接调用".into());
     }
+    let rpc_started = std::time::Instant::now();
+    let rpc_method = request_method_name(&request);
+    let lane = request_channels::lane(&request);
     let client = state
         .clients
         .lock()
@@ -830,14 +1266,8 @@ async fn host_request(
         .cloned()
         .ok_or("HOST_CONNECTION_LOST:Host 未连接")?;
     let primary = client.clone();
-    let client = request_client(
-        &app,
-        &state,
-        &host_id,
-        client,
-        request_channels::lane(&request),
-    )
-    .await?;
+    let resolved = request_client(&app, &state, &host_id, client, lane).await?;
+    let client = resolved.client.clone();
     let _agents = if matches!(
         request,
         Request::Send { .. }
@@ -937,6 +1367,68 @@ async fn host_request(
     } else {
         None
     };
+    let can_passthrough_raw = match &request {
+        Request::EventContent { .. }
+        | Request::ReadTerminal { .. }
+        | Request::ReadFile { .. }
+        | Request::Diff { .. }
+        | Request::ChangeDiff { .. }
+        | Request::TurnChangeDiff { .. }
+        | Request::TaskChangeDiff { .. }
+        | Request::GitReview { .. }
+        | Request::GitReviewDiff { .. }
+        | Request::GitCommits { .. }
+        | Request::GitInfo { .. }
+        | Request::GitRepositories { .. }
+        | Request::Changes { .. }
+        | Request::ChangeSummary { .. }
+        | Request::LastTurnChanges { .. }
+        | Request::TurnChangeSummary { .. }
+        | Request::Subagents { .. }
+        | Request::SubagentTranscript { .. }
+        | Request::PreviewChange { .. }
+        | Request::PreviewSource { .. }
+        | Request::PreviewMessageImage { .. }
+        | Request::Files { .. }
+        | Request::BrowseDirectories { .. }
+        | Request::MessageQueue { .. } => true,
+        Request::Poll { session_id, .. }
+        | Request::PollSync { session_id, .. }
+        | Request::History { session_id, .. } => state
+            .session_agents
+            .lock()
+            .await
+            .contains_key(&(host_id.clone(), session_id.clone())),
+        _ => false,
+    };
+    if can_passthrough_raw {
+        let raw_result = client.lock().await.request_raw(request).await;
+        let raw = match raw_result {
+            Ok(raw) => raw,
+            Err(error) => {
+                return Err(format_rpc_failure(
+                    &host_id,
+                    rpc_method,
+                    lane,
+                    &resolved,
+                    rpc_started.elapsed().as_millis() as u64,
+                    error,
+                )
+                .await);
+            }
+        };
+        if !state
+            .clients
+            .lock()
+            .await
+            .get(&host_id)
+            .is_some_and(|current| Arc::ptr_eq(current, &primary))
+        {
+            return Err("HOST_CONNECTION_LOST:连接已更新；请求结果待确认，任务不会自动重发".into());
+        }
+        return ui_raw_response(raw);
+    }
+
     let response = if matches!(
         request,
         Request::AgentCommands { .. }
@@ -950,27 +1442,64 @@ async fn host_request(
             | Request::SubagentHistory { .. }
             | Request::RenameSession { .. }
     ) {
+        let known_agent = match &request {
+            Request::Send { session_id, .. }
+            | Request::SendQueued { session_id, .. }
+            | Request::DispatchQueuedMessage { session_id, .. }
+            | Request::ResumeMessageQueue { session_id, .. }
+            | Request::OpenAgentSession { session_id, .. }
+            | Request::SkillInfo { session_id, .. }
+            | Request::RenameSession { session_id, .. }
+            | Request::SubagentHistory { session_id, .. } => state
+                .session_agents
+                .lock()
+                .await
+                .get(&(host_id.clone(), session_id.clone()))
+                .cloned(),
+            _ => None,
+        };
         let provider_host = host_id.clone();
-        latte_work_client::request_with_app_agent_config(&client, request, |agent| async move {
-            providers::with_store(app, move |store| {
-                store.launch_for_host(&provider_host, &agent)
-            })
-            .await
-            .map_err(anyhow::Error::msg)
-        })
-        .await
+        let outcome = latte_work_client::request_with_known_agent_config(
+            &client,
+            known_agent,
+            request,
+            |agent| async move {
+                providers::with_readonly_store(app, move |store| {
+                    store.launch_for_host(&provider_host, &agent)
+                })
+                .await
+                .map_err(anyhow::Error::msg)
+            },
+        )
+        .await;
+        match outcome {
+            Ok((resp, learned)) => {
+                if let Some((sid, agent)) = learned {
+                    state
+                        .session_agents
+                        .lock()
+                        .await
+                        .insert((host_id.clone(), sid), agent);
+                }
+                Ok(resp)
+            }
+            Err(err) => Err(err),
+        }
     } else {
         client.lock().await.request(request).await
     };
     let response = match response {
         Ok(response) => response,
         Err(error) => {
-            let detail = format!("{error:#}");
-            return Err(if client.lock().await.is_broken() {
-                format!("HOST_CONNECTION_LOST:{detail}")
-            } else {
-                detail
-            });
+            return Err(format_rpc_failure(
+                &host_id,
+                rpc_method,
+                lane,
+                &resolved,
+                rpc_started.elapsed().as_millis() as u64,
+                error,
+            )
+            .await);
         }
     };
     if !state
@@ -1024,7 +1553,8 @@ async fn host_request(
         forget_project_update_resources(&state, &host_id, closed_session_ids, closed_terminal_ids)
             .await;
     }
-    ui_response(response)
+    remember_session_agents(&state, &host_id, &response).await;
+    ui_response(response).map(|r| HostIpcResponse::Parsed(Box::new(r)))
 }
 async fn archive_targets(client: &Arc<Mutex<Client>>, parent: &str) -> Result<Vec<String>, String> {
     tokio::time::timeout(std::time::Duration::from_secs(10), async {
@@ -1116,11 +1646,35 @@ fn ui_response(response: Response) -> Result<Response, String> {
     }
     Ok(response)
 }
+fn ui_raw_response(raw: Box<serde_json::value::RawValue>) -> Result<HostIpcResponse, String> {
+    #[derive(Deserialize)]
+    struct KindProbe<'a> {
+        #[serde(borrow)]
+        kind: Option<std::borrow::Cow<'a, str>>,
+    }
+    if serde_json::from_str::<KindProbe<'_>>(raw.get())
+        .ok()
+        .and_then(|p| p.kind)
+        .as_deref()
+        == Some("provider_snapshot")
+    {
+        return Err("Provider 凭据不能返回界面".into());
+    }
+    Ok(HostIpcResponse::Raw(raw))
+}
 #[tauri::command]
 async fn disconnect_host(state: State<'_, Connections>, host_id: String) -> Result<(), String> {
+    if let Some(task) = state.event_tasks.lock().await.remove(&host_id) {
+        task.abort();
+    }
     state.clients.lock().await.remove(&host_id);
     state.request_channels.lock().await.remove(&host_id);
     state.passwords.lock().await.remove(&host_id);
+    state
+        .session_agents
+        .lock()
+        .await
+        .retain(|(hid, _), _| hid != &host_id);
     Ok(())
 }
 pub(crate) fn ensure_private_dir(path: &std::path::Path, label: &str) -> Result<(), String> {
@@ -1161,6 +1715,78 @@ pub(crate) fn app_cache_dir(app: &tauri::AppHandle) -> Result<PathBuf, String> {
     ensure_private_dir(&dir, "应用缓存目录")?;
     Ok(dir)
 }
+pub(crate) fn app_log_dir(app: &tauri::AppHandle) -> Result<PathBuf, String> {
+    let dir = storage_root(app)?.join("logs");
+    ensure_private_dir(&dir, "应用日志目录")?;
+    Ok(dir)
+}
+
+#[derive(Default)]
+struct FrontendLogLimiter {
+    window: std::sync::Mutex<Option<(std::time::Instant, u32)>>,
+}
+
+impl FrontendLogLimiter {
+    fn allow(&self) -> bool {
+        let now = std::time::Instant::now();
+        let Ok(mut state) = self.window.lock() else {
+            return false;
+        };
+        let Some((started, count)) = state.as_mut() else {
+            *state = Some((now, 1));
+            return true;
+        };
+        if now.duration_since(*started) >= std::time::Duration::from_secs(10) {
+            *started = now;
+            *count = 1;
+            return true;
+        }
+        if *count >= 30 {
+            return false;
+        }
+        *count += 1;
+        true
+    }
+}
+
+#[tauri::command]
+fn log_frontend_error(
+    view: tauri::Webview,
+    limiter: State<'_, FrontendLogLimiter>,
+    level: String,
+    source: String,
+    message: String,
+    stack: Option<String>,
+) -> Result<(), String> {
+    if view.label() != "main" {
+        return Err("日志仅接受主工作台界面上报".into());
+    }
+    if !limiter.allow() {
+        return Ok(());
+    }
+    let clean_source = latte_work_log::clip_utf8(&latte_work_log::redact_secrets(&source), 128);
+    let clean_msg = latte_work_log::clip_utf8(&latte_work_log::redact_secrets(&message), 2048);
+    let clean_stack = stack
+        .as_deref()
+        .map(|s| latte_work_log::clip_utf8(&latte_work_log::redact_secrets(s), 4096));
+    if level.eq_ignore_ascii_case("warn") {
+        tracing::warn!(
+            target: "webview",
+            source = %clean_source,
+            stack = ?clean_stack,
+            "{clean_msg}"
+        );
+    } else {
+        tracing::error!(
+            target: "webview",
+            source = %clean_source,
+            stack = ?clean_stack,
+            "{clean_msg}"
+        );
+    }
+    Ok(())
+}
+
 fn host_file(app: &tauri::AppHandle) -> Result<PathBuf, String> {
     Ok(app_config_dir(app)?.join("hosts.json"))
 }
@@ -1677,6 +2303,199 @@ mod reveal_path_tests {
         );
     }
 }
+#[cfg(any(target_os = "macos", test))]
+const WEB_CONTENT_RECOVERY_WINDOW: std::time::Duration = std::time::Duration::from_secs(30);
+#[cfg(any(target_os = "macos", test))]
+const WEB_CONTENT_RECOVERY_MAX_ATTEMPTS: usize = 4;
+#[cfg(any(target_os = "macos", test))]
+const WEB_CONTENT_RECOVERY_BACKOFFS_MS: [u64; WEB_CONTENT_RECOVERY_MAX_ATTEMPTS] =
+    [150, 500, 1500, 3000];
+#[cfg(target_os = "macos")]
+const WEB_CONTENT_NAVIGATE_FALLBACK_DELAY: std::time::Duration =
+    std::time::Duration::from_millis(800);
+
+#[cfg(any(target_os = "macos", test))]
+#[derive(Default)]
+struct WebContentRecoveryGuard {
+    recent: std::sync::Mutex<std::collections::VecDeque<std::time::Instant>>,
+    main_load_epoch: std::sync::atomic::AtomicU64,
+    last_main_url: std::sync::Mutex<Option<tauri::Url>>,
+}
+
+#[cfg(any(target_os = "macos", test))]
+impl WebContentRecoveryGuard {
+    fn note_main_page_load_started(&self, url: &tauri::Url) {
+        self.main_load_epoch.fetch_add(1, Ordering::SeqCst);
+        if url.as_str() != "about:blank"
+            && let Ok(mut saved) = self.last_main_url.lock()
+        {
+            *saved = Some(url.clone());
+        }
+    }
+
+    fn main_load_epoch(&self) -> u64 {
+        self.main_load_epoch.load(Ordering::SeqCst)
+    }
+
+    fn fallback_url(&self, live_url: Option<tauri::Url>) -> Option<tauri::Url> {
+        if let Some(url) = live_url
+            && url.as_str() != "about:blank"
+        {
+            return Some(url);
+        }
+        self.last_main_url
+            .lock()
+            .ok()
+            .and_then(|saved| saved.clone())
+    }
+
+    fn record_and_backoff_at(
+        &self,
+        now: std::time::Instant,
+    ) -> Option<(usize, std::time::Duration)> {
+        let Ok(mut recent) = self.recent.lock() else {
+            return None;
+        };
+        while recent.front().is_some_and(|stamp| {
+            now.saturating_duration_since(*stamp) >= WEB_CONTENT_RECOVERY_WINDOW
+        }) {
+            recent.pop_front();
+        }
+        if recent.len() >= WEB_CONTENT_RECOVERY_MAX_ATTEMPTS {
+            return None;
+        }
+        recent.push_back(now);
+        let attempt = recent.len();
+        let delay_ms = WEB_CONTENT_RECOVERY_BACKOFFS_MS[attempt - 1];
+        Some((attempt, std::time::Duration::from_millis(delay_ms)))
+    }
+
+    #[cfg(target_os = "macos")]
+    fn record_and_backoff(&self) -> Option<(usize, std::time::Duration)> {
+        self.record_and_backoff_at(std::time::Instant::now())
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn handle_web_content_process_terminated(webview: &tauri::Webview) {
+    let label = webview.label().to_owned();
+    let app = webview.app_handle().clone();
+    if label != "main" {
+        tracing::warn!(
+            target: "latte_work_desktop::webview",
+            label = %label,
+            "child WebContent process terminated; deferring reload until revisited"
+        );
+        return;
+    }
+    if app.state::<Connections>().quitting.load(Ordering::SeqCst) {
+        return;
+    }
+    // Reclaim child browser WKWebViews immediately to shed WebKit memory before
+    // reloading the main workbench surface.
+    browser::close_all(&app);
+    let guard = app.state::<WebContentRecoveryGuard>();
+    let epoch_before = guard.main_load_epoch();
+    let fallback_url = guard.fallback_url(webview.url().ok());
+    let Some((attempt, delay)) = guard.record_and_backoff() else {
+        tracing::error!(
+            target: "latte_work_desktop::webview",
+            max_attempts = WEB_CONTENT_RECOVERY_MAX_ATTEMPTS,
+            "main WebContent process terminated repeatedly within recovery window; halting auto-reload"
+        );
+        return;
+    };
+    tracing::error!(
+        target: "latte_work_desktop::webview",
+        attempt = attempt,
+        delay_ms = delay.as_millis() as u64,
+        url = ?fallback_url.as_ref().map(tauri::Url::as_str),
+        "main WebContent process terminated; scheduling asynchronous workbench recovery"
+    );
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(delay).await;
+        if app.state::<Connections>().quitting.load(Ordering::SeqCst)
+            || app.state::<WebContentRecoveryGuard>().main_load_epoch() != epoch_before
+        {
+            return;
+        }
+        let app_for_reload = app.clone();
+        let url_for_reload = fallback_url.clone();
+        let _ = app.run_on_main_thread(move || {
+            if app_for_reload
+                .state::<Connections>()
+                .quitting
+                .load(Ordering::SeqCst)
+                || app_for_reload
+                    .state::<WebContentRecoveryGuard>()
+                    .main_load_epoch()
+                    != epoch_before
+            {
+                return;
+            }
+            let Some(main_view) = app_for_reload.get_webview("main") else {
+                return;
+            };
+            if let Err(reload_err) = main_view.reload() {
+                tracing::warn!(
+                    target: "latte_work_desktop::webview",
+                    error = %reload_err,
+                    "main webview reload failed after WebContent termination; attempting navigate"
+                );
+                if let Some(url) = url_for_reload
+                    && let Err(nav_err) = main_view.navigate(url)
+                {
+                    tracing::error!(
+                        target: "latte_work_desktop::webview",
+                        error = %nav_err,
+                        "main webview navigate fallback failed after WebContent termination"
+                    );
+                }
+            }
+        });
+        // WKWebView.reload() can silently no-op after a Jetsam termination on a
+        // custom scheme URL. If PageLoadEvent::Started never fired, force a fresh
+        // navigation to respawn the WebContent process.
+        tokio::time::sleep(WEB_CONTENT_NAVIGATE_FALLBACK_DELAY).await;
+        if app.state::<Connections>().quitting.load(Ordering::SeqCst)
+            || app.state::<WebContentRecoveryGuard>().main_load_epoch() != epoch_before
+        {
+            return;
+        }
+        let Some(url) = fallback_url else {
+            return;
+        };
+        let app_for_nav = app.clone();
+        let _ = app.run_on_main_thread(move || {
+            if app_for_nav
+                .state::<Connections>()
+                .quitting
+                .load(Ordering::SeqCst)
+                || app_for_nav
+                    .state::<WebContentRecoveryGuard>()
+                    .main_load_epoch()
+                    != epoch_before
+            {
+                return;
+            }
+            if let Some(main_view) = app_for_nav.get_webview("main") {
+                tracing::warn!(
+                    target: "latte_work_desktop::webview",
+                    url = %url,
+                    "main webview reload did not start page load; forcing navigate recovery"
+                );
+                if let Err(nav_err) = main_view.navigate(url) {
+                    tracing::error!(
+                        target: "latte_work_desktop::webview",
+                        error = %nav_err,
+                        "main webview forced navigate recovery failed"
+                    );
+                }
+            }
+        });
+    });
+}
+
 fn main() {
     if std::env::var("LATTE_WORK_SSH_ASKPASS").as_deref() == Ok("1") {
         let result = std::env::var_os("LATTE_WORK_SSH_ASKPASS_SOCKET")
@@ -1699,11 +2518,27 @@ fn main() {
             });
         std::process::exit(if result.is_ok() { 0 } else { 1 });
     }
-    tauri::Builder::default()
+    let builder = tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .manage(Connections::default())
+        .manage(FrontendLogLimiter::default())
         .manage(browser::Tools::default())
-        .manage(browser_downloads::Downloads::default())
+        .manage(browser_downloads::Downloads::default());
+    #[cfg(target_os = "macos")]
+    let builder = builder
+        .manage(WebContentRecoveryGuard::default())
+        .on_web_content_process_terminate(handle_web_content_process_terminated);
+    builder
+        .setup(|app| {
+            if let Ok(log_dir) = app_log_dir(app.handle()) {
+                let mut cfg = latte_work_log::LogConfig::new(log_dir, "desktop.log");
+                cfg.mirror_stderr = cfg!(debug_assertions)
+                    || std::env::var("LATTE_WORK_LOG_STDERR").as_deref() == Ok("1");
+                let _ = latte_work_log::init_global(cfg, "continue-desktop");
+                tracing::info!(target: "latte_work_desktop", "Continue desktop initialized");
+            }
+            Ok(())
+        })
         .menu(|app| {
             let menu = tauri::menu::Menu::default(app)?;
             #[cfg(target_os = "macos")]
@@ -1754,6 +2589,11 @@ fn main() {
             {
                 // Reclaim any child browser WKWebViews orphaned by a main WebView reload or crash.
                 browser::close_all(webview.app_handle());
+                #[cfg(target_os = "macos")]
+                webview
+                    .app_handle()
+                    .state::<WebContentRecoveryGuard>()
+                    .note_main_page_load_started(payload.url());
             }
         })
         .on_window_event(|window, event| {
@@ -1787,6 +2627,7 @@ fn main() {
             connect_host,
             disconnect_host,
             host_request,
+            log_frontend_error,
             providers::provider_request,
             providers::agent_environments,
             providers::save_agent_environment,
@@ -2109,5 +2950,43 @@ for line in sys.stdin:
         std::os::unix::fs::symlink(&config_dir, &symlink_dir).unwrap();
         assert!(ensure_private_dir(&symlink_dir, "应用配置目录").is_err());
         let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn web_content_recovery_guard_backs_off_caps_crash_loops_and_tracks_main_url() {
+        let guard = WebContentRecoveryGuard::default();
+        let start = std::time::Instant::now();
+        assert_eq!(guard.main_load_epoch(), 0);
+        let app_url = tauri::Url::parse("tauri://localhost/").unwrap();
+        let blank_url = tauri::Url::parse("about:blank").unwrap();
+        guard.note_main_page_load_started(&app_url);
+        assert_eq!(guard.main_load_epoch(), 1);
+        guard.note_main_page_load_started(&blank_url);
+        assert_eq!(guard.main_load_epoch(), 2);
+        assert_eq!(guard.fallback_url(Some(blank_url)).as_ref(), Some(&app_url));
+        assert_eq!(guard.fallback_url(None).as_ref(), Some(&app_url));
+
+        for (index, expected_ms) in WEB_CONTENT_RECOVERY_BACKOFFS_MS.iter().enumerate() {
+            let result =
+                guard.record_and_backoff_at(start + std::time::Duration::from_secs(index as u64));
+            assert_eq!(
+                result,
+                Some((index + 1, std::time::Duration::from_millis(*expected_ms)))
+            );
+        }
+        assert_eq!(
+            guard.record_and_backoff_at(start + std::time::Duration::from_secs(5)),
+            None
+        );
+        // Once the sliding recovery window elapses, automatic recovery resumes.
+        assert_eq!(
+            guard.record_and_backoff_at(
+                start + WEB_CONTENT_RECOVERY_WINDOW + std::time::Duration::from_secs(10)
+            ),
+            Some((
+                1,
+                std::time::Duration::from_millis(WEB_CONTENT_RECOVERY_BACKOFFS_MS[0])
+            ))
+        );
     }
 }

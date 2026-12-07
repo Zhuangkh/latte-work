@@ -676,8 +676,10 @@ impl AppServer {
                     }
                     // Older/unknown schemas cannot prove the configured instructions
                     // were read. Preserve native defaults by omitting the override.
-                    eprintln!(
-                        "Continue：Agent 未返回可识别的 developer_instructions；已跳过平台技能注入，保留原生配置"
+                    tracing::warn!(
+                        target: "latte_work_server::app_server",
+                        codex = self.codex,
+                        "agent returned unrecognized developer_instructions; skipping platform skill injection"
                     );
                     self.platform_instructions.clear();
                 }

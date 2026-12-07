@@ -1,7 +1,13 @@
 import { useEffect, useRef, useState } from "react";
 import { message, request } from "./api";
+import { supportsIncrementalSync } from "./hostCapabilities";
 import type { RecentCursor, RecentSession } from "./protocol";
 import { sameSession } from "./sessionEquality";
+import {
+  applyStatesToRecentSessions,
+  HOST_SESSION_STATES_EVENT,
+  type HostSessionStatesDetail,
+} from "./sessionStateSync";
 
 function sameRecentSessions(
   a: readonly RecentSession[] | undefined,
@@ -39,6 +45,7 @@ export function useRecentSessions(
   readyHostIds: string[],
   active: boolean,
   connectionVersions: Record<string, number> = {},
+  supportsIncremental?: (hostId: string) => boolean,
 ) {
   const [hosts, setHosts] = useState<Record<string, RecentHost>>({});
   const readers = useRef(new Map<string, (more?: boolean) => Promise<void>>());
@@ -50,6 +57,7 @@ export function useRecentSessions(
     if (!active) return;
     let disposed = false;
     const timers = new Map<string, ReturnType<typeof setTimeout>>();
+    const activeFrames = new Map<string, HostSessionStatesDetail["frame"][]>();
     const targets = (JSON.parse(scope) as [string, number][]).map(([id]) => id);
     for (const hostId of targets) {
       let pending = false;
@@ -87,8 +95,10 @@ export function useRecentSessions(
           }));
         }
         let retryAutomatically = true;
+        const inFlightFrames: HostSessionStatesDetail["frame"][] = [];
+        activeFrames.set(hostId, inFlightFrames);
         try {
-          const sessions: RecentSession[] = [];
+          let sessions: RecentSession[] = [];
           let next: RecentCursor | null = null;
           for (let page = 0; page < depth; page++) {
             const result = await request(hostId, {
@@ -106,6 +116,9 @@ export function useRecentSessions(
             sessions.push(...result.sessions);
             next = result.next;
             if (!next) break;
+          }
+          for (const frame of inFlightFrames) {
+            sessions = applyStatesToRecentSessions(sessions, frame);
           }
           depths.current.set(hostId, depth);
           setHosts((previous) => {
@@ -162,12 +175,21 @@ export function useRecentSessions(
               },
             }));
         } finally {
+          if (activeFrames.get(hostId) === inFlightFrames) {
+            activeFrames.delete(hostId);
+          }
           pending = false;
           if (!disposed) {
             if (reloadQueued) {
               reloadQueued = false;
               void read();
-            } else if (retryAutomatically)
+            } else if (
+              retryAutomatically &&
+              !(
+                supportsIncremental?.(hostId) === true ||
+                supportsIncrementalSync(hostId)
+              )
+            )
               timers.set(
                 hostId,
                 setTimeout(() => void read(false, true), 5000),
@@ -178,8 +200,37 @@ export function useRecentSessions(
       readers.current.set(hostId, read);
       void read();
     }
+    const onHostStates = (event: globalThis.Event) => {
+      const detail = (event as CustomEvent<HostSessionStatesDetail>).detail;
+      if (!detail || !targets.includes(detail.hostId)) return;
+      activeFrames.get(detail.hostId)?.push(detail.frame);
+      setHosts((previous) => {
+        const existing = previous[detail.hostId];
+        if (!existing?.loaded) return previous;
+        const updated = applyStatesToRecentSessions(
+          existing.sessions,
+          detail.frame,
+        );
+        if (updated === existing.sessions) return previous;
+        return {
+          ...previous,
+          [detail.hostId]: {
+            ...existing,
+            sessions: updated,
+          },
+        };
+      });
+    };
+    window.addEventListener(
+      HOST_SESSION_STATES_EVENT,
+      onHostStates as EventListener,
+    );
     return () => {
       disposed = true;
+      window.removeEventListener(
+        HOST_SESSION_STATES_EVENT,
+        onHostStates as EventListener,
+      );
       timers.forEach(clearTimeout);
       targets.forEach((hostId) => readers.current.delete(hostId));
     };

@@ -280,10 +280,41 @@ pub enum Control {
     },
 }
 pub fn db<T>(database: &Database, f: impl FnOnce(&mut Store) -> Result<T>) -> Result<T> {
-    {
-        let mut guard = database.lock().map_err(|_| anyhow::anyhow!("存储锁异常"))?;
-        f(&mut guard)
+    let wait_started = Instant::now();
+    let mut guard = database.lock().map_err(|_| {
+        tracing::error!(
+            target: "latte_work_server::db",
+            "SQLite store mutex poisoned"
+        );
+        anyhow::anyhow!("存储锁异常")
+    })?;
+    let wait_ms = wait_started.elapsed().as_millis() as u64;
+    let exec_started = Instant::now();
+    let result = f(&mut guard);
+    guard.publish_state_seq();
+    let exec_ms = exec_started.elapsed().as_millis() as u64;
+    if wait_ms >= 200 || exec_ms >= 500 {
+        tracing::warn!(
+            target: "latte_work_server::db",
+            wait_ms = wait_ms,
+            exec_ms = exec_ms,
+            ok = result.is_ok(),
+            "slow database operation observed"
+        );
     }
+    result
+}
+
+/// Execute a write or exclusive `Store` closure off the Tokio async worker pool.
+pub async fn db_async<T, F>(database: &Database, f: F) -> Result<T>
+where
+    T: Send + 'static,
+    F: FnOnce(&mut Store) -> Result<T> + Send + 'static,
+{
+    let handle = database.clone();
+    tokio::task::spawn_blocking(move || db(&handle, f))
+        .await
+        .map_err(|error| anyhow::anyhow!("数据库任务异常退出：{error}"))?
 }
 
 /// Page the current managed actors without consulting limited navigation history.
@@ -355,6 +386,22 @@ pub fn project_session_state(runs: &Runs, response: &mut Response) -> Result<()>
         Response::RecentSessions { sessions, .. } => sessions
             .iter_mut()
             .for_each(|entry| project(&mut entry.session)),
+        Response::SessionStates {
+            patches, upserts, ..
+        } => {
+            for patch in patches {
+                let run = map.get(&patch.id).filter(|run| !run.control.is_closed());
+                patch.agent_session_open =
+                    Some(run.is_some_and(|run| run.session_open.load(Ordering::SeqCst)));
+                patch.agent_session_busy = Some(
+                    run.is_some_and(|run| !run.safe_to_close.load(Ordering::SeqCst))
+                        || patch.status.active(),
+                );
+            }
+            for upsert in upserts {
+                project(&mut upsert.session);
+            }
+        }
         _ => {}
     }
     Ok(())
@@ -1055,8 +1102,9 @@ type Outcome = (Status, Option<String>);
 #[derive(Default)]
 struct TurnState {
     ready: bool,
-    redactor: Option<crate::redaction::Redactor>,
+    redactor: Option<Arc<crate::redaction::Redactor>>,
     text_tails: HashMap<String, String>,
+    pending_main_events: Vec<EventKind>,
     pending: HashMap<
         String,
         (
@@ -1067,7 +1115,20 @@ struct TurnState {
     >,
 }
 impl TurnState {
-    fn flush_text(&mut self, database: &Database, session_id: &str, channel: &str) -> Result<()> {
+    async fn flush_main_events(&mut self, database: &Database, session_id: &str) -> Result<()> {
+        if self.pending_main_events.is_empty() {
+            return Ok(());
+        }
+        let batch = std::mem::take(&mut self.pending_main_events);
+        let sid = session_id.to_owned();
+        db_async(database, move |s| s.events_batch(&sid, batch)).await
+    }
+    async fn flush_text(
+        &mut self,
+        database: &Database,
+        session_id: &str,
+        channel: &str,
+    ) -> Result<()> {
         // An unfinished prefix is never written in clear, including on an
         // explicit content boundary. It cannot be reconstructed after replay.
         if self.text_tails.remove(channel).is_some() {
@@ -1078,26 +1139,30 @@ impl TurnState {
                 EventKind::Text {
                     text: "[redacted]".into(),
                 },
-            )?;
+            )
+            .await?;
         }
         Ok(())
     }
-    fn store_event(
-        &self,
+    async fn store_event(
+        &mut self,
         database: &Database,
         session_id: &str,
         channel: &str,
         event: EventKind,
     ) -> Result<()> {
-        db(database, |s| {
-            if channel.is_empty() {
-                s.event(session_id, event).map(|_| ())
-            } else {
-                s.subagent_event(session_id, channel, event)
+        if channel.is_empty() {
+            self.pending_main_events.push(event);
+            if self.pending_main_events.len() >= 64 {
+                self.flush_main_events(database, session_id).await?;
             }
-        })
+            return Ok(());
+        }
+        let sid = session_id.to_owned();
+        let chan = channel.to_owned();
+        db_async(database, move |s| s.subagent_event(&sid, &chan, event)).await
     }
-    fn event(
+    async fn event(
         &mut self,
         database: &Database,
         session_id: &str,
@@ -1121,19 +1186,25 @@ impl TurnState {
                 }
             }
             if !text.is_empty() {
-                self.store_event(database, session_id, channel, EventKind::Text { text })?;
+                self.store_event(database, session_id, channel, EventKind::Text { text })
+                    .await?;
             }
         } else {
             if !matches!(event, EventKind::Progress { .. } | EventKind::Usage { .. }) {
-                self.flush_text(database, session_id, channel)?;
+                self.flush_text(database, session_id, channel).await?;
             }
-            let redactor = self.redactor.as_ref().expect("initialized");
+            let redactor = Arc::clone(self.redactor.as_ref().expect("initialized"));
             if channel.is_empty() {
-                self.store_event(database, session_id, channel, redactor.event(event))?;
+                let redacted = redactor.event(event);
+                self.store_event(database, session_id, channel, redacted)
+                    .await?;
             } else {
-                db(database, |s| {
-                    s.redacted_subagent_event(session_id, channel, event, redactor)
-                })?;
+                let sid = session_id.to_owned();
+                let chan = channel.to_owned();
+                db_async(database, move |s| {
+                    s.redacted_subagent_event(&sid, &chan, event, &redactor)
+                })
+                .await?;
             }
         }
         Ok(())
@@ -1146,42 +1217,53 @@ impl TurnState {
         session_id: &str,
         config: &LaunchConfig,
     ) -> Result<Option<Outcome>> {
-        self.redactor.get_or_insert_with(|| config.redactor());
+        self.redactor
+            .get_or_insert_with(|| Arc::new(config.redactor()));
         for action in actions {
+            if !matches!(action, Action::Event(_)) {
+                self.flush_main_events(database, session_id).await?;
+            }
             match action {
                 Action::NativeName(title) => {
-                    db(database, |s| {
-                        s.sync_live_native_title(session_id, &config.redact(&title))
-                    })?;
+                    let sid = session_id.to_owned();
+                    let redacted = config.redact(&title);
+                    db_async(database, move |s| s.sync_live_native_title(&sid, &redacted)).await?;
                 }
                 Action::GeneratedTitle {
                     native_session_id,
                     title,
                 } => {
-                    db(database, |s| {
-                        if s.session(session_id)?.native_id.as_deref() == Some(&native_session_id) {
-                            s.sync_native_title(session_id, &config.redact(&title), false)?;
+                    let sid = session_id.to_owned();
+                    let redacted = config.redact(&title);
+                    db_async(database, move |s| {
+                        if s.session(&sid)?.native_id.as_deref() == Some(&native_session_id) {
+                            s.sync_native_title(&sid, &redacted, false)?;
                         }
                         Ok(())
-                    })?;
+                    })
+                    .await?;
                 }
                 Action::TitleRequested => {
-                    db(database, |s| s.mark_title_requested(session_id))?;
+                    let sid = session_id.to_owned();
+                    db_async(database, move |s| s.mark_title_requested(&sid)).await?;
                 }
                 Action::SpawnTurn(_) => bail!("未处理的Agent进程启动"),
                 Action::TitleRenamed(_) => bail!("未处理的原生标题确认"),
                 Action::ApprovalReply { .. } => bail!("未处理的原生审批确认"),
                 Action::GenerateTitle { .. } => bail!("未处理的标题生成请求"),
                 Action::SourceUsed { id, name } => {
-                    db(database, |s| s.observe_tool(session_id, &id, &name))?
+                    let sid = session_id.to_owned();
+                    db_async(database, move |s| s.observe_tool(&sid, &id, &name)).await?
                 }
                 Action::Commands(_) => bail!("执行中的 Agent 返回了意外的命令目录"),
                 Action::Write(bytes) => write(input, &bytes).await?,
                 Action::SidebandWrite(_) => bail!("未处理的 Agent 辅助通道请求"),
                 Action::MetadataWrite(bytes) => {
                     if let Err(error) = write(input, &bytes).await {
-                        eprintln!(
-                            "optional Agent metadata: {}",
+                        tracing::warn!(
+                            target: "latte_work_server::runtime",
+                            session_id = session_id,
+                            "optional Agent metadata write failed: {}",
                             config.redact(&error.to_string())
                         );
                     }
@@ -1189,45 +1271,59 @@ impl TurnState {
                 Action::Ready => self.ready = true,
                 Action::Interrupted => {}
                 Action::InputsConsumed(ids) => {
-                    db(database, |s| s.consume_forwarded(session_id, &ids))?
+                    let sid = session_id.to_owned();
+                    db_async(database, move |s| s.consume_forwarded(&sid, &ids)).await?
                 }
                 Action::InputRejected {
                     request_id,
                     message,
                 } => {
-                    db(database, |s| {
-                        s.reject_forwarded(session_id, &request_id, &config.redact(&message))
-                    })?;
+                    let sid = session_id.to_owned();
+                    let redacted = config.redact(&message);
+                    db_async(database, move |s| {
+                        s.reject_forwarded(&sid, &request_id, &redacted)
+                    })
+                    .await?;
                 }
-                Action::TurnStarted => db(database, |s| {
-                    if !s.session(session_id)?.status.active() {
-                        s.state(session_id, Status::Running, None)?;
-                    }
-                    Ok(())
-                })?,
-                Action::InheritSideChatTitleCredentials { source, target } => db(database, |s| {
-                    s.inherit_side_chat_title_credentials(session_id, &source, &target)
-                })?,
-                Action::NativeSession(id) => db(database, |s| {
-                    let mut current = s.session(session_id)?;
-                    s.remember_native_context(
-                        session_id,
-                        &id,
-                        config.fingerprint()?.as_deref(),
-                        &config.environment_fingerprint()?,
-                    )?;
-                    if let Some(provider) = &config.provider {
-                        s.remember_title_credential(session_id, &id, &provider.credential)?;
-                    }
-                    current.native_id = Some(id);
-                    s.save(&current)
-                })?,
+                Action::TurnStarted => {
+                    let sid = session_id.to_owned();
+                    db_async(database, move |s| {
+                        if !s.session(&sid)?.status.active() {
+                            s.state(&sid, Status::Running, None)?;
+                        }
+                        Ok(())
+                    })
+                    .await?
+                }
+                Action::InheritSideChatTitleCredentials { source, target } => {
+                    let sid = session_id.to_owned();
+                    db_async(database, move |s| {
+                        s.inherit_side_chat_title_credentials(&sid, &source, &target)
+                    })
+                    .await?
+                }
+                Action::NativeSession(id) => {
+                    let sid = session_id.to_owned();
+                    let fp = config.fingerprint()?;
+                    let env_fp = config.environment_fingerprint()?;
+                    let cred = config.provider.as_ref().map(|p| p.credential.clone());
+                    db_async(database, move |s| {
+                        let mut current = s.session(&sid)?;
+                        s.remember_native_context(&sid, &id, fp.as_deref(), &env_fp)?;
+                        if let Some(credential) = cred {
+                            s.remember_title_credential(&sid, &id, &credential)?;
+                        }
+                        current.native_id = Some(id);
+                        s.save(&current)
+                    })
+                    .await?
+                }
                 Action::Event(event) => {
                     if let EventKind::Subagent { update } = &event
                         && update.status.is_some_and(|status| !status.active())
                         && let Some(channel) = &update.tool_use_id
                     {
-                        self.flush_text(database, session_id, channel)?;
+                        self.flush_text(database, session_id, channel).await?;
                     }
                     let terminal_child = match &event {
                         EventKind::Subagent { update }
@@ -1237,9 +1333,12 @@ impl TurnState {
                         }
                         _ => None,
                     };
-                    self.event(database, session_id, "", event)?;
+                    self.event(database, session_id, "", event).await?;
                     // Capture a completed child's full native output before this
                     // process/redaction context can be replaced by a later turn.
+                    if terminal_child.is_some() {
+                        self.flush_main_events(database, session_id).await?;
+                    }
                     if let Some(native_id) = terminal_child
                         && db(database, |d| Ok(d.session(session_id)?.agent == "claude"))?
                         && let Ok(permit) = agents::child_read_permit()
@@ -1274,8 +1373,11 @@ impl TurnState {
                                         )
                                     })?;
                                 }
-                                Err(error) => eprintln!(
-                                    "child transcript capture: {}",
+                                Err(error) => tracing::warn!(
+                                    target: "latte_work_server::runtime",
+                                    session_id = session_id,
+                                    subagent_id = %child.id,
+                                    "child transcript capture failed: {}",
                                     config.redact(&error.to_string())
                                 ),
                                 _ => {}
@@ -1316,8 +1418,11 @@ impl TurnState {
                                     Ok(true) => {}
                                     Ok(false) => break,
                                     Err(error) => {
-                                        eprintln!(
-                                            "child history capture: {}",
+                                        tracing::warn!(
+                                            target: "latte_work_server::runtime",
+                                            session_id = session_id,
+                                            subagent_id = %child.id,
+                                            "child history capture failed: {}",
                                             config.redact(&error.to_string())
                                         );
                                         break;
@@ -1331,10 +1436,12 @@ impl TurnState {
                     update.title = update.title.map(|text| config.redact(&text));
                     update.command = update.command.map(|text| config.redact(&text));
                     update.summary = update.summary.map(|text| config.redact(&text));
-                    db(database, |s| s.update_background_task(session_id, update))?;
+                    let sid = session_id.to_owned();
+                    db_async(database, move |s| s.update_background_task(&sid, update)).await?;
                 }
                 Action::SubagentEvent { tool_use_id, event } => {
-                    self.event(database, session_id, &tool_use_id, event)?;
+                    self.event(database, session_id, &tool_use_id, event)
+                        .await?;
                 }
                 Action::Question {
                     id,
@@ -1342,24 +1449,25 @@ impl TurnState {
                     input,
                     questions,
                 } => {
-                    self.flush_text(database, session_id, "")?;
+                    self.flush_text(database, session_id, "").await?;
+                    self.flush_main_events(database, session_id).await?;
                     if self.pending.len() >= 32 {
                         bail!("待处理交互数量超出限制");
                     }
                     let public_id = uuid::Uuid::new_v4().to_string();
                     self.pending
                         .insert(public_id.clone(), (id, input, Some(questions.clone())));
-                    db(database, |s| {
-                        s.event(
-                            session_id,
-                            config.redact_event(EventKind::Question {
-                                request_id: public_id,
-                                tool_use_id,
-                                questions,
-                            })?,
-                        )?;
-                        s.state(session_id, Status::Waiting, None)
+                    let redacted_event = config.redact_event(EventKind::Question {
+                        request_id: public_id,
+                        tool_use_id,
+                        questions,
                     })?;
+                    let sid = session_id.to_owned();
+                    db_async(database, move |s| {
+                        s.event(&sid, redacted_event)?;
+                        s.state(&sid, Status::Waiting, None)
+                    })
+                    .await?;
                 }
                 Action::Approval {
                     id,
@@ -1367,28 +1475,30 @@ impl TurnState {
                     tool,
                     input: original,
                 } => {
-                    self.flush_text(database, session_id, "")?;
+                    self.flush_text(database, session_id, "").await?;
+                    self.flush_main_events(database, session_id).await?;
                     if self.pending.len() >= 32 {
                         bail!("待审批工具数量超出限制");
                     }
                     let public_id = uuid::Uuid::new_v4().to_string();
                     self.pending
                         .insert(public_id.clone(), (id, original.clone(), None));
-                    db(database, |s| {
-                        s.event(
-                            session_id,
-                            config.redact_event(EventKind::Approval {
-                                request_id: public_id,
-                                tool_use_id,
-                                tool,
-                                input: original,
-                            })?,
-                        )?;
-                        s.state(session_id, Status::Waiting, None)
+                    let redacted_event = config.redact_event(EventKind::Approval {
+                        request_id: public_id,
+                        tool_use_id,
+                        tool,
+                        input: original,
                     })?;
+                    let sid = session_id.to_owned();
+                    db_async(database, move |s| {
+                        s.event(&sid, redacted_event)?;
+                        s.state(&sid, Status::Waiting, None)
+                    })
+                    .await?;
                 }
                 Action::Finished { failed, message } => {
-                    self.flush_text(database, session_id, "")?;
+                    self.flush_text(database, session_id, "").await?;
+                    self.flush_main_events(database, session_id).await?;
                     return Ok(Some((
                         if failed {
                             Status::Failed
@@ -1400,6 +1510,7 @@ impl TurnState {
                 }
             }
         }
+        self.flush_main_events(database, session_id).await?;
         Ok(None)
     }
 }
@@ -1459,6 +1570,8 @@ struct Process {
     interrupt_sent: bool,
     interrupt_ack_pending: bool,
     stop_reply: Option<oneshot::Sender<Result<(), String>>>,
+    completed_stop_reply: Option<oneshot::Sender<Result<(), String>>>,
+    deferred_terminal_state: Option<Outcome>,
     init_deadline: tokio::time::Instant,
     turn_deadline: tokio::time::Instant,
 }
@@ -1526,6 +1639,44 @@ impl Process {
                     None => std::future::pending().await,
                 }
             } => Ok(Some((line?, true)))
+        }
+    }
+    async fn next_messages(&mut self) -> Result<Option<Vec<(String, bool)>>> {
+        let Some(transport) = &mut self.transport else {
+            return std::future::pending().await;
+        };
+        tokio::select! {
+            line = transport.output.next() => {
+                match line {
+                    Some(line) => {
+                        let first = line?;
+                        let mut total_bytes = first.len();
+                        let mut batch = vec![(first, false)];
+                        // Drain additional complete lines already decoded in the read buffer
+                        // without issuing extra syscalls or touching EOF/error states.
+                        while batch.len() < 64
+                            && total_bytes < 64 * 1024
+                            && transport.output.read_buffer().contains(&b'\n')
+                        {
+                            use futures_util::FutureExt;
+                            let Some(Some(Ok(more))) = transport.output.next().now_or_never() else {
+                                break;
+                            };
+                            total_bytes = total_bytes.saturating_add(more.len());
+                            batch.push((more, false));
+                        }
+                        Ok(Some(batch))
+                    }
+                    None if self.adapter.transport_lifetime() == agents::TransportLifetime::PerTurn => Ok(None),
+                    None => bail!("Agent 进程意外退出；会话历史已保留，后台任务状态无法恢复"),
+                }
+            }
+            line = async {
+                match &mut transport.sideband {
+                    Some(channel) => channel.read().await,
+                    None => std::future::pending().await,
+                }
+            } => Ok(Some(vec![(line?, true)]))
         }
     }
     fn initializing(&self) -> bool {
@@ -1729,6 +1880,8 @@ impl Process {
             interrupt_sent: false,
             interrupt_ack_pending: false,
             stop_reply: None,
+            completed_stop_reply: None,
+            deferred_terminal_state: None,
             init_deadline: tokio::time::Instant::now() + Duration::from_secs(18),
             turn_deadline: tokio::time::Instant::now() + TURN_LIMIT,
         })
@@ -1875,7 +2028,7 @@ impl Process {
                         Ok(job) => job.wait().await,
                         Err(error) => Err(error),
                     };
-                    let _ = db(&database, |s| {
+                    let _ = db_async(&database, move |s| {
                         let session = s.session(&id)?;
                         if session.custom_title
                             || session.native_id.as_deref() != Some(&native_session_id)
@@ -1899,7 +2052,8 @@ impl Process {
                             }
                         }
                         Ok(())
-                    });
+                    })
+                    .await;
                 }));
             } else if let Action::TitleRenamed(result) = action {
                 if result.is_ok() {
@@ -2032,8 +2186,16 @@ impl Process {
                 && status == Status::Completed
                 && context.useful()
             {
-                let session = db(database, |s| s.session(id))?;
-                if !session.archived && db(database, |s| Ok(s.side_parent(id)?.is_none()))? {
+                let id_owned = id.to_owned();
+                let (session, is_main, state_hub) = db_async(database, move |s| {
+                    Ok((
+                        s.session(&id_owned)?,
+                        s.side_parent(&id_owned)?.is_none(),
+                        s.state_hub(),
+                    ))
+                })
+                .await?;
+                if !session.archived && is_main {
                     if let Some(snapshot) = self.adapter.prediction_snapshot(&self.config) {
                         self.prediction_job = crate::predictions::schedule(
                             id,
@@ -2042,6 +2204,7 @@ impl Process {
                             self.path.clone(),
                             context,
                             snapshot,
+                            Some(state_hub),
                         );
                     } else {
                         crate::predictions::unsupported(
@@ -2053,13 +2216,26 @@ impl Process {
                 }
             }
             if self.state.pending.is_empty() {
-                db(database, |s| s.state(id, status.clone(), message.clone()))?;
+                if status == Status::Completed
+                    || self.adapter.transport_lifetime() == agents::TransportLifetime::PerTurn
+                {
+                    let id_owned = id.to_owned();
+                    let st = status.clone();
+                    let msg = message.clone();
+                    db_async(database, move |s| s.state(&id_owned, st, msg)).await?;
+                } else {
+                    // Persist non-Completed terminal states (Stopped/Failed) for persistent
+                    // processes only after actor() atomically pauses the queue and records
+                    // unawaited forwarded follow-ups, preventing clients from observing
+                    // Status::Stopped before uncertainty notices are committed.
+                    self.deferred_terminal_state = Some((status.clone(), message.clone()));
+                }
             }
             self.settled_turn = Some((status, message));
             self.stopping = false;
             self.interrupt_sent = false;
             if let Some(reply) = self.stop_reply.take() {
-                let _ = reply.send(Ok(()));
+                self.completed_stop_reply = Some(reply);
             }
         }
         if became_ready && self.stopping && !self.interrupt_sent {
@@ -2426,7 +2602,7 @@ async fn finish_turn(
             || db(database, |s| {
                 s.turn_overlaps_unconfirmed_writes(id, &request_id)
             })?;
-        let after = crate::task_changes::Snapshot::capture_stored(
+        let after = crate::task_changes::Snapshot::capture_ephemeral_stored(
             std::path::Path::new(path),
             &db(database, |s| Ok(s.snapshot_dir.clone()))?,
         )
@@ -2453,7 +2629,8 @@ async fn finish_turn(
                 .await?
             }
         };
-        db(database, |s| s.finish_turn(id, &turn))?;
+        let sid = id.to_owned();
+        db_async(database, move |s| s.finish_turn(&sid, &turn)).await?;
     }
     Ok(())
 }
@@ -2653,16 +2830,20 @@ async fn accept_turn_with_peer_guard(
         // Side chats share the main working directory. An independent snapshot
         // could attribute concurrent main writes to the child and undo them.
         if db(database, |s| Ok(s.side_parent(&session.id)?.is_none()))? {
-            let baseline = crate::task_changes::Snapshot::capture_stored(
+            let (snapshot_dir, existing_baseline) = db(database, |s| {
+                Ok((s.snapshot_dir.clone(), s.baseline(&session.id)?))
+            })?;
+            let baseline = crate::task_changes::Snapshot::capture_stored_with_base(
                 std::path::Path::new(path),
-                &db(database, |s| Ok(s.snapshot_dir.clone()))?,
+                &snapshot_dir,
+                existing_baseline.as_ref(),
             )
             .await
             .unwrap_or_else(|e| crate::task_changes::Snapshot::unavailable(e.to_string()));
             db(database, |s| {
                 s.save_turn_baseline(&session.id, &turn.request_id, &baseline)
             })?;
-            if db(database, |s| s.baseline(&session.id))?.is_none() {
+            if existing_baseline.is_none() {
                 let task_baseline = if db(database, |s| s.first_request(&session.id))? {
                     baseline
                 } else {
@@ -2904,6 +3085,57 @@ async fn receive_turn_with_peer_guard(
     .await?;
     Ok(Response::Accepted { duplicate: !new })
 }
+async fn actor_read<T, F>(
+    read_pool: &Option<Arc<crate::store::ReadPool>>,
+    database: &Database,
+    f: F,
+) -> Result<T>
+where
+    T: Send + 'static,
+    F: FnOnce(&Store) -> Result<T> + Send + 'static,
+{
+    if let Some(pool) = read_pool {
+        pool.read(f).await
+    } else {
+        db(database, |store| f(store))
+    }
+}
+
+struct ActorReadSnapshot {
+    status: Status,
+    queue_paused: bool,
+    queue_empty: bool,
+    unconfirmed_close: bool,
+    pending_side_write: bool,
+}
+
+async fn read_actor_snapshot(
+    read_pool: &Option<Arc<crate::store::ReadPool>>,
+    database: &Database,
+    session_id: &str,
+) -> Result<ActorReadSnapshot> {
+    let sid = session_id.to_owned();
+    actor_read(read_pool, database, move |d| {
+        let status = d.session(&sid)?.status;
+        let queue_paused = d.queue_state(&sid)?.0;
+        let queue_empty = if queue_paused {
+            true
+        } else {
+            d.queued(&sid)?.is_empty()
+        };
+        let unconfirmed_close = d.unconfirmed_agent_close(&sid)?.is_some();
+        let pending_side_write = d.pending_side_write(&sid)?.is_some();
+        Ok(ActorReadSnapshot {
+            status,
+            queue_paused,
+            queue_empty,
+            unconfirmed_close,
+            pending_side_write,
+        })
+    })
+    .await
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn actor(
     database: Database,
@@ -2923,6 +3155,10 @@ async fn actor(
     }
     let mut immediate: Option<Immediate> = None;
     let mut forwarded = ForwardedInputs::default();
+    let (state_hub, read_pool) = db(&database, |s| Ok((s.state_hub(), s.shared_read_pool())))
+        .unwrap_or_else(|_| (Arc::default(), None));
+    let mut previous_status = Some(session.status.clone());
+    let mut last_reported_open: Option<bool> = None;
     let mut process: Option<Process> = None;
     let mut queued_configs = HashMap::<String, LaunchConfig>::new();
     let mut opening: Vec<oneshot::Sender<Result<(), String>>> = Vec::new();
@@ -2963,7 +3199,6 @@ async fn actor(
                 .map(|p| p.deadline)
                 .min()
         });
-        let previous_status = db(&database, |d| Ok(d.session(&session.id)?.status)).ok();
         let result: Result<()> = tokio::select! {
             control = controls.recv() => match control {
                 Some(Control::TitleContext { reply }) => {
@@ -3151,17 +3386,22 @@ async fn actor(
                         }
                     } else {
                         let result = if !forwarded.is_empty() {
-                            pause_result.and_then(|()| {
-                                db(&database, |d| {
-                                    if !d.queue_state(&session.id)?.0 {
-                                        d.pause_queue(
-                                            &session.id,
-                                            Some("当前执行已停止，队列已暂停"),
-                                        )?;
-                                    }
-                                    Ok(())
-                                })
-                            })
+                            match pause_result {
+                                Ok(()) => {
+                                    let sid = session.id.clone();
+                                    db_async(&database, move |d| {
+                                        if !d.queue_state(&sid)?.0 {
+                                            d.pause_queue(
+                                                &sid,
+                                                Some("当前执行已停止，队列已暂停"),
+                                            )?;
+                                        }
+                                        Ok(())
+                                    })
+                                    .await
+                                }
+                                Err(err) => Err(err),
+                            }
                         } else {
                             pause_result
                         };
@@ -3421,7 +3661,11 @@ async fn actor(
                     if let Err(error) =
                         finish_turn(&database, &session.id, &path, true, background_pending).await
                     {
-                        eprintln!("cannot freeze stopped turn: {error}");
+                        tracing::error!(
+                            target: "latte_work_server::runtime",
+                            session_id = %session.id,
+                            "cannot freeze stopped turn snapshot: {error:#}"
+                        );
                     }
                     // Preserve completed history when merely closing an idle runtime.
                     let result = db(&database, |s| {
@@ -3513,20 +3757,39 @@ async fn actor(
                 }
                 None => break,
             },
-            line = async { match process.as_mut().filter(|p| !p.close_blocked) { Some(p) => p.next_message().await, None => std::future::pending().await } } => {
+            lines = async { match process.as_mut().filter(|p| !p.close_blocked) { Some(p) => p.next_messages().await, None => std::future::pending().await } } => {
                 async {
                     let p = process.as_mut().context("Agent process missing")?;
-                    let Some((line, sideband)) = line? else {
+                    let Some(lines) = lines? else {
                         return p.finish_per_turn(&database, &session.id).await;
                     };
-                    let actions = p.adapter.advance(if sideband { Input::Sideband(&line) } else { Input::Message(&line) })?;
+                    let mut actions = Vec::new();
+                    let mut advance_error = None;
+                    for (line, sideband) in &lines {
+                        match p.adapter.advance(if *sideband {
+                            Input::Sideband(line)
+                        } else {
+                            Input::Message(line)
+                        }) {
+                            Ok(step_actions) => actions.extend(step_actions),
+                            Err(err) => {
+                                advance_error = Some(err);
+                                break;
+                            }
+                        }
+                    }
                     let consumed: Vec<_> = actions.iter().filter_map(|action| match action {
                         Action::InputsConsumed(ids) => Some(ids.as_slice()), _ => None,
                     }).flatten().cloned().chain(actions.iter().filter_map(|action| match action {
                         Action::InputRejected { request_id, .. } => Some(request_id.clone()), _ => None,
                     })).collect();
-                    p.apply(actions, &database, &session.id).await?;
-                    for id in consumed { forwarded.remove(&id); }
+                    if !actions.is_empty() {
+                        p.apply(actions, &database, &session.id).await?;
+                        for id in consumed { forwarded.remove(&id); }
+                    }
+                    if let Some(err) = advance_error {
+                        return Err(err);
+                    }
                     Ok(())
                 }.await
             },
@@ -3631,6 +3894,17 @@ async fn actor(
             },
         };
         if let Err(error) = result {
+            let redacted_chain = process
+                .as_ref()
+                .map(|p| p.config.redact(&format!("{error:#}")))
+                .unwrap_or_else(|| latte_work_log::redact_secrets(&format!("{error:#}")));
+            tracing::error!(
+                target: "latte_work_server::runtime",
+                session_id = %session.id,
+                agent = %session.agent,
+                stopping = process.as_ref().is_some_and(|p| p.stopping),
+                "agent runtime turn failed: {redacted_chain}"
+            );
             forwarded.clear();
             let _ = db(&database, |d| d.uncertain_forwarded(&session.id));
             if let Some(pending) = immediate.take() {
@@ -3656,7 +3930,11 @@ async fn actor(
             let background_pending = process
                 .as_ref()
                 .is_some_and(|p| p.turn_active && p.background_at_start);
-            let mut stop_reply = process.as_mut().and_then(|p| p.stop_reply.take());
+            let mut stop_reply = process.as_mut().and_then(|p| {
+                p.stop_reply
+                    .take()
+                    .or_else(|| p.completed_stop_reply.take())
+            });
             let message = if let Some(p) = process.as_mut() {
                 let text = p.config.redact(&error.to_string());
                 if !p.close_started {
@@ -3684,7 +3962,11 @@ async fn actor(
             if let Err(error) =
                 finish_turn(&database, &session.id, &path, true, background_pending).await
             {
-                eprintln!("cannot freeze failed turn: {error}");
+                tracing::error!(
+                    target: "latte_work_server::runtime",
+                    session_id = %session.id,
+                    "cannot freeze failed turn snapshot: {error:#}"
+                );
             }
             let mut recovery = recovery;
             let close_pending = db(&database, |s| s.unconfirmed_agent_close(&session.id))
@@ -3692,6 +3974,16 @@ async fn actor(
             let background_write_pending =
                 db(&database, |s| s.unconfirmed_background_write(&session.id))
                     .is_ok_and(|pending| pending.is_some());
+            if close_pending || background_write_pending {
+                tracing::error!(
+                    target: "latte_work_server::runtime",
+                    session_id = %session.id,
+                    agent = %session.agent,
+                    close_pending = close_pending,
+                    background_write_pending = background_write_pending,
+                    "agent process or background write cleanup remains unconfirmed; session fenced"
+                );
+            }
             if was_stopping && !close_pending {
                 match db(&database, |s| {
                     s.end_subagents(&session.id, latte_work_protocol::SubagentStatus::Unknown)?;
@@ -3707,7 +3999,11 @@ async fn actor(
                         }
                     }
                     Err(e) => {
-                        eprintln!("cannot persist stopped state: {e}");
+                        tracing::error!(
+                            target: "latte_work_server::runtime",
+                            session_id = %session.id,
+                            "cannot persist stopped state: {e:#}"
+                        );
                         recovery = None;
                         if let Some(reply) = stop_reply.take() {
                             let _ = reply.send(Err(format!("停止状态保存失败：{e}")));
@@ -3728,7 +4024,11 @@ async fn actor(
                         s.state(&session.id, Status::Failed, Some(message))
                     })
                 {
-                    eprintln!("cannot persist terminal state: {e}");
+                    tracing::error!(
+                        target: "latte_work_server::runtime",
+                        session_id = %session.id,
+                        "cannot persist failed terminal state: {e:#}"
+                    );
                 }
             }
             if let Some(config) = recovery
@@ -3757,16 +4057,51 @@ async fn actor(
                 }
             }
         }
-        if immediate.is_none()
-            && db(&database, |s| s.unconfirmed_agent_close(&session.id))
-                .is_ok_and(|pending| pending.is_some())
+        if let Some((term_status, term_msg)) = process
+            .as_mut()
+            .and_then(|p| p.deferred_terminal_state.take())
         {
+            let unawaited = if !forwarded.is_empty() {
+                forwarded.drain_unawaited(|request_id| {
+                    process
+                        .as_ref()
+                        .is_some_and(|p| p.adapter.awaits_forwarded_reply(request_id))
+                })
+            } else {
+                Vec::new()
+            };
+            let should_pause = !(term_status == Status::Stopped && immediate.is_some());
+            let sid = session.id.clone();
+            if let Err(err) = db_async(&database, move |d| {
+                if should_pause && !d.queue_state(&sid)?.0 {
+                    d.pause_queue(&sid, Some("当前执行未完成，队列已暂停"))?;
+                }
+                if !unawaited.is_empty() {
+                    d.uncertain_forwarded_ids(&sid, &unawaited)?;
+                }
+                d.state(&sid, term_status, term_msg)
+            })
+            .await
+            {
+                tracing::error!(
+                    target: "latte_work_server::runtime",
+                    session_id = %session.id,
+                    "cannot persist deferred terminal state: {err:#}"
+                );
+            }
+        }
+        let mut snap = read_actor_snapshot(&read_pool, &database, &session.id)
+            .await
+            .ok();
+        if immediate.is_none() && snap.as_ref().is_some_and(|s| s.unconfirmed_close) {
             if process.is_some() || previous_status.as_ref().is_some_and(Status::active) {
-                let _ = db(&database, |s| {
-                    s.pause_queue(&session.id, Some(CLOSE_PENDING))?;
-                    s.end_subagents(&session.id, latte_work_protocol::SubagentStatus::Unknown)?;
-                    s.state(&session.id, Status::Unknown, Some(CLOSE_PENDING.into()))
-                });
+                let sid = session.id.clone();
+                let _ = db_async(&database, move |s| {
+                    s.pause_queue(&sid, Some(CLOSE_PENDING))?;
+                    s.end_subagents(&sid, latte_work_protocol::SubagentStatus::Unknown)?;
+                    s.state(&sid, Status::Unknown, Some(CLOSE_PENDING.into()))
+                })
+                .await;
             }
             for reply in opening.drain(..) {
                 let _ = reply.send(Err(CLOSE_PENDING.into()));
@@ -3787,8 +4122,15 @@ async fn actor(
                 let _ = reply.send(Err("Agent 会话未能打开，请重试".into()));
             }
         }
+        let mut queue_mutated = false;
         let queue_result = async {
-            let status = db(&database, |d| Ok(d.session(&session.id)?.status))?;
+            let mut status = match snap.as_ref() {
+                Some(s) => s.status.clone(),
+                None => {
+                    let sid = session.id.clone();
+                    actor_read(&read_pool, &database, move |d| Ok(d.session(&sid)?.status)).await?
+                }
+            };
             if previous_status
                 .as_ref()
                 .is_some_and(|s| s.active() || *s != status)
@@ -3796,12 +4138,15 @@ async fn actor(
                 && status != Status::Completed
                 && !(status == Status::Stopped && immediate.is_some())
             {
-                db(&database, |d| {
-                    if !d.queue_state(&session.id)?.0 {
-                        d.pause_queue(&session.id, Some("当前执行未完成，队列已暂停"))?;
+                let sid = session.id.clone();
+                db_async(&database, move |d| {
+                    if !d.queue_state(&sid)?.0 {
+                        d.pause_queue(&sid, Some("当前执行未完成，队列已暂停"))?;
                     }
                     Ok(())
-                })?;
+                })
+                .await?;
+                queue_mutated = true;
             }
             // Native completions can consume zero, one or several delivered
             // inputs. Never invent another turn or replay them at this boundary.
@@ -3815,28 +4160,34 @@ async fn actor(
                         .is_some_and(|p| p.adapter.awaits_forwarded_reply(request_id))
                 });
                 if !unawaited.is_empty() {
-                    db(&database, |d| {
-                        d.uncertain_forwarded_ids(&session.id, &unawaited)
-                    })?;
+                    let sid = session.id.clone();
+                    db_async(&database, move |d| {
+                        d.uncertain_forwarded_ids(&sid, &unawaited)
+                    })
+                    .await?;
+                    queue_mutated = true;
+                    let sid = session.id.clone();
+                    status =
+                        actor_read(&read_pool, &database, move |d| Ok(d.session(&sid)?.status))
+                            .await?;
                 }
             }
-            let status = db(&database, |d| Ok(d.session(&session.id)?.status))?;
             if immediate.is_some()
                 && !status.active()
                 && forwarded.is_empty()
                 && process.as_ref().is_none_or(Process::can_start_turn)
             {
                 let pending = immediate.take().expect("checked immediate");
+                queue_mutated = true;
                 if pending.reply.is_closed() {
-                    db(&database, |d| {
-                        if !d.queue_state(&session.id)?.0 {
-                            d.pause_queue(
-                                &session.id,
-                                Some("发送确认超时，队列已暂停，请核对后继续"),
-                            )?;
+                    let sid = session.id.clone();
+                    db_async(&database, move |d| {
+                        if !d.queue_state(&sid)?.0 {
+                            d.pause_queue(&sid, Some("发送确认超时，队列已暂停，请核对后继续"))?;
                         }
                         Ok(())
-                    })?;
+                    })
+                    .await?;
                 } else {
                     let mut reply = Some(pending.reply);
                     let result = async {
@@ -3866,20 +4217,29 @@ async fn actor(
                             },
                         )
                         .await?;
-                        queued_configs.retain(|id, _| {
-                            db(&database, |d| {
-                                Ok(d.queued(&session.id)?
-                                    .iter()
-                                    .any(|(e, _)| &e.request_id == id))
+                        let sid = session.id.clone();
+                        let remaining_ids: std::collections::HashSet<String> =
+                            actor_read(&read_pool, &database, move |d| {
+                                Ok(d.queued(&sid)?
+                                    .into_iter()
+                                    .map(|(e, _)| e.request_id)
+                                    .collect())
                             })
-                            .unwrap_or(false)
-                        });
-                        if db(&database, |d| {
-                            Ok(d.session(&session.id)?.status == Status::Failed)
-                        })? {
+                            .await
+                            .unwrap_or_default();
+                        queued_configs.retain(|id, _| remaining_ids.contains(id));
+                        let sid = session.id.clone();
+                        let (failed, queue_snap) = actor_read(&read_pool, &database, move |d| {
+                            Ok((
+                                d.session(&sid)?.status == Status::Failed,
+                                d.queue_snapshot(&sid)?,
+                            ))
+                        })
+                        .await?;
+                        if failed {
                             bail!("消息发送失败，请检查 Agent 状态");
                         }
-                        db(&database, |d| d.queue_snapshot(&session.id))
+                        Ok(queue_snap)
                     }
                     .await;
                     if let Some(reply) = reply {
@@ -3889,20 +4249,34 @@ async fn actor(
                     }
                 }
             }
-            let (status, paused) = db(&database, |d| {
-                Ok((
-                    d.session(&session.id)?.status,
-                    d.queue_state(&session.id)?.0,
-                ))
-            })?;
+            let (status, paused, queue_empty) =
+                if let Some(s) = snap.as_ref().filter(|_| !queue_mutated) {
+                    (s.status.clone(), s.queue_paused, s.queue_empty)
+                } else {
+                    let sid = session.id.clone();
+                    actor_read(&read_pool, &database, move |d| {
+                        let st = d.session(&sid)?.status;
+                        let p = d.queue_state(&sid)?.0;
+                        let empty = if p { true } else { d.queued(&sid)?.is_empty() };
+                        Ok((st, p, empty))
+                    })
+                    .await?
+                };
             if !paused
+                && !queue_empty
                 && immediate.is_none()
                 && forwarded.is_empty()
                 && !status.active()
                 && process.as_ref().is_none_or(Process::can_start_turn)
-                && let Some((entry, fingerprint)) =
-                    db(&database, |d| d.queued(&session.id))?.into_iter().next()
+                && let Some((entry, fingerprint)) = {
+                    let sid = session.id.clone();
+                    actor_read(&read_pool, &database, move |d| {
+                        Ok(d.queued(&sid)?.into_iter().next())
+                    })
+                    .await?
+                }
             {
+                queue_mutated = true;
                 let config = queued_configs
                     .remove(&entry.request_id)
                     .context("排队的执行配置需重新确认，请点击继续排队")?;
@@ -3924,9 +4298,12 @@ async fn actor(
                     || {},
                 )
                 .await?;
-                if db(&database, |d| {
-                    Ok(d.session(&session.id)?.status == Status::Failed)
-                })? {
+                let sid = session.id.clone();
+                if actor_read(&read_pool, &database, move |d| {
+                    Ok(d.session(&sid)?.status == Status::Failed)
+                })
+                .await?
+                {
                     bail!("排队消息未能开始执行，请核对后继续");
                 }
             }
@@ -3935,31 +4312,85 @@ async fn actor(
         .await;
         if let Err(error) = queue_result {
             forwarded.clear();
-            let _ = db(&database, |d| d.uncertain_forwarded(&session.id));
-            let _ = db(&database, |d| {
-                d.pause_queue(&session.id, Some(&error.to_string()))
-            });
+            queue_mutated = true;
+            let sid = session.id.clone();
+            let err_msg = error.to_string();
+            let _ = db_async(&database, move |d| {
+                let _ = d.uncertain_forwarded(&sid);
+                d.pause_queue(&sid, Some(&err_msg))
+            })
+            .await;
         }
-        let queue_idle = db(&database, |d| {
-            Ok(d.queue_state(&session.id)?.0 || d.queued(&session.id)?.is_empty())
-        })
-        .unwrap_or(false);
+        if queue_mutated || snap.is_none() {
+            snap = read_actor_snapshot(&read_pool, &database, &session.id)
+                .await
+                .ok();
+        }
+        if let Some(s) = snap.as_ref() {
+            previous_status = Some(s.status.clone());
+        }
+        let queue_idle = snap
+            .as_ref()
+            .is_some_and(|s| s.queue_paused || s.queue_empty);
         let is_safe_to_close = queue_idle
             && immediate.is_none()
             && forwarded.is_empty()
             && process.as_ref().is_none_or(Process::idle_for_close);
-        safe_to_close.store(is_safe_to_close, Ordering::SeqCst);
+        let prev_safe = safe_to_close.swap(is_safe_to_close, Ordering::SeqCst);
+        let cur_open = session_open.load(Ordering::SeqCst);
+        if prev_safe != is_safe_to_close || last_reported_open != Some(cur_open) {
+            last_reported_open = Some(cur_open);
+            state_hub.bump_runtime(&session.id);
+        }
         let process_idle_candidate = is_safe_to_close
             && opening.is_empty()
             && queued_configs.is_empty()
             && process.as_ref().is_some_and(|p| {
                 p.transport.is_some() && p.state.ready && p.rename_reply.is_none()
             })
-            && db(&database, |s| {
-                Ok(s.pending_side_write(&session.id)?.is_none()
-                    && s.unconfirmed_agent_close(&session.id)?.is_none())
-            })
-            .unwrap_or(false);
+            && snap
+                .as_ref()
+                .is_some_and(|s| !s.pending_side_write && !s.unconfirmed_close);
+        if process
+            .as_ref()
+            .is_some_and(|p| p.completed_stop_reply.is_some() && p.interrupt_ack_pending)
+            && let Some(p) = process.as_mut()
+            && let Ok(Ok(Some(lines))) =
+                tokio::time::timeout(Duration::from_millis(25), p.next_messages()).await
+        {
+            let mut ack_actions = Vec::new();
+            for (line, sideband) in &lines {
+                if let Ok(step) = p.adapter.advance(if *sideband {
+                    Input::Sideband(line)
+                } else {
+                    Input::Message(line)
+                }) {
+                    ack_actions.extend(step);
+                }
+            }
+            if !ack_actions.is_empty() {
+                let consumed: Vec<_> = ack_actions
+                    .iter()
+                    .filter_map(|action| match action {
+                        Action::InputsConsumed(ids) => Some(ids.as_slice()),
+                        _ => None,
+                    })
+                    .flatten()
+                    .cloned()
+                    .chain(ack_actions.iter().filter_map(|action| match action {
+                        Action::InputRejected { request_id, .. } => Some(request_id.clone()),
+                        _ => None,
+                    }))
+                    .collect();
+                let _ = p.apply(ack_actions, &database, &session.id).await;
+                for cid in consumed {
+                    forwarded.remove(&cid);
+                }
+            }
+        }
+        if let Some(reply) = process.as_mut().and_then(|p| p.completed_stop_reply.take()) {
+            let _ = reply.send(Ok(()));
+        }
         let auxiliary_idle = process_idle_candidate
             && process.as_ref().is_some_and(|p| {
                 p.title_job
@@ -3995,6 +4426,7 @@ async fn actor(
     if let Some(p) = process.as_mut() {
         let _ = p.close_confirmed(&database, &session.id).await;
     }
+    state_hub.bump_runtime(&session.id);
 }
 async fn deadline(at: Option<tokio::time::Instant>) {
     match at {
@@ -5144,5 +5576,48 @@ mod tests {
             parse_idle_session_ttl(Some("120000")),
             Some(Duration::from_secs(120))
         );
+    }
+
+    #[tokio::test]
+    async fn actor_snapshot_reads_bypass_global_sqlite_writer_mutex() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("state.sqlite")).unwrap();
+        let read_pool = store.open_read_pool(2).unwrap();
+        let project = store.add_project(dir.path()).unwrap();
+        let session = store
+            .create_session(project.id.clone(), "codex".into())
+            .unwrap();
+        let database = Arc::new(Mutex::new(store));
+        let shared = db_async(&database, |s| Ok(s.shared_read_pool()))
+            .await
+            .unwrap();
+        assert!(shared.is_some());
+
+        // Hold the global SQLite writer mutex on a separate thread across the async read
+        // to prove actor hot-loop state queries never contend with slow disk writes.
+        let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let db_for_holder = Arc::clone(&database);
+        let holder = std::thread::spawn(move || {
+            let _writer_held = db_for_holder.lock().unwrap();
+            let _ = locked_tx.send(());
+            let _ = release_rx.recv();
+        });
+        locked_rx.recv().unwrap();
+        let snap = tokio::time::timeout(
+            Duration::from_secs(1),
+            read_actor_snapshot(&shared, &database, &session.id),
+        )
+        .await
+        .expect("actor snapshot read must not block on global SQLite writer lock")
+        .unwrap();
+        let _ = release_tx.send(());
+        holder.join().unwrap();
+        drop(read_pool);
+
+        assert_eq!(snap.status, session.status);
+        assert!(snap.queue_empty);
+        assert!(!snap.unconfirmed_close);
+        assert!(!snap.pending_side_write);
     }
 }

@@ -42,8 +42,8 @@ interface SessionSubagentUiState {
   processMemory: Map<string, Map<string, boolean>>;
 }
 
-export const DEFAULT_MAX_SUBAGENT_CACHE_ENTRIES = 64;
-export const DEFAULT_MAX_SUBAGENT_CACHE_BYTES = 64 * 1024 * 1024;
+export const DEFAULT_MAX_SUBAGENT_CACHE_ENTRIES = 24;
+export const DEFAULT_MAX_SUBAGENT_CACHE_BYTES = 16 * 1024 * 1024;
 const MAX_UI_SESSIONS = 32;
 
 function entryKey(hostId: string, sessionId: string, taskId: string) {

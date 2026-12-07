@@ -157,12 +157,21 @@ struct Pattern {
 }
 pub struct Redactor {
     patterns: Vec<Pattern>,
+    automaton: Option<aho_corasick::AhoCorasick>,
+    max_len: usize,
 }
 impl Redactor {
     pub fn new(values: impl IntoIterator<Item = String>) -> Self {
-        let patterns: BTreeSet<_> = values.into_iter().filter(|v| !v.is_empty()).collect();
+        let unique: BTreeSet<_> = values.into_iter().filter(|v| !v.is_empty()).collect();
+        let max_len = unique.iter().map(String::len).max().unwrap_or(0);
+        let automaton = (!unique.is_empty()).then(|| {
+            aho_corasick::AhoCorasick::builder()
+                .match_kind(aho_corasick::MatchKind::Standard)
+                .build(unique.iter().map(String::as_bytes))
+                .expect("bounded secret set builds automaton")
+        });
         Self {
-            patterns: patterns
+            patterns: unique
                 .into_iter()
                 .map(|text| {
                     let bytes = text.as_bytes();
@@ -180,6 +189,8 @@ impl Redactor {
                     Pattern { text, prefixes }
                 })
                 .collect(),
+            automaton,
+            max_len,
         }
     }
 
@@ -188,80 +199,68 @@ impl Redactor {
     /// escape: streaming must wait for that token before replacing the match.
     /// Metadata is bounded by the input record, not the number of matches.
     fn complete(&self, text: &str, streaming: bool) -> (String, usize, usize) {
-        if self.patterns.is_empty() {
+        let Some(automaton) = &self.automaton else {
             return (String::new(), 0, text.len());
-        }
+        };
         let decoded = text.contains('\\').then(|| Decoded::new(text));
         let limit = decoded
             .as_ref()
             .filter(|_| streaming)
             .and_then(|decoded| {
                 let partial = decoded.partial?;
-                self.patterns
-                    .iter()
-                    .filter_map(|pattern| {
-                        // Only this bounded tail can contain a raw match that
-                        // extends into the incomplete token.
-                        let from = partial.saturating_sub(pattern.text.len() - 1);
-                        pattern
-                            .matches(&text.as_bytes()[from..])
-                            .find(|(_, end)| from + end > partial)
-                            .map(|(start, _)| decoded.source_boundary(from + start))
-                    })
+                let from = partial.saturating_sub(self.max_len.saturating_sub(1));
+                automaton
+                    .find_overlapping_iter(&text.as_bytes()[from..])
+                    .filter(|m| from + m.end() > partial)
+                    .map(|m| decoded.source_boundary(from + m.start()))
                     .min()
             })
             .unwrap_or(text.len());
-        let mut matches = Vec::new();
-        for pattern in &self.patterns {
-            let raw: Box<dyn Iterator<Item = (usize, usize)>> =
-                Box::new(pattern.matches(text.as_bytes()).map(|(start, end)| {
-                    decoded.as_ref().map_or((start, end), |decoded| {
-                        (
-                            decoded.source_boundary(start),
-                            decoded.source_boundary_after(end, text.len()),
-                        )
-                    })
-                }));
-            matches.push(raw.peekable());
-            if let Some(decoded) = &decoded {
-                let escaped: Box<dyn Iterator<Item = (usize, usize)>> = Box::new(
-                    pattern
-                        .matches(decoded.text.as_bytes())
-                        .map(|(start, end)| {
-                            (decoded.source_offset(start), decoded.source_offset(end))
-                        }),
-                );
-                matches.push(escaped.peekable());
+
+        let mut spans = Vec::new();
+        for m in automaton.find_overlapping_iter(text.as_bytes()) {
+            let (start, end) = decoded.as_ref().map_or((m.start(), m.end()), |decoded| {
+                (
+                    decoded.source_boundary(m.start()),
+                    decoded.source_boundary_after(m.end(), text.len()),
+                )
+            });
+            if start < limit {
+                spans.push((start, end.min(limit)));
             }
         }
-        let mut output = String::new();
-        let mut end = 0;
-        loop {
-            let next = matches
-                .iter_mut()
-                .filter_map(|m| m.peek().copied())
-                .min_by_key(|(start, end)| (*start, std::cmp::Reverse(*end)));
-            let Some((start, next_end)) = next else { break };
+        if let Some(decoded) = &decoded {
+            for m in automaton.find_overlapping_iter(decoded.text.as_bytes()) {
+                let start = decoded.source_offset(m.start());
+                let end = decoded.source_offset(m.end());
+                if start < limit {
+                    spans.push((start, end.min(limit)));
+                }
+            }
+        }
+        if spans.is_empty() {
+            return (String::new(), 0, limit);
+        }
+        spans.sort_unstable_by_key(|&(start, end)| (start, std::cmp::Reverse(end)));
+
+        let mut output = String::with_capacity(text.len());
+        let mut emitted_end = 0;
+        let mut idx = 0;
+        while idx < spans.len() {
+            let (start, mut group_end) = spans[idx];
             if start >= limit {
                 break;
             }
-            output.push_str(&text[end..start]);
-            output.push_str(MASK);
-            end = next_end.min(limit);
-            loop {
-                let previous = end;
-                for matches in &mut matches {
-                    while matches.peek().is_some_and(|(start, _)| *start < end) {
-                        let (_, next_end) = matches.next().expect("peeked match");
-                        end = end.max(next_end.min(limit));
-                    }
-                }
-                if end == previous {
-                    break;
-                }
+            idx += 1;
+            while idx < spans.len() && spans[idx].0 < group_end {
+                group_end = group_end.max(spans[idx].1);
+                idx += 1;
             }
+            output.push_str(&text[emitted_end..start]);
+            output.push_str(MASK);
+            emitted_end = group_end;
         }
-        (output, end, limit)
+        (output, emitted_end, limit)
     }
 
     pub fn text(&self, text: &str) -> String {
@@ -278,12 +277,7 @@ impl Redactor {
         input.push_str(text);
         let (mut output, end, limit) = self.complete(&input, true);
         let remaining = &input[end..];
-        let max = self
-            .patterns
-            .iter()
-            .map(|p| p.text.len())
-            .max()
-            .unwrap_or(0);
+        let max = self.max_len;
         if max == 0 {
             output.push_str(remaining);
             return output;
@@ -411,30 +405,6 @@ impl Redactor {
 }
 
 impl Pattern {
-    fn matches<'a>(&'a self, text: &'a [u8]) -> impl Iterator<Item = (usize, usize)> + 'a {
-        let bytes = self.text.as_bytes();
-        let mut at = 0;
-        let mut length = 0;
-        std::iter::from_fn(move || {
-            while let Some(&byte) = text.get(at) {
-                at += 1;
-                while length > 0 && byte != bytes[length] {
-                    length = self.prefixes[length - 1];
-                }
-                if byte == bytes[length] {
-                    length += 1;
-                }
-                if length == bytes.len() {
-                    // Keep the matched suffix so the next occurrence may
-                    // overlap this one, unlike str::match_indices.
-                    length = self.prefixes[length - 1];
-                    return Some((at - bytes.len(), at));
-                }
-            }
-            None
-        })
-    }
-
     fn suffix_prefix(&self, text: &str) -> usize {
         let bytes = self.text.as_bytes();
         let suffix = text.as_bytes();
