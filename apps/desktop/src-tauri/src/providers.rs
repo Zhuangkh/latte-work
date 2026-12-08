@@ -19,6 +19,28 @@ struct ProvidersFileStamp {
     dev: u64,
     #[cfg(unix)]
     ino: u64,
+    #[cfg(windows)]
+    volume: u64,
+    #[cfg(windows)]
+    file_id: [u8; 16],
+}
+
+impl ProvidersFileStamp {
+    fn absent() -> Self {
+        Self {
+            exists: false,
+            len: 0,
+            modified_nanos: 0,
+            #[cfg(unix)]
+            dev: 0,
+            #[cfg(unix)]
+            ino: 0,
+            #[cfg(windows)]
+            volume: 0,
+            #[cfg(windows)]
+            file_id: [0; 16],
+        }
+    }
 }
 
 struct CachedProviderView {
@@ -39,22 +61,41 @@ fn provider_cache() -> &'static Mutex<ProviderCacheState> {
     PROVIDER_CACHE.get_or_init(|| Mutex::new(ProviderCacheState::default()))
 }
 
+fn providers_file_path(directory: &Path) -> PathBuf {
+    #[cfg(windows)]
+    {
+        directory.join("private-providers").join("providers.json")
+    }
+    #[cfg(not(windows))]
+    {
+        directory.join("providers.json")
+    }
+}
+
 /// Fingerprints `providers.json` exclusively so sibling activity in `config/`
 /// (such as `pending-resources/`, `browser-downloads.json`, or `hosts.json`)
 /// never triggers spurious reloads, while atomic temp-file replacements are
-/// detected immediately even within the same timestamp tick via inode change.
+/// detected immediately even within the same timestamp tick via inode/file-id change.
 fn compute_providers_stamp(directory: &Path) -> ProvidersFileStamp {
-    let path = directory.join("providers.json");
+    let path = providers_file_path(directory);
     let Ok(meta) = path.symlink_metadata() else {
-        return ProvidersFileStamp {
-            exists: false,
-            len: 0,
-            modified_nanos: 0,
-            #[cfg(unix)]
-            dev: 0,
-            #[cfg(unix)]
-            ino: 0,
+        return ProvidersFileStamp::absent();
+    };
+    if !meta.is_file() || latte_work_platform::fs::is_link(&meta) {
+        return ProvidersFileStamp::absent();
+    }
+    #[cfg(windows)]
+    let (meta, volume, file_id) = {
+        let Ok(file) = std::fs::File::open(&path) else {
+            return ProvidersFileStamp::absent();
         };
+        let Ok(file_meta) = file.metadata() else {
+            return ProvidersFileStamp::absent();
+        };
+        let Ok(identity) = latte_work_platform::fs::file_identity(&file) else {
+            return ProvidersFileStamp::absent();
+        };
+        (file_meta, identity.volume, identity.file_id)
     };
     let modified_nanos = meta
         .modified()
@@ -69,6 +110,10 @@ fn compute_providers_stamp(directory: &Path) -> ProvidersFileStamp {
         dev: meta.dev(),
         #[cfg(unix)]
         ino: meta.ino(),
+        #[cfg(windows)]
+        volume,
+        #[cfg(windows)]
+        file_id,
     }
 }
 
