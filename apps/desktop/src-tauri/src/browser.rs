@@ -853,10 +853,16 @@ async fn prepare_external_app(
             "triggeredAtUs": captured.triggered_at_us,
         });
         let bridge_view = app.get_webview("main").or_else(|| app.get_webview(name))?;
-        let (result, _) =
-            super::browser_native::run(&bridge_view, "resolve-app", &query.to_string(), false)
-                .await
-                .ok()?;
+        let (result, _) = super::browser_native::run(
+            &bridge_view,
+            "resolve-app",
+            &query.to_string(),
+            false,
+            false,
+            &Default::default(),
+        )
+        .await
+        .ok()?;
         if result.get("installed").and_then(serde_json::Value::as_bool) != Some(true) {
             return None;
         }
@@ -1270,7 +1276,15 @@ pub async fn browser_open_external_app(
             "appPath": resolved.app_path,
             "bundleId": resolved.bundle_id,
         });
-        super::browser_native::run(&view, "open-app", &payload.to_string(), false).await?;
+        super::browser_native::run(
+            &view,
+            "open-app",
+            &payload.to_string(),
+            false,
+            false,
+            &Default::default(),
+        )
+        .await?;
         Ok(())
     }
     #[cfg(not(target_os = "macos"))]
