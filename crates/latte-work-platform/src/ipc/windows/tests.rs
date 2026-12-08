@@ -80,6 +80,44 @@ async fn case_and_extended_path_aliases_share_endpoint_and_singleton() {
 }
 
 #[tokio::test]
+async fn bind_refuses_an_existing_first_pipe_instance() {
+    tokio::time::timeout(LIMIT, async {
+        let root = tempfile::tempdir().unwrap();
+        let endpoint = PublicEndpoint::prepare(root.path()).unwrap();
+        let first = control::listen(&endpoint.address()).unwrap();
+        let error = endpoint.bind().await.unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied, "{error}");
+        assert!(!ipc::daemon_absent(&error));
+        drop(first);
+        let _listener = endpoint.bind().await.unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn disconnected_client_is_rejected_and_next_client_is_authenticated() {
+    tokio::time::timeout(LIMIT, async {
+        let root = tempfile::tempdir().unwrap();
+        let endpoint = PublicEndpoint::prepare(root.path()).unwrap();
+        let listener = endpoint.bind().await.unwrap();
+        drop(control::connect_file_once(&endpoint.address()).unwrap());
+        let error = listener.accept().await.unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied, "{error}");
+        assert!(error.to_string().contains("client identity"), "{error}");
+        let (client, server) = tokio::join!(endpoint.connect(LIMIT), listener.accept());
+        let mut client = client.unwrap();
+        let mut server = server.unwrap();
+        client.write_all(b"ok").await.unwrap();
+        let mut data = [0; 2];
+        server.read_exact(&mut data).await.unwrap();
+        assert_eq!(&data, b"ok");
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
 async fn busy_pipe_is_bounded_and_does_not_look_absent() {
     let root = tempfile::tempdir().unwrap();
     let endpoint = PublicEndpoint::prepare(root.path()).unwrap();

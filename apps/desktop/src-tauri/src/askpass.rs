@@ -152,6 +152,39 @@ mod imp {
             self.task.abort();
         }
     }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use std::{io::Read, time::Duration};
+
+        #[tokio::test]
+        async fn a_disconnected_peer_does_not_consume_the_askpass_challenge() {
+            tokio::time::timeout(Duration::from_secs(5), async {
+                let askpass = Askpass::start("test-password".into()).unwrap();
+                let name = askpass.target().to_str().unwrap();
+                drop(latte_work_platform::pipe::connect_file_once(name).unwrap());
+                let mut client = loop {
+                    match latte_work_platform::pipe::connect_file_once(name) {
+                        Ok(client) => break client,
+                        Err(error) if error.raw_os_error() == Some(231) => {
+                            tokio::time::sleep(Duration::from_millis(10)).await;
+                        }
+                        Err(error) => panic!("helper connection failed: {error}"),
+                    }
+                };
+                tokio::task::spawn_blocking(move || {
+                    let mut bytes = [0; 14];
+                    client.read_exact(&mut bytes).unwrap();
+                    assert_eq!(&bytes, b"test-password\0");
+                })
+                .await
+                .unwrap();
+            })
+            .await
+            .unwrap();
+        }
+    }
 }
 
 pub use imp::Askpass;

@@ -1,11 +1,11 @@
-//! One-shot private pipes. The listener reuses the control-channel DACL and
-//! authenticates the same user before handing out a stream, so a
-//! different local process cannot read a transient handshake secret.
+//! One-shot private pipes. The listener uses the control-channel DACL and
+//! authenticates the peer's user before returning its stream.
 use crate::control;
 use std::{
+    hash::{BuildHasher, RandomState},
     io,
     sync::atomic::{AtomicU64, Ordering},
-    time::{SystemTime, UNIX_EPOCH},
+    time::Duration,
 };
 
 static NEXT: AtomicU64 = AtomicU64::new(0);
@@ -34,13 +34,12 @@ impl PrivatePipe {
                 "pipe tag must be lowercase ASCII alphanumeric or '-'",
             ));
         }
-        let unique = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|elapsed| elapsed.as_nanos())
-            .unwrap_or_default()
-            ^ u128::from(std::process::id())
-            ^ u128::from(NEXT.fetch_add(1, Ordering::Relaxed));
-        let name = format!(r"\\.\pipe\latte-work-{tag}-{unique:x}");
+        // RandomState keys its hashes from system entropy. Use both halves in the name.
+        let sequence = NEXT.fetch_add(1, Ordering::Relaxed);
+        let key = RandomState::new();
+        let high = key.hash_one((sequence, 0u8));
+        let low = key.hash_one((sequence, 1u8));
+        let name = format!(r"\\.\pipe\latte-work-{tag}-{high:016x}{low:016x}");
         let listener = control::listen(&name)?;
         Ok(Self {
             name,
@@ -56,9 +55,7 @@ impl PrivatePipe {
     /// Accept one authenticated client. The stream is returned only after the
     /// kernel-reported peer token matches the current user.
     pub async fn accept_once(&self) -> io::Result<PrivateStream> {
-        let stream = self.listener.accept().await?;
-        control::verify_peer(&stream)?;
-        Ok(stream)
+        authenticate(self.listener.accept().await?)
     }
 
     /// Node/libuv clients need one read before Windows permits impersonation.
@@ -70,22 +67,37 @@ impl PrivatePipe {
         if pending.is_none() {
             *pending = Some(self.listener.accept().await?);
         }
-        let prefix = tokio::time::timeout(std::time::Duration::from_secs(5), async {
-            let stream = pending.as_mut().expect("accepted private stream");
-            let mut prefix = [0];
-            stream.read_exact(&mut prefix).await?;
-            control::verify_peer(stream)?;
-            Ok::<_, io::Error>(prefix[0])
-        })
+        let mut prefix = [0];
+        let read = tokio::time::timeout(
+            Duration::from_secs(5),
+            pending
+                .as_mut()
+                .expect("accepted private stream")
+                .read_exact(&mut prefix),
+        )
         .await
-        .map_err(|_| {
-            io::Error::new(io::ErrorKind::TimedOut, "private pipe handshake timed out")
-        })??;
-        Ok((
-            pending.take().expect("authenticated private stream"),
-            prefix,
-        ))
+        .unwrap_or_else(|_| {
+            Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "private pipe handshake timed out",
+            ))
+        });
+        // External cancellation before this point leaves the stream for the next call.
+        let stream = pending.take().expect("accepted private stream");
+        if let Err(error) = read {
+            stream.evade_limbo();
+            return Err(error);
+        }
+        Ok((authenticate(stream)?, prefix[0]))
     }
+}
+
+fn authenticate(stream: PrivateStream) -> io::Result<PrivateStream> {
+    if let Err(error) = control::verify_peer(&stream) {
+        stream.evade_limbo();
+        return Err(io::Error::new(io::ErrorKind::PermissionDenied, error));
+    }
+    Ok(stream)
 }
 
 /// Synchronous connect for helper processes that run before the async runtime.
@@ -98,6 +110,66 @@ mod tests {
     use super::*;
     use std::io::Read;
     use tokio::io::AsyncWriteExt;
+
+    #[tokio::test]
+    async fn accept_once_rejects_closed_peer_then_accepts_next_client() {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let pipe = PrivatePipe::bind("accept-once").unwrap();
+            drop(connect_file_once(pipe.name()).unwrap());
+            let error = pipe.accept_once().await.unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::PermissionDenied, "{error}");
+            let _client = connect_file_once(pipe.name()).unwrap();
+            pipe.accept_once().await.unwrap().evade_limbo();
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn prefix_accept_recovers_from_eof_and_handshake_timeout() {
+        use std::io::Write;
+        tokio::time::timeout(Duration::from_secs(15), async {
+            let pipe = PrivatePipe::bind("prefix-recovery").unwrap();
+            drop(connect_file_once(pipe.name()).unwrap());
+            assert!(pipe.accept_with_prefix().await.is_err());
+            let mut closed = connect_file_once(pipe.name()).unwrap();
+            closed.write_all(b"x").unwrap();
+            drop(closed);
+            let error = pipe.accept_with_prefix().await.unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+            let idle = connect_file_once(pipe.name()).unwrap();
+            let error = pipe.accept_with_prefix().await.unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+            let mut client = connect_file_once(pipe.name()).unwrap();
+            client.write_all(b"x").unwrap();
+            let (stream, prefix) = pipe.accept_with_prefix().await.unwrap();
+            assert_eq!(prefix, b'x');
+            stream.evade_limbo();
+            drop(idle);
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn cancelling_prefix_accept_preserves_the_connected_client() {
+        use std::io::Write;
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let pipe = PrivatePipe::bind("prefix-cancel").unwrap();
+            let mut client = connect_file_once(pipe.name()).unwrap();
+            assert!(
+                tokio::time::timeout(Duration::from_millis(50), pipe.accept_with_prefix())
+                    .await
+                    .is_err()
+            );
+            client.write_all(b"y").unwrap();
+            let (stream, prefix) = pipe.accept_with_prefix().await.unwrap();
+            assert_eq!(prefix, b'y');
+            stream.evade_limbo();
+        })
+        .await
+        .unwrap();
+    }
 
     #[tokio::test]
     async fn a_flushed_pipe_closes_the_client_with_eof() {

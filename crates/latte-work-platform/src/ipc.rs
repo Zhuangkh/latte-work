@@ -51,8 +51,8 @@ impl Endpoint {
             .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "IPC connection timed out"))??;
         Ok(Stream {
             inner,
-            _server: None,
-            _endpoint: self.clone(),
+            server: None,
+            endpoint: self.clone(),
         })
     }
 
@@ -141,25 +141,40 @@ impl Listener {
         let inner = self.inner.accept(&self.lease.endpoint.0).await?;
         Ok(Stream {
             inner,
-            _server: Some(self.lease.clone()),
-            _endpoint: self.lease.endpoint.clone(),
+            server: Some(self.lease.clone()),
+            endpoint: self.lease.endpoint.clone(),
         })
     }
 }
 
-/// Owns its directory guard and (for accepted connections) server lease until all
-/// split halves drop. Half-close is not portable; dropping both halves closes IPC.
+/// Split halves and peer probes retain the directory guard and, on the server,
+/// the singleton lease until the last connection handle drops. Half-close is not portable.
 #[derive(Debug)]
 pub struct Stream {
     inner: backend::Stream,
+    server: Option<Arc<ServerLock>>,
+    endpoint: Endpoint,
+}
+
+/// A liveness probe owns a duplicate of the connection and its endpoint guards.
+pub struct PeerProbe {
+    inner: backend::PeerProbe,
     _server: Option<Arc<ServerLock>>,
     _endpoint: Endpoint,
 }
-pub use backend::PeerProbe;
+impl PeerProbe {
+    pub fn check(&mut self) -> io::Result<()> {
+        self.inner.check()
+    }
+}
 
 impl Stream {
     pub fn peer_probe(&self) -> io::Result<PeerProbe> {
-        backend::peer_probe(&self.inner)
+        Ok(PeerProbe {
+            inner: backend::peer_probe(&self.inner)?,
+            _server: self.server.clone(),
+            _endpoint: self.endpoint.clone(),
+        })
     }
 
     pub fn into_split(self) -> (ReadHalf<Self>, WriteHalf<Self>) {

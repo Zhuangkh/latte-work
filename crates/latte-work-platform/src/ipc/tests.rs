@@ -97,6 +97,30 @@ async fn live_split_connections_retain_server_lock_after_listener_closes() {
 }
 
 #[tokio::test]
+async fn accepted_peer_probe_retains_server_lock_until_dropped() {
+    tokio::time::timeout(LIMIT, async {
+        let root = tempfile::tempdir().unwrap();
+        let endpoint = Endpoint::prepare(root.path()).unwrap();
+        let listener = endpoint.bind().await.unwrap();
+        let (client, server) = tokio::join!(endpoint.connect(LIMIT), listener.accept());
+        let client = client.unwrap();
+        let server = server.unwrap();
+        let mut probe = server.peer_probe().unwrap();
+        drop((server, listener));
+        probe.check().unwrap();
+        assert!(matches!(
+            endpoint.try_lock_server(),
+            Err(TryLockError::WouldBlock)
+        ));
+        drop(probe);
+        let _guard = endpoint.try_lock_server().unwrap();
+        drop(client);
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
 async fn multiple_child_processes_use_the_same_authenticated_endpoint() {
     let root = tempfile::tempdir().unwrap();
     let endpoint = Endpoint::prepare(root.path()).unwrap();

@@ -26,10 +26,8 @@ impl Drop for Copy {
     }
 }
 fn validate(name: &str, data: &[u8], limit: usize) -> Result<(), String> {
-    if name.is_empty()
+    if latte_work_platform::paths::file_name(name).is_err()
         || name.len() > 256
-        || name.contains(['/', '\\', '\0'])
-        || matches!(name, "." | "..")
         || name.chars().any(char::is_control)
         || data.len() > limit
     {
@@ -37,6 +35,44 @@ fn validate(name: &str, data: &[u8], limit: usize) -> Result<(), String> {
     }
     Ok(())
 }
+#[cfg(not(target_os = "macos"))]
+fn validate_system_format(name: &str, data: &[u8]) -> Result<(), String> {
+    let extension = std::path::Path::new(name)
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    let allowed = match extension.as_str() {
+        "pdf" => data.starts_with(b"%PDF-"),
+        "png" => data.starts_with(b"\x89PNG\r\n\x1a\n"),
+        "jpg" | "jpeg" => data.starts_with(b"\xff\xd8\xff"),
+        "gif" => data.starts_with(b"GIF87a") || data.starts_with(b"GIF89a"),
+        "webp" => data.starts_with(b"RIFF") && data.get(8..12) == Some(b"WEBP"),
+        "bmp" => data.starts_with(b"BM"),
+        "tif" | "tiff" => data.starts_with(b"II*\0") || data.starts_with(b"MM\0*"),
+        "webm" => data.starts_with(b"\x1a\x45\xdf\xa3"),
+        "wav" => data.starts_with(b"RIFF") && data.get(8..12) == Some(b"WAVE"),
+        "flac" => data.starts_with(b"fLaC"),
+        "ogg" | "oga" | "ogv" | "opus" => data.starts_with(b"OggS\0"),
+        "mp4" | "m4v" | "mov" | "m4a" => {
+            data.get(4..8) == Some(b"ftyp")
+                && data.first_chunk::<4>().is_some_and(|size| {
+                    (16..=data.len()).contains(&(u32::from_be_bytes(*size) as usize))
+                })
+        }
+        "txt" | "md" | "json" => std::str::from_utf8(data).is_ok_and(|text| {
+            text.chars()
+                .all(|c| !c.is_control() || matches!(c, '\r' | '\n' | '\t'))
+        }),
+        _ => false,
+    };
+    if allowed {
+        Ok(())
+    } else {
+        Err("此文件类型或内容不支持系统预览".into())
+    }
+}
+
 /// Keep the cache bounded even after forced exits that skip `Copy::drop`.
 fn prune(root: &std::path::Path) {
     let Ok(entries) = std::fs::read_dir(root) else {
@@ -72,6 +108,11 @@ fn local_copy(app: &tauri::AppHandle, name: String, data: Vec<u8>) -> Result<Cop
     }
     prune(&root);
     let folder = root.join(uuid::Uuid::new_v4().to_string());
+    let path = folder.join(&name);
+    let thumbnail = folder.join(format!("{name}.png"));
+    if path.parent() != Some(folder.as_path()) || thumbnail.parent() != Some(folder.as_path()) {
+        return Err("预览文件名无效".into());
+    }
     std::fs::create_dir(&folder).map_err(|e| e.to_string())?;
     #[cfg(unix)]
     {
@@ -80,8 +121,8 @@ fn local_copy(app: &tauri::AppHandle, name: String, data: Vec<u8>) -> Result<Cop
             .map_err(|e| e.to_string())?;
     }
     let copy = Copy {
-        path: folder.join(&name),
-        thumbnail: folder.join(format!("{name}.png")),
+        path,
+        thumbnail,
         folder,
     };
     std::fs::write(&copy.path, data).map_err(|e| e.to_string())?;
@@ -188,13 +229,15 @@ pub async fn system_preview(
     {
         return Err("应用正在退出".into());
     }
+    #[cfg(not(target_os = "macos"))]
+    validate_system_format(&name, &data)?;
+    static PREVIEWS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
+    let permit = PREVIEWS
+        .try_acquire()
+        .map_err(|_| "已有两个来源在系统预览中".to_string())?;
     let copy = local_copy(&app, name, data)?;
     #[cfg(target_os = "macos")]
     {
-        static PREVIEWS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
-        let permit = PREVIEWS
-            .try_acquire()
-            .map_err(|_| "已有两个来源在系统预览中，请先关闭其中一个".to_string())?;
         let mut child = quicklook()
             .arg("-p")
             .arg(&copy.path)
@@ -222,7 +265,46 @@ pub async fn system_preview(
             // The external app owns the file; keep the copy bounded and delete it on quit.
             tokio::time::sleep(std::time::Duration::from_secs(3600)).await;
             drop(copy);
+            drop(permit);
         }));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    #[cfg(windows)]
+    #[test]
+    fn preview_name_must_be_an_unambiguous_windows_file_name() {
+        for name in [
+            "C:payload.exe",
+            "doc.pdf:stream",
+            "file.",
+            "file ",
+            "CON",
+            "COM1.txt",
+        ] {
+            assert!(super::validate(name, b"", 0).is_err(), "{name}");
+        }
+        assert!(super::validate("说明.pdf", b"", 0).is_ok());
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn system_format_checks_the_final_extension_and_content() {
+        for ext in [
+            "exe", "msi", "lnk", "scr", "cpl", "chm", "jar", "bat", "cmd", "ps1", "vbs", "hta",
+            "js", "wsf", "reg", "desktop", "html", "svg",
+        ] {
+            assert!(
+                super::validate_system_format(&format!("document.pdf.{ext}"), b"%PDF-1.7").is_err(),
+                "{ext}"
+            );
+        }
+        assert!(super::validate_system_format("document.PDF", b"%PDF-1.7").is_ok());
+        assert!(super::validate_system_format("document.pdf", b"MZ").is_err());
+        assert!(super::validate_system_format("note.txt", b"hello\0").is_err());
+        assert!(super::validate_system_format("note.txt", "你好\n".as_bytes()).is_ok());
+        assert!(super::validate_system_format("image.webp", b"RIFF\x00\x00\x00\x00WAVE").is_err());
+    }
 }

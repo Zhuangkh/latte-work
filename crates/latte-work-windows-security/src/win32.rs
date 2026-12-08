@@ -155,10 +155,15 @@ fn resume_initial_threads(child_id: u32) -> io::Result<()> {
     let mut count = 0;
     while found != 0 {
         count += 1;
-        if count > 65_536 {
+        if count > 1_048_576 {
             return Err(io::Error::other("thread snapshot exceeds limit"));
         }
         if entry.th32OwnerProcessID == child_id {
+            if threads.len() >= 64 {
+                return Err(io::Error::other(
+                    "suspended child thread count exceeds limit",
+                ));
+            }
             // SAFETY: OpenThread validates the snapshot ID; inheritance is disabled.
             let raw = unsafe {
                 OpenThread(
@@ -745,6 +750,9 @@ pub(crate) fn verify_pipe_peer(pipe: BorrowedHandle<'_>) -> io::Result<u32> {
     if pipe_peer_pid(pipe)? != pid {
         return Err(denied("control peer changed during authentication"));
     }
+    // Windows can retain both the PID and impersonation context after a disconnect.
+    // Check the pipe itself before handing an authenticated stream to the caller.
+    check_pipe_connected(pipe)?;
     Ok(pid)
 }
 
