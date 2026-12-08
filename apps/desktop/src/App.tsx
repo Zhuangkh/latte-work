@@ -588,6 +588,7 @@ export default function App() {
                             session.project_id,
                             session.id,
                             sideStatus,
+                            sideChatId(tab.id),
                           )
                         }
                         addToMainChat={addToMainChat}

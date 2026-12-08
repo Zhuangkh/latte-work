@@ -1589,7 +1589,10 @@ struct Process {
     deferred_terminal_state: Option<Outcome>,
     init_deadline: tokio::time::Instant,
     turn_deadline: tokio::time::Instant,
+    instance_id: u64,
 }
+static NEXT_PROCESS_INSTANCE_ID: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(1);
 struct PendingApprovalReply {
     reply: Option<oneshot::Sender<Result<(), String>>>,
     deadline: tokio::time::Instant,
@@ -1899,6 +1902,7 @@ impl Process {
             deferred_terminal_state: None,
             init_deadline: tokio::time::Instant::now() + Duration::from_secs(18),
             turn_deadline: tokio::time::Instant::now() + TURN_LIMIT,
+            instance_id: NEXT_PROCESS_INSTANCE_ID.fetch_add(1, Ordering::Relaxed),
         })
     }
     #[allow(clippy::too_many_arguments)]
@@ -3238,6 +3242,7 @@ async fn actor(
         .unwrap_or_else(|_| (Arc::default(), None));
     let mut previous_status = Some(session.status.clone());
     let mut last_reported_open: Option<bool> = None;
+    let mut post_turn_bg_process_id: Option<u64> = None;
     let mut process: Option<Process> = None;
     let mut queued_configs = HashMap::<String, LaunchConfig>::new();
     let mut opening: Vec<oneshot::Sender<Result<(), String>>> = Vec::new();
@@ -4512,6 +4517,44 @@ async fn actor(
         }
         if let Some(s) = snap.as_ref() {
             previous_status = Some(s.status.clone());
+        }
+        let has_live_turn = pending_pre_launch_stop.is_some()
+            || immediate.is_some()
+            || !forwarded.is_empty()
+            || snap.as_ref().is_some_and(|s| s.status.active())
+            || process
+                .as_ref()
+                .is_some_and(|p| p.turn_active || !p.state.pending.is_empty());
+        let current_bg_process_id = if !has_live_turn {
+            process
+                .as_ref()
+                .filter(|p| {
+                    p.transport.is_some() && !p.close_started && p.adapter.has_background_work()
+                })
+                .map(|p| p.instance_id)
+        } else {
+            None
+        };
+        if has_live_turn {
+            post_turn_bg_process_id = None;
+        } else if let Some(bg_pid) = post_turn_bg_process_id
+            && current_bg_process_id.is_none()
+            && process.as_ref().is_some_and(|p| {
+                p.instance_id == bg_pid && p.transport.is_some() && !p.close_started
+            })
+        {
+            post_turn_bg_process_id = None;
+            let sid = session.id.clone();
+            if db_async(&database, move |d| d.mark_idle_session_unread(&sid))
+                .await
+                .unwrap_or(false)
+            {
+                snap = read_actor_snapshot(&read_pool, &database, &session.id)
+                    .await
+                    .ok();
+            }
+        } else {
+            post_turn_bg_process_id = current_bg_process_id;
         }
         let queue_idle = snap
             .as_ref()
@@ -5809,5 +5852,198 @@ mod tests {
         assert!(snap.queue_empty);
         assert!(!snap.unconfirmed_close);
         assert!(!snap.pending_side_write);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn post_turn_adapter_background_work_completion_marks_read_session_unread() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let release_path = dir.path().join("release-bg");
+        let cli_path = dir.path().join("mock-codex");
+        let script = format!(
+            r#"#!/usr/bin/env python3
+import json, os, sys, threading, time
+
+if "--version" in sys.argv:
+    print("codex-cli fixture-0.162.0")
+    sys.exit(0)
+if "--help" in sys.argv:
+    print("--sandbox [read-only, workspace-write, danger-full-access] --ask-for-approval [on-request, never]")
+    sys.exit(0)
+
+release_path = {release:?}
+out_lock = threading.Lock()
+
+def send(obj):
+    with out_lock:
+        print(json.dumps(obj), flush=True)
+
+def finish_bg():
+    while not os.path.exists(release_path):
+        time.sleep(0.01)
+    send({{
+        "method": "item/completed",
+        "params": {{
+            "threadId": "t-bg",
+            "turnId": "turn-1",
+            "item": {{
+                "id": "cmd-bg",
+                "type": "commandExecution",
+                "command": "sleep 1",
+                "status": "completed",
+                "exitCode": 0,
+                "processId": "42",
+                "aggregatedOutput": "bg done"
+            }}
+        }}
+    }})
+
+for raw in sys.stdin:
+    line = raw.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    req_id = msg.get("id")
+    method = msg.get("method", "")
+    if req_id is None:
+        continue
+    if method == "initialize":
+        send({{"id": req_id, "result": {{"userAgent": "codex-fixture"}}}})
+    elif method == "config/read":
+        send({{"id": req_id, "result": {{"config": {{"model_provider": None, "model": None}}}}}})
+    elif method == "thread/start":
+        send({{"id": req_id, "result": {{"thread": {{"id": "t-bg"}}}}}})
+    elif method == "turn/start":
+        send({{"method": "turn/started", "params": {{"threadId": "t-bg", "turn": {{"id": "turn-1", "status": "inProgress"}}}}}})
+        send({{"id": req_id, "result": {{"turn": {{"id": "turn-1", "status": "inProgress"}}}}}})
+        send({{
+            "method": "item/started",
+            "params": {{
+                "threadId": "t-bg",
+                "turnId": "turn-1",
+                "item": {{
+                    "id": "cmd-bg",
+                    "type": "commandExecution",
+                    "command": "sleep 1",
+                    "status": "inProgress",
+                    "processId": "42"
+                }}
+            }}
+        }})
+        send({{
+            "method": "turn/completed",
+            "params": {{
+                "threadId": "t-bg",
+                "turn": {{"id": "turn-1", "status": "completed"}}
+            }}
+        }})
+        threading.Thread(target=finish_bg, daemon=True).start()
+    else:
+        send({{"id": req_id, "result": {{"data": []}}}})
+"#,
+            release = release_path.to_string_lossy()
+        );
+        std::fs::write(&cli_path, script).unwrap();
+        let mut perms = std::fs::metadata(&cli_path).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&cli_path, perms).unwrap();
+
+        let store = Store::open(&dir.path().join("state.sqlite")).unwrap();
+        let project = store.add_project(root.path()).unwrap();
+        let mut session = store.create_session(project.id, "codex".into()).unwrap();
+        session.custom_title = true;
+        store.save(&session).unwrap();
+        let database = Arc::new(Mutex::new(store));
+        let runs: Runs = Arc::default();
+
+        submit(
+            database.clone(),
+            runs.clone(),
+            cli_path.to_string_lossy().into_owned(),
+            session.clone(),
+            root.path().to_string_lossy().into_owned(),
+            SendTurn {
+                request_id: "req-bg-1".into(),
+                text: "start background work".into(),
+                model: Some("codex-test".into()),
+                fingerprint: None,
+                config: LaunchConfig {
+                    environment: Default::default(),
+                    traex_model: None,
+                    provider: None,
+                    model: Some("codex-test".into()),
+                    effort: None,
+                    permission_mode: None,
+                    settings_dir: dir.path().into(),
+                },
+            },
+            true,
+        )
+        .await
+        .unwrap();
+
+        // Wait for the main turn to settle while the background command keeps `agent_session_busy: true`.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let current = db(&database, |s| s.session(&session.id)).unwrap();
+            if current.status == Status::Completed {
+                break;
+            }
+            if current.status == Status::Failed {
+                let evs = db(&database, |s| s.events(&session.id, 0.0)).unwrap();
+                panic!("main turn failed unexpectedly: {evs:?}");
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "timed out waiting for main turn completion, status={:?}",
+                current.status
+            );
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+
+        // User views and acknowledges the completed main turn while `>_` background command is still running.
+        let mut while_busy = Response::Session {
+            session: db(&database, |s| s.mark_session_unread(&session.id, false)).unwrap(),
+        };
+        project_session_state(&runs, &mut while_busy).unwrap();
+        let Response::Session {
+            session: busy_projected,
+        } = while_busy
+        else {
+            unreachable!();
+        };
+        assert!(!busy_projected.unread);
+        assert_eq!(busy_projected.agent_session_open, Some(true));
+        assert_eq!(busy_projected.agent_session_busy, Some(true));
+
+        // Release the background command in the mock Codex process and verify `>_` transitions to unread `true`.
+        std::fs::write(&release_path, b"done").unwrap();
+        let bg_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let mut projected = Response::Session {
+                session: db(&database, |s| s.session(&session.id)).unwrap(),
+            };
+            project_session_state(&runs, &mut projected).unwrap();
+            let Response::Session { session: current } = projected else {
+                unreachable!();
+            };
+            if current.agent_session_busy == Some(false) {
+                assert!(
+                    current.unread,
+                    "finishing post-turn background work must mark an already-read session unread"
+                );
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < bg_deadline,
+                "timed out waiting for background work to settle"
+            );
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+
+        let _ = close(&database, &runs, &session.id, false).await;
     }
 }

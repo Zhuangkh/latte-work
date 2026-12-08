@@ -43,7 +43,7 @@ pub struct Connections {
     session_agents: Mutex<HashMap<(String, String), String>>,
     terminals: Mutex<HashSet<(String, String)>>,
     admission: RwLock<()>,
-    agent_admission: Mutex<()>,
+    agent_admission: Mutex<HashMap<String, Arc<Mutex<()>>>>,
     quitting: AtomicBool,
     exit_ready: AtomicBool,
     close_ack: Mutex<Option<lifecycle::CloseAck>>,
@@ -51,6 +51,15 @@ pub struct Connections {
 impl Connections {
     pub fn owner_id(&self) -> &str {
         self.owner.get_or_init(|| uuid::Uuid::new_v4().to_string())
+    }
+
+    async fn host_agent_admission(&self, host_id: &str) -> Arc<Mutex<()>> {
+        self.agent_admission
+            .lock()
+            .await
+            .entry(host_id.to_owned())
+            .or_insert_with(|| Arc::new(Mutex::new(())))
+            .clone()
     }
 }
 struct CachedPassword {
@@ -307,7 +316,8 @@ async fn connect_host(
             if state.quitting.load(Ordering::SeqCst) {
                 break;
             }
-            let _agents = state.agent_admission.lock().await;
+            let host_admission = state.host_agent_admission(&host.id).await;
+            let _agents = host_admission.lock().await;
             if !state
                 .clients
                 .lock()
@@ -1271,7 +1281,7 @@ async fn host_request(
     let primary = client.clone();
     let resolved = request_client(&app, &state, &host_id, client, lane).await?;
     let client = resolved.client.clone();
-    let _agents = if matches!(
+    let host_admission = if matches!(
         request,
         Request::Send { .. }
             | Request::SendQueued { .. }
@@ -1284,9 +1294,13 @@ async fn host_request(
             | Request::ArchiveSession { archived: true, .. }
             | Request::UpdateProject { .. }
     ) {
-        Some(state.agent_admission.lock().await)
+        Some(state.host_agent_admission(&host_id).await)
     } else {
         None
+    };
+    let _agents = match &host_admission {
+        Some(lock) => Some(lock.lock().await),
+        None => None,
     };
     if state.quitting.load(Ordering::SeqCst) {
         return Err("正在退出，任务未发送".into());
@@ -1672,6 +1686,7 @@ async fn disconnect_host(state: State<'_, Connections>, host_id: String) -> Resu
     }
     state.clients.lock().await.remove(&host_id);
     state.request_channels.lock().await.remove(&host_id);
+    state.agent_admission.lock().await.remove(&host_id);
     state.passwords.lock().await.remove(&host_id);
     state
         .session_agents
@@ -3005,5 +3020,18 @@ for line in sys.stdin:
                 std::time::Duration::from_millis(WEB_CONTENT_RECOVERY_BACKOFFS_MS[0])
             ))
         );
+    }
+
+    #[tokio::test]
+    async fn host_agent_admission_isolates_locks_across_hosts_while_serializing_same_host() {
+        let connections = Connections::default();
+        let slow_host = connections.host_agent_admission("sandbox").await;
+        let _slow_guard = slow_host.lock().await;
+
+        let same_host = connections.host_agent_admission("sandbox").await;
+        assert!(same_host.try_lock().is_err());
+
+        let healthy_host = connections.host_agent_admission("devbox").await;
+        assert!(healthy_host.try_lock().is_ok());
     }
 }

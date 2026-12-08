@@ -843,6 +843,9 @@ impl Store {
                         THEN excluded.state_seq
                         ELSE session_activity.meta_seq
                     END;
+                UPDATE session_activity
+                SET state_seq = (SELECT seq FROM state_seq_counter WHERE id = 1)
+                WHERE session_id IN (SELECT parent_id FROM side_chats WHERE session_id = NEW.id);
             END;
             CREATE TRIGGER trg_sessions_after_delete AFTER DELETE ON sessions
             BEGIN
@@ -2141,15 +2144,58 @@ impl Store {
         self.db
             .prepare_cached("UPDATE sessions SET data=?2 WHERE id=?1")?
             .execute(params![session.id, serde_json::to_string(session)?])?;
-        let _ = self
-            .db
-            .prepare_cached(
-                "UPDATE session_activity
-                 SET state_seq = (SELECT seq FROM state_seq_counter WHERE id = 1)
-                 WHERE session_id IN (SELECT parent_id FROM side_chats WHERE session_id = ?1)",
-            )
-            .and_then(|mut stmt| stmt.execute([&session.id]));
         Ok(())
+    }
+    fn mark_idle_owner_unread_in_tx(
+        tx: &Connection,
+        session_id: &str,
+        only_parent: bool,
+        require_started: bool,
+    ) -> Result<bool> {
+        let parent_id: Option<String> = tx
+            .query_row(
+                "SELECT parent_id FROM side_chats WHERE session_id=?1",
+                [session_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let target_id = match (only_parent, parent_id) {
+            (true, Some(pid)) | (false, Some(pid)) => pid,
+            (true, None) => return Ok(false),
+            (false, None) => session_id.to_owned(),
+        };
+        let Some(raw) = tx
+            .query_row(
+                "SELECT data FROM sessions WHERE id=?1",
+                [&target_id],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()?
+        else {
+            return Ok(false);
+        };
+        let mut owner: Session = serde_json::from_str(&raw)?;
+        if owner.status.active()
+            || owner.archived
+            || owner.unread
+            || (require_started && owner.status == Status::Ready && target_id == session_id)
+        {
+            return Ok(false);
+        }
+        owner.unread = true;
+        tx.execute(
+            "UPDATE sessions SET data=?2 WHERE id=?1",
+            params![target_id, serde_json::to_string(&owner)?],
+        )?;
+        Ok(true)
+    }
+    pub fn mark_idle_session_unread(&mut self, id: &str) -> Result<bool> {
+        let tx = self
+            .db
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let updated = Self::mark_idle_owner_unread_in_tx(&tx, id, false, false)?;
+        tx.commit()?;
+        Ok(updated)
     }
     #[cfg(test)]
     pub fn subagents(&self, id: &str) -> Result<(Vec<Subagent>, bool)> {
@@ -2304,6 +2350,14 @@ impl Store {
         Ok(tasks)
     }
     pub fn update_background_task(&self, id: &str, update: BackgroundTaskUpdate) -> Result<()> {
+        self.update_background_task_inner(id, update, true)
+    }
+    fn update_background_task_inner(
+        &self,
+        id: &str,
+        update: BackgroundTaskUpdate,
+        mark_unread_on_settle: bool,
+    ) -> Result<()> {
         fn bound_text(text: String, max_chars: usize) -> String {
             text.chars().take(max_chars).collect()
         }
@@ -2319,8 +2373,14 @@ impl Store {
                 |row| row.get::<_, String>(0),
             )
             .optional()?;
-        let mut task = if let Some(raw) = data {
-            serde_json::from_str::<BackgroundTask>(&raw)?
+        let existing = data
+            .as_deref()
+            .map(serde_json::from_str::<BackgroundTask>)
+            .transpose()?;
+        let existed = existing.is_some();
+        let was_active = existing.as_ref().is_some_and(|t| t.status.active());
+        let mut task = if let Some(existing) = existing {
+            existing
         } else {
             BackgroundTask {
                 id: bound_text(update.id.clone(), 512),
@@ -2369,6 +2429,15 @@ impl Store {
                 serde_json::to_string(&task)?,
             ],
         )?;
+        if mark_unread_on_settle
+            && (was_active || !existed)
+            && matches!(
+                task.status,
+                SubagentStatus::Completed | SubagentStatus::Failed | SubagentStatus::Stopped
+            )
+        {
+            Self::mark_idle_owner_unread_in_tx(&tx, id, false, !was_active)?;
+        }
         tx.commit()?;
         Ok(())
     }
@@ -2380,7 +2449,7 @@ impl Store {
             .map(|row| Ok(serde_json::from_str(&row?)?))
             .collect::<Result<Vec<BackgroundTask>>>()?;
         for task in tasks {
-            self.update_background_task(
+            self.update_background_task_inner(
                 id,
                 BackgroundTaskUpdate {
                     id: task.native_id,
@@ -2390,6 +2459,7 @@ impl Store {
                     status: Some(status),
                     summary: None,
                 },
+                false,
             )?;
         }
         Ok(())
@@ -2403,7 +2473,7 @@ impl Store {
             .map(|row| Ok(serde_json::from_str(&row?)?))
             .collect::<Result<Vec<Subagent>>>()?;
         for task in tasks {
-            self.event(
+            self.event_inner(
                 id,
                 EventKind::Subagent {
                     update: SubagentUpdate {
@@ -2416,6 +2486,7 @@ impl Store {
                         last_tool: None,
                     },
                 },
+                false,
             )?;
         }
         Ok(())
@@ -2878,17 +2949,32 @@ impl Store {
         events.reverse();
         Ok((events, truncated))
     }
-    pub fn event(&self, id: &str, mut event: EventKind) -> Result<()> {
+    pub fn event(&self, id: &str, event: EventKind) -> Result<()> {
+        self.event_inner(id, event, true)
+    }
+    fn event_inner(
+        &self,
+        id: &str,
+        mut event: EventKind,
+        mark_unread_on_settle: bool,
+    ) -> Result<()> {
         if matches!(&event, EventKind::TurnChanges { .. }) {
             crate::snapshot_storage::small_json(&event)?;
         }
 
         let at = now();
         let tx = self.db.unchecked_transaction()?;
+        let mut settled_subagent_was_active = None;
         if let EventKind::Subagent { update } = &mut event {
             let data = tx.query_row("SELECT data FROM subagents WHERE session_id=?1 AND (id=?2 OR native_id=?2 OR (tool_use_id IS NOT NULL AND tool_use_id=?3)) ORDER BY at DESC LIMIT 1", params![id, update.id, update.tool_use_id], |row| row.get::<_, String>(0)).optional()?;
-            let mut task = if let Some(data) = data {
-                serde_json::from_str::<Subagent>(&data)?
+            let existing = data
+                .as_deref()
+                .map(serde_json::from_str::<Subagent>)
+                .transpose()?;
+            let existed = existing.is_some();
+            let was_active = existing.as_ref().is_some_and(|t| t.status.active());
+            let mut task = if let Some(existing) = existing {
+                existing
             } else {
                 Subagent {
                     id: update.id.clone(),
@@ -2934,12 +3020,24 @@ impl Store {
             task.updated_at = at;
             tx.execute("INSERT INTO subagents(session_id,id,native_id,tool_use_id,active,at,data) VALUES (?1,?2,?3,?4,?5,?6,?7) ON CONFLICT(session_id,id) DO UPDATE SET native_id=excluded.native_id,tool_use_id=excluded.tool_use_id,active=excluded.active,at=excluded.at,data=excluded.data", params![id, task.id, task.native_id, task.tool_use_id, task.status.active(), at, serde_json::to_string(&task)?])?;
             update.id = task.id;
+            if mark_unread_on_settle
+                && (was_active || !existed)
+                && matches!(
+                    task.status,
+                    SubagentStatus::Completed | SubagentStatus::Failed | SubagentStatus::Stopped
+                )
+            {
+                settled_subagent_was_active = Some(was_active);
+            }
         }
         tx.execute(
             "INSERT INTO events(session_id,at,data) VALUES (?1,?2,?3)",
             params![id, at, serde_json::to_string(&event)?],
         )?;
         index_event(&tx, id, &event)?;
+        if let Some(was_active) = settled_subagent_was_active {
+            Self::mark_idle_owner_unread_in_tx(&tx, id, false, !was_active)?;
+        }
         tx.commit()?;
         Ok(())
     }
@@ -2957,6 +3055,8 @@ impl Store {
         }
         let at = now();
         let tx = self.db.unchecked_transaction()?;
+        let mut any_settled_subagent = false;
+        let mut settled_subagent_was_active = false;
         for mut event in batch {
             if let EventKind::Subagent { update } = &mut event {
                 let data = tx
@@ -2966,8 +3066,14 @@ impl Store {
                         |row| row.get::<_, String>(0),
                     )
                     .optional()?;
-                let mut task = if let Some(data) = data {
-                    serde_json::from_str::<Subagent>(&data)?
+                let existing = data
+                    .as_deref()
+                    .map(serde_json::from_str::<Subagent>)
+                    .transpose()?;
+                let existed = existing.is_some();
+                let was_active = existing.as_ref().is_some_and(|t| t.status.active());
+                let mut task = if let Some(existing) = existing {
+                    existing
                 } else {
                     Subagent {
                         id: update.id.clone(),
@@ -3024,12 +3130,26 @@ impl Store {
                     ],
                 )?;
                 update.id = task.id;
+                if (was_active || !existed)
+                    && matches!(
+                        task.status,
+                        SubagentStatus::Completed
+                            | SubagentStatus::Failed
+                            | SubagentStatus::Stopped
+                    )
+                {
+                    any_settled_subagent = true;
+                    settled_subagent_was_active |= was_active;
+                }
             }
             tx.execute(
                 "INSERT INTO events(session_id,at,data) VALUES (?1,?2,?3)",
                 params![id, at, serde_json::to_string(&event)?],
             )?;
             index_event(&tx, id, &event)?;
+        }
+        if any_settled_subagent {
+            Self::mark_idle_owner_unread_in_tx(&tx, id, false, !settled_subagent_was_active)?;
         }
         tx.commit()?;
         Ok(())
@@ -3839,7 +3959,8 @@ impl Store {
             .optional()?
             .context("会话不存在")?;
         let mut session: Session = serde_json::from_str(&raw_session)?;
-        if session.status.active() {
+        let was_active = session.status.active();
+        if was_active {
             session.unread = true;
         }
         session.status = Status::Stopped;
@@ -3858,6 +3979,9 @@ impl Store {
                 })?
             ],
         )?;
+        if was_active {
+            Self::mark_idle_owner_unread_in_tx(&tx, session_id, true, false)?;
+        }
         tx.commit()?;
         Ok(())
     }
@@ -3985,9 +4109,9 @@ impl Store {
     }
     pub fn state(&mut self, id: &str, status: Status, message: Option<String>) -> Result<()> {
         let mut session = self.session(id)?;
-        if session.status.active()
-            && matches!(status, Status::Completed | Status::Failed | Status::Stopped)
-        {
+        let settled_from_active = session.status.active()
+            && matches!(status, Status::Completed | Status::Failed | Status::Stopped);
+        if settled_from_active {
             session.unread = true;
         }
         session.status = status.clone();
@@ -4004,6 +4128,9 @@ impl Store {
                 serde_json::to_string(&EventKind::State { status, message })?
             ],
         )?;
+        if settled_from_active {
+            Self::mark_idle_owner_unread_in_tx(&tx, id, true, false)?;
+        }
         tx.commit()?;
         Ok(())
     }
@@ -8728,5 +8855,324 @@ mod legacy_snapshot_compatibility {
             4,
             "idle connection pool must never exceed configured concurrency cap (4)"
         );
+    }
+
+    #[test]
+    fn side_chat_completion_marks_idle_parent_unread_and_bumps_parent_state_seq() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open(&dir.path().join("state.sqlite")).unwrap();
+        let project = store.add_project(dir.path()).unwrap();
+        let mut parent = store
+            .create_session(project.id.clone(), "claude".into())
+            .unwrap();
+        parent.native_id = Some("native-parent".into());
+        store.save(&parent).unwrap();
+
+        store
+            .begin(
+                &parent.id,
+                "req-parent-1",
+                "main prompt",
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+        store.state(&parent.id, Status::Completed, None).unwrap();
+        store.mark_session_unread(&parent.id, false).unwrap();
+        assert!(!store.session(&parent.id).unwrap().unread);
+
+        let side = store.open_side_chat(&parent.id, None).unwrap();
+        let continue_protocol::Response::SessionStates {
+            state_seq: baseline_seq,
+            runtime_seq: baseline_rt,
+            ..
+        } = store.sync_session_states("srv", 0, 0).unwrap()
+        else {
+            panic!("expected session_states baseline");
+        };
+
+        // Starting the side chat bumps parent's state_seq directly from Store::begin
+        // so incremental SessionStates projects side_chat_status: Running without a full reset.
+        store
+            .begin(
+                &side.id,
+                "req-side-1",
+                "side question",
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+        let continue_protocol::Response::SessionStates {
+            state_seq: running_seq,
+            runtime_seq: running_rt,
+            reset,
+            patches,
+            upserts,
+            ..
+        } = store
+            .sync_session_states("srv", baseline_seq, baseline_rt)
+            .unwrap()
+        else {
+            panic!("expected incremental session_states");
+        };
+        assert!(!reset);
+        let parent_running_side = patches
+            .iter()
+            .find(|p| p.id == parent.id)
+            .map(|p| (p.side_chat_status.clone(), p.unread))
+            .or_else(|| {
+                upserts
+                    .iter()
+                    .find(|u| u.session.id == parent.id)
+                    .map(|u| (u.session.side_chat_status.clone(), u.session.unread))
+            });
+        assert_eq!(parent_running_side, Some((Some(Status::Running), false)));
+
+        // Completing the side chat while parent is idle marks parent unread and pushes the delta.
+        store.state(&side.id, Status::Completed, None).unwrap();
+        assert!(store.session(&parent.id).unwrap().unread);
+        let continue_protocol::Response::SessionStates {
+            reset,
+            patches,
+            upserts,
+            ..
+        } = store
+            .sync_session_states("srv", running_seq, running_rt)
+            .unwrap()
+        else {
+            panic!("expected incremental session_states on side completion");
+        };
+        assert!(!reset);
+        let parent_settled_side = patches
+            .iter()
+            .find(|p| p.id == parent.id)
+            .map(|p| (p.side_chat_status.clone(), p.unread))
+            .or_else(|| {
+                upserts
+                    .iter()
+                    .find(|u| u.session.id == parent.id)
+                    .map(|u| (u.session.side_chat_status.clone(), u.session.unread))
+            });
+        assert_eq!(parent_settled_side, Some((None, true)));
+
+        // If parent itself is actively running a main turn, side-chat completion must not
+        // prematurely mark parent unread before the main turn settles.
+        store.mark_session_unread(&parent.id, false).unwrap();
+        store
+            .begin(
+                &parent.id,
+                "req-parent-2",
+                "second main",
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+        store
+            .begin(
+                &side.id,
+                "req-side-2",
+                "concurrent side",
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+        store.state(&side.id, Status::Completed, None).unwrap();
+        assert!(!store.session(&parent.id).unwrap().unread);
+        store.state(&parent.id, Status::Completed, None).unwrap();
+        assert!(store.session(&parent.id).unwrap().unread);
+    }
+
+    #[test]
+    fn post_turn_background_task_and_subagent_completion_mark_idle_session_unread() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open(&dir.path().join("state.sqlite")).unwrap();
+        let project = store.add_project(dir.path()).unwrap();
+        let session = store
+            .create_session(project.id.clone(), "claude".into())
+            .unwrap();
+
+        // Mid-turn subagents completing while the main turn is Running do not set unread early.
+        store
+            .begin(&session.id, "req-1", "run with bg", None, None, None, None)
+            .unwrap();
+        store
+            .event(
+                &session.id,
+                EventKind::Subagent {
+                    update: SubagentUpdate {
+                        id: "mid-sub".into(),
+                        tool_use_id: Some("tool-mid".into()),
+                        title: Some("Mid-turn helper".into()),
+                        agent_type: None,
+                        status: Some(SubagentStatus::Running),
+                        summary: None,
+                        last_tool: None,
+                    },
+                },
+            )
+            .unwrap();
+        store
+            .event(
+                &session.id,
+                EventKind::Subagent {
+                    update: SubagentUpdate {
+                        id: "mid-sub".into(),
+                        tool_use_id: Some("tool-mid".into()),
+                        title: None,
+                        agent_type: None,
+                        status: Some(SubagentStatus::Completed),
+                        summary: Some("done".into()),
+                        last_tool: None,
+                    },
+                },
+            )
+            .unwrap();
+        assert!(!store.session(&session.id).unwrap().unread);
+
+        // Background task and async subagent outlive the main turn; user reads the completed main turn.
+        store
+            .update_background_task(
+                &session.id,
+                BackgroundTaskUpdate {
+                    id: "bg-1".into(),
+                    tool_use_id: Some("tool-bg-1".into()),
+                    title: Some("Watch build".into()),
+                    command: Some("npm run watch".into()),
+                    status: Some(SubagentStatus::Running),
+                    summary: None,
+                },
+            )
+            .unwrap();
+        store
+            .event(
+                &session.id,
+                EventKind::Subagent {
+                    update: SubagentUpdate {
+                        id: "async-sub".into(),
+                        tool_use_id: Some("tool-sub-1".into()),
+                        title: Some("Async verifier".into()),
+                        agent_type: None,
+                        status: Some(SubagentStatus::Running),
+                        summary: None,
+                        last_tool: None,
+                    },
+                },
+            )
+            .unwrap();
+        store.state(&session.id, Status::Completed, None).unwrap();
+        store.mark_session_unread(&session.id, false).unwrap();
+        assert!(!store.session(&session.id).unwrap().unread);
+
+        let continue_protocol::Response::SessionStates {
+            state_seq: after_read_seq,
+            runtime_seq: after_read_rt,
+            ..
+        } = store.sync_session_states("srv", 0, 0).unwrap()
+        else {
+            panic!("expected session_states baseline");
+        };
+
+        // Background task settles -> marks idle session unread and bumps state_seq.
+        store
+            .update_background_task(
+                &session.id,
+                BackgroundTaskUpdate {
+                    id: "bg-1".into(),
+                    tool_use_id: Some("tool-bg-1".into()),
+                    title: None,
+                    command: None,
+                    status: Some(SubagentStatus::Completed),
+                    summary: Some("Build finished".into()),
+                },
+            )
+            .unwrap();
+        assert!(store.session(&session.id).unwrap().unread);
+        let continue_protocol::Response::SessionStates {
+            patches, upserts, ..
+        } = store
+            .sync_session_states("srv", after_read_seq, after_read_rt)
+            .unwrap()
+        else {
+            panic!("expected incremental session_states");
+        };
+        let bg_unread = patches
+            .iter()
+            .find(|p| p.id == session.id)
+            .map(|p| p.unread)
+            .or_else(|| {
+                upserts
+                    .iter()
+                    .find(|u| u.session.id == session.id)
+                    .map(|u| u.session.unread)
+            });
+        assert_eq!(bg_unread, Some(true));
+
+        // User acknowledges read; then the async subagent settles -> marks unread again.
+        store.mark_session_unread(&session.id, false).unwrap();
+        store
+            .event(
+                &session.id,
+                EventKind::Subagent {
+                    update: SubagentUpdate {
+                        id: "async-sub".into(),
+                        tool_use_id: Some("tool-sub-1".into()),
+                        title: None,
+                        agent_type: None,
+                        status: Some(SubagentStatus::Completed),
+                        summary: Some("Checks passed".into()),
+                        last_tool: None,
+                    },
+                },
+            )
+            .unwrap();
+        assert!(store.session(&session.id).unwrap().unread);
+
+        // Idempotent duplicate completion on an already-settled subagent does not re-mark unread.
+        store.mark_session_unread(&session.id, false).unwrap();
+        store
+            .event(
+                &session.id,
+                EventKind::Subagent {
+                    update: SubagentUpdate {
+                        id: "async-sub".into(),
+                        tool_use_id: Some("tool-sub-1".into()),
+                        title: None,
+                        agent_type: None,
+                        status: Some(SubagentStatus::Completed),
+                        summary: Some("Checks passed".into()),
+                        last_tool: None,
+                    },
+                },
+            )
+            .unwrap();
+        assert!(!store.session(&session.id).unwrap().unread);
+
+        // Forced runtime sweep (`end_subagents` on manual session close or daemon recovery)
+        // must not mark an already-read idle session unread.
+        store
+            .update_background_task(
+                &session.id,
+                BackgroundTaskUpdate {
+                    id: "bg-2".into(),
+                    tool_use_id: None,
+                    title: Some(" Watcher ".into()),
+                    command: None,
+                    status: Some(SubagentStatus::Running),
+                    summary: None,
+                },
+            )
+            .unwrap();
+        store
+            .end_subagents(&session.id, SubagentStatus::Stopped)
+            .unwrap();
+        assert!(!store.session(&session.id).unwrap().unread);
     }
 }

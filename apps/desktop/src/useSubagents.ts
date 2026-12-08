@@ -340,7 +340,12 @@ export function useSubagents(
     !!sessionId && connected,
     readWithLive,
     empty,
-    JSON.stringify([revision, reloadVersion]),
+    JSON.stringify([
+      revision,
+      reloadVersion,
+      sessionHint?.agent_session_busy,
+      sessionHint?.agent_session_open,
+    ]),
     visible || (pollWhenActive && hasLiveItems) ? LIVE_POLL_MS : 0,
     connectionVersion,
   );
