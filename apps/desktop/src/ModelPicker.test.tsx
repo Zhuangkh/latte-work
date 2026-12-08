@@ -746,7 +746,7 @@ it("re-applies transient Provider fallback across P1 -> P2 -> P1 draft switches 
   const { useAgentPreferences } = await import("./useAgentPreferences");
   localStorage.clear();
   localStorage.setItem(
-    'latte-work.agent-selection.v1:["devbox","claude"]',
+    'continue.agent-selection.v1:["devbox","claude"]',
     JSON.stringify({ model: "opus", effort: null, permissionMode: null }),
   );
   let availableModels = ["real"];
@@ -806,9 +806,8 @@ it("re-applies transient Provider fallback across P1 -> P2 -> P1 draft switches 
   );
   expect(
     JSON.parse(
-      localStorage.getItem(
-        'latte-work.agent-selection.v1:["devbox","claude"]',
-      ) ?? "{}",
+      localStorage.getItem('continue.agent-selection.v1:["devbox","claude"]') ??
+        "{}",
     ).model,
   ).toBe("opus");
 
@@ -840,9 +839,8 @@ it("re-applies transient Provider fallback across P1 -> P2 -> P1 draft switches 
   );
   expect(
     JSON.parse(
-      localStorage.getItem(
-        'latte-work.agent-selection.v1:["devbox","claude"]',
-      ) ?? "{}",
+      localStorage.getItem('continue.agent-selection.v1:["devbox","claude"]') ??
+        "{}",
     ).model,
   ).toBe("opus");
 
@@ -998,7 +996,7 @@ it("preserves an automatically fallen-back model across P1 -> P2 -> P1 draft swi
   const { useAgentPreferences } = await import("./useAgentPreferences");
   localStorage.clear();
   localStorage.setItem(
-    'latte-work.agent-selection.v1:["devbox","claude"]',
+    'continue.agent-selection.v1:["devbox","claude"]',
     JSON.stringify({ model: "opus", effort: null, permissionMode: null }),
   );
   let availableModels = ["real"];
@@ -1107,9 +1105,8 @@ it("preserves an automatically fallen-back model across P1 -> P2 -> P1 draft swi
   );
   expect(
     JSON.parse(
-      localStorage.getItem(
-        'latte-work.agent-selection.v1:["devbox","claude"]',
-      ) ?? "{}",
+      localStorage.getItem('continue.agent-selection.v1:["devbox","claude"]') ??
+        "{}",
     ).model,
   ).toBe("opus");
 
@@ -1222,7 +1219,7 @@ it("keeps each project's initial Provider fallback across P1 -> P2 -> P1 when st
     expect.objectContaining({ ready: true }),
   );
   expect(
-    localStorage.getItem('latte-work.agent-selection.v1:["devbox","claude"]'),
+    localStorage.getItem('continue.agent-selection.v1:["devbox","claude"]'),
   ).toBeNull();
 });
 
@@ -1230,7 +1227,7 @@ it("clears settled draft models after transitioning to a session without refetch
   const { useAgentPreferences } = await import("./useAgentPreferences");
   localStorage.clear();
   localStorage.setItem(
-    'latte-work.agent-selection.v1:["devbox","claude"]',
+    'continue.agent-selection.v1:["devbox","claude"]',
     JSON.stringify({ model: "model-a", effort: null, permissionMode: null }),
   );
   let p1Models = ["model-a", "model-b"];

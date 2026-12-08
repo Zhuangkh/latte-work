@@ -1,5 +1,11 @@
 import { useEffect, useState, useSyncExternalStore } from "react";
 import { APPEARANCE_EVENT, type ThemeKind } from "./appearance";
+import {
+  legacyStorageKey,
+  readStorageItem,
+  removeLegacyStorageItem,
+  writeStorageItem,
+} from "./storageMigration";
 
 export type WelcomeEffectVisual =
   | "rime-snow"
@@ -91,9 +97,9 @@ export function resolveWelcomeEffectVisual(
   return style === "auto" ? resolveAdaptiveEffect(themeKind, hour) : style;
 }
 
-export const AMBIENT_MOTION_KEY = "latte-work.ambient-motion.v2";
-export const WELCOME_EFFECT_KEY = "latte-work.welcome-effect.v1";
-const LEGACY_WELCOME_SNOW_KEY = "latte-work.welcome-snow.v1";
+export const AMBIENT_MOTION_KEY = "continue.ambient-motion.v2";
+export const WELCOME_EFFECT_KEY = "continue.welcome-effect.v1";
+const LEGACY_WELCOME_SNOW_KEY = "continue.welcome-snow.v1";
 
 const DEFAULT_SETTINGS: AmbientMotionSettings = {
   enabled: true,
@@ -151,21 +157,21 @@ export function readAmbientMotion(): AmbientMotionSettings {
     return setSnapshot(fallbackSettings);
   }
   try {
-    const rawV2 = localStorage.getItem(AMBIENT_MOTION_KEY);
+    const rawV2 = readStorageItem(AMBIENT_MOTION_KEY);
     if (rawV2 !== null) {
       const parsed = parseStoredSettings(rawV2);
       if (parsed) {
         return setSnapshot(parsed);
       }
     }
-    const rawV1 = localStorage.getItem(WELCOME_EFFECT_KEY);
+    const rawV1 = readStorageItem(WELCOME_EFFECT_KEY);
     if (rawV1 === "none") {
       return setSnapshot({ enabled: false, style: "auto" });
     }
     if (isWelcomeEffectVisual(rawV1)) {
       return setSnapshot({ enabled: true, style: rawV1 });
     }
-    const legacy = localStorage.getItem(LEGACY_WELCOME_SNOW_KEY);
+    const legacy = readStorageItem(LEGACY_WELCOME_SNOW_KEY);
     if (legacy === "false") {
       return setSnapshot({ enabled: false, style: "auto" });
     }
@@ -186,9 +192,11 @@ export function saveAmbientMotion(next: AmbientMotionSettings): string {
   fallbackSettings = normalized;
   setSnapshot(normalized);
   try {
-    localStorage.setItem(AMBIENT_MOTION_KEY, JSON.stringify(normalized));
+    writeStorageItem(AMBIENT_MOTION_KEY, JSON.stringify(normalized));
     localStorage.removeItem(WELCOME_EFFECT_KEY);
+    removeLegacyStorageItem(WELCOME_EFFECT_KEY);
     localStorage.removeItem(LEGACY_WELCOME_SNOW_KEY);
+    removeLegacyStorageItem(LEGACY_WELCOME_SNOW_KEY);
     fallbackSettings = null;
     notify();
     return "";
@@ -215,8 +223,11 @@ export function useAmbientMotion(): AmbientMotionSettings {
       if (
         event.key === null ||
         event.key === AMBIENT_MOTION_KEY ||
+        event.key === legacyStorageKey(AMBIENT_MOTION_KEY) ||
         event.key === WELCOME_EFFECT_KEY ||
-        event.key === LEGACY_WELCOME_SNOW_KEY
+        event.key === legacyStorageKey(WELCOME_EFFECT_KEY) ||
+        event.key === LEGACY_WELCOME_SNOW_KEY ||
+        event.key === legacyStorageKey(LEGACY_WELCOME_SNOW_KEY)
       ) {
         fallbackSettings = null;
         listener();

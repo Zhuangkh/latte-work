@@ -7,6 +7,12 @@ export default defineConfig({
   server: { host: "127.0.0.1", port: 1420, strictPort: true },
   build: { target: "es2022" },
   test: {
+    exclude: [
+      "**/node_modules/**",
+      "**/dist/**",
+      "**/e2e/**",
+      "**/e2e-fullstack/**",
+    ],
     css: {
       include: [
         /annotations\.css$/,

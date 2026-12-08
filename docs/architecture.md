@@ -3,7 +3,7 @@
 ## Ownership
 
 ```
-React UI → Tauri commands → latte-work-client
+React UI → Tauri commands → continue-client
                               ├─ local server connect-local bridge
                               └─ OpenSSH → remote server connect bridge
                                                 ↓
@@ -13,10 +13,10 @@ React UI → Tauri commands → latte-work-client
                                      └─ AgentAdapter → native CLI processes
 ```
 
-`latte-work-protocol` contains only serde wire types and TypeScript type export.
-`latte-work-client` owns version handshakes, bounded frames, connection timeouts,
+`continue-protocol` contains only serde wire types and TypeScript type export.
+`continue-client` owns version handshakes, bounded frames, connection timeouts,
 and local/SSH transport. It knows no Claude message formats.
-`latte-work-server` owns all execution and durable host state. Its internal
+`continue-server` owns all execution and durable host state. Its internal
 `AgentAdapter` is defined in `agents/adapter.rs`, separately from implementations.
 The registry in `agents/mod.rs` selects the adapter by `session.agent` and rejects
 unsupported IDs. Claude Code, Codex, Traex and OpenCode retain bidirectional native
@@ -128,7 +128,7 @@ users must reconcile the project before continuing an Unknown session.
 Permission requests are projected with fresh, opaque, single-use IDs. Only the
 active session's control channel can resolve them, using the original tool input.
 The browser cannot supply replacement tool inputs. Existing CLI permission rules
-are honored; Latte Work is not a sandbox around Claude.
+are honored; Continue is not a sandbox around Claude.
 
 ## Inspection and frontend
 
@@ -276,7 +276,7 @@ prompts, so collapsing a project does not stop its status updates.
 
 ## Remote Provider execution
 
-The App-owned `latte-work-config` store owns Provider definitions and associations
+The App-owned `continue-config` store owns Provider definitions and associations
 keyed by desktop host ID and Agent ID, without Agent registry or Server dependencies.
 Desktop association changes do not contact or mutate the remote Provider catalog.
 Provider CRUD uses native App commands and works with every Server offline.
@@ -327,7 +327,7 @@ in presentation projections without inventing extra native wire primitives.
 
 Each execution host maintains an independent global skill catalog (`skills.rs`,
 `claude_skills.rs`, `codex_skills.rs`) covering built-in platform skills
-(`platform:latte-work-context`) and user skill roots (`~/.claude/skills`,
+(`platform:continue-context`) and user skill roots (`~/.claude/skills`,
 `~/.agents/skills`, `~/.codex/skills`), never executing skill bodies on the
 server or mutating global CLI configs. Cross-host skill uploads use lease-marked
 temporary directories (`skill_staging.rs`) that recover abandoned transfers

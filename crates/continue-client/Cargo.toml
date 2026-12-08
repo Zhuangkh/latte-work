@@ -1,0 +1,19 @@
+[package]
+name = "continue-client"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+[dependencies]
+base64.workspace = true
+continue-log.workspace = true
+continue-protocol.workspace = true
+serde_json.workspace = true
+serde.workspace = true
+anyhow.workspace = true
+sha2 = "0.10"
+tokio.workspace = true
+tokio-util.workspace = true
+tracing.workspace = true
+futures-util.workspace = true
+[lints]
+workspace = true

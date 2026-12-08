@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import { createPortal } from "react-dom";
+import { readStorageItem } from "./storageMigration";
 import { useListReorder } from "./useListReorder";
 import { pinnedOrderKey } from "./pinnedOrder";
 import { useProjectReorder } from "./useProjectReorder";
@@ -52,12 +53,12 @@ import type { Session } from "./protocol";
 import type { SubagentsState } from "./useSubagents";
 import type { Workbench } from "./useWorkbench";
 const PROJECT_SESSION_LIMIT = 5;
-const PROJECT_EXPANSION_KEY = "latte-work.project-expansion.v1";
+const PROJECT_EXPANSION_KEY = "continue.project-expansion.v1";
 
 function readProjectExpansion(): Record<string, boolean> {
   try {
     const saved: unknown = JSON.parse(
-      localStorage.getItem(PROJECT_EXPANSION_KEY) ?? "null",
+      readStorageItem(PROJECT_EXPANSION_KEY) ?? "null",
     );
     return saved && typeof saved === "object" && !Array.isArray(saved)
       ? Object.fromEntries(
@@ -132,7 +133,7 @@ export function Sidebar({
     const defaults = { pinned: true, projects: true, recent: true };
     try {
       const value: unknown = JSON.parse(
-        localStorage.getItem("latte-work.sidebar-sections.v1") ?? "null",
+        readStorageItem("continue.sidebar-sections.v1") ?? "null",
       );
       if (!value || typeof value !== "object") return defaults;
       return {
@@ -156,7 +157,7 @@ export function Sidebar({
   useEffect(() => {
     try {
       localStorage.setItem(
-        "latte-work.sidebar-sections.v1",
+        "continue.sidebar-sections.v1",
         JSON.stringify(sections),
       );
     } catch {

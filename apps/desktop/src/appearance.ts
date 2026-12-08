@@ -1,3 +1,9 @@
+import {
+  readStorageItem,
+  removeLegacyStorageItem,
+  writeStorageItem,
+} from "./storageMigration";
+
 export type ThemeMode = "system" | "light" | "dark";
 export type ThemeKind = "light" | "dark";
 export type FontChoice = "system" | "sans" | "serif" | "mono";
@@ -21,7 +27,6 @@ export interface Appearance {
   light: ThemeConfig;
   dark: ThemeConfig;
 }
-
 export type AnsiPalette = readonly [
   string,
   string,
@@ -75,12 +80,12 @@ interface PresetPalette {
   ansi: AnsiPalette;
 }
 
-export const APPEARANCE_KEY = "latte-work.appearance.v1";
-export const APPEARANCE_MIGRATED_KEY = "latte-work.appearance.migrated-v3";
-const LEGACY_MIGRATED_V1_KEY = "latte-work.appearance.migrated-v1";
-const LEGACY_MIGRATED_V2_KEY = "latte-work.appearance.migrated-v2";
-const INTERIM_EDITORIAL_SERIF_KEY = "latte-work.appearance.editorial-v2";
-export const APPEARANCE_EVENT = "latte-work:appearance";
+export const APPEARANCE_KEY = "continue.appearance.v1";
+export const APPEARANCE_MIGRATED_KEY = "continue.appearance.migrated-v3";
+const LEGACY_MIGRATED_V1_KEY = "continue.appearance.migrated-v1";
+const LEGACY_MIGRATED_V2_KEY = "continue.appearance.migrated-v2";
+const INTERIM_EDITORIAL_SERIF_KEY = "continue.appearance.editorial-v2";
+export const APPEARANCE_EVENT = "continue:appearance";
 export const MAX_THEME_BYTES = 32 * 1024;
 
 export const fonts = {
@@ -1370,7 +1375,7 @@ const LEGACY_V0_PRESET_MIGRATIONS: Record<
   ],
 };
 
-/** Built-in preset triples shipped in v1 (`main`, marked by `latte-work.appearance.migrated-v1`). */
+/** Built-in preset triples shipped in v1 (`main`, marked by `continue.appearance.migrated-v1`). */
 const LEGACY_V1_PRESET_MIGRATIONS: Record<
   ThemeKind,
   ReadonlyArray<PresetMigrationEntry>
@@ -1477,7 +1482,7 @@ const LEGACY_V1_PRESET_MIGRATIONS: Record<
   ],
 };
 
-/** Interim v2 preset triples (`latte-work.appearance.migrated-v2`). */
+/** Interim v2 preset triples (`continue.appearance.migrated-v2`). */
 const LEGACY_V2_PRESET_MIGRATIONS: Record<
   ThemeKind,
   ReadonlyArray<PresetMigrationEntry>
@@ -1669,24 +1674,24 @@ export function parseAppearance(text: string): Appearance {
 
 export function readAppearance(): { settings: Appearance; error: string } {
   try {
-    const raw = localStorage.getItem(APPEARANCE_KEY);
+    const raw = readStorageItem(APPEARANCE_KEY);
     if (!raw) {
       return { settings: defaultAppearance(), error: "" };
     }
     const parsed = parseAppearance(raw);
-    if (localStorage.getItem(APPEARANCE_MIGRATED_KEY)) {
+    if (readStorageItem(APPEARANCE_MIGRATED_KEY)) {
       return { settings: parsed, error: "" };
     }
-    const sourceVersion: AppearanceMigrationSource = localStorage.getItem(
+    const sourceVersion: AppearanceMigrationSource = readStorageItem(
       LEGACY_MIGRATED_V2_KEY,
     )
       ? 2
-      : localStorage.getItem(LEGACY_MIGRATED_V1_KEY)
+      : readStorageItem(LEGACY_MIGRATED_V1_KEY)
         ? 1
         : 0;
     const hadInterimEditorialSerif =
       sourceVersion === 0 &&
-      localStorage.getItem(INTERIM_EDITORIAL_SERIF_KEY) === "1";
+      readStorageItem(INTERIM_EDITORIAL_SERIF_KEY) === "1";
     return {
       settings: migrateLegacyAppearance(
         parsed,
@@ -1705,11 +1710,14 @@ export function readAppearance(): { settings: Appearance; error: string } {
 
 export function saveAppearance(settings: Appearance): string {
   try {
-    localStorage.setItem(APPEARANCE_KEY, JSON.stringify(settings));
-    localStorage.setItem(APPEARANCE_MIGRATED_KEY, "1");
+    writeStorageItem(APPEARANCE_KEY, JSON.stringify(settings));
+    writeStorageItem(APPEARANCE_MIGRATED_KEY, "1");
     localStorage.removeItem(LEGACY_MIGRATED_V1_KEY);
     localStorage.removeItem(LEGACY_MIGRATED_V2_KEY);
     localStorage.removeItem(INTERIM_EDITORIAL_SERIF_KEY);
+    removeLegacyStorageItem(LEGACY_MIGRATED_V1_KEY);
+    removeLegacyStorageItem(LEGACY_MIGRATED_V2_KEY);
+    removeLegacyStorageItem(INTERIM_EDITORIAL_SERIF_KEY);
     return "";
   } catch {
     return "外观已应用，但无法保存到本机。重启后可能丢失。";

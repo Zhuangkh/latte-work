@@ -8,23 +8,23 @@ Build on the target OS/architecture from this source checkout (Rust 1.97 and a C
 compiler for bundled SQLite):
 
 ```sh
-cargo build --release -p latte-work-server --locked
+cargo build --release -p continue-server --locked
 install -m 755 target/release/latte-continue-server "$HOME/.local/bin/latte-continue-server"
 ```
 
 Create `~/.local/bin` first if needed. Verify `claude --version` and complete
-`claude` login on that host. The service checks `LATTE_WORK_CLAUDE`, then
+`claude` login on that host. The service checks `CONTINUE_CLAUDE`, then
 `~/.local/bin/claude`, then PATH. If PATH differs in noninteractive SSH, start the
 service with an explicit absolute CLI path:
 
 ```sh
-LATTE_WORK_CLAUDE=/absolute/path/to/claude \
+CONTINUE_CLAUDE=/absolute/path/to/claude \
   ~/.local/bin/latte-continue-server serve
 ```
 
 For OpenCode, verify `opencode --version` reports 2.x. Bind an App Provider to
 this host or configure and sign in to OpenCode on the remote host. The server looks up `opencode` on
-the host PATH; `LATTE_WORK_OPENCODE` can override it with an absolute path.
+the host PATH; `CONTINUE_OPENCODE` can override it with an absolute path.
 Install a server build that advertises OpenCode before creating a remote task.
 
 Normally no manual service start is needed: the Desktop's `connect` bridge

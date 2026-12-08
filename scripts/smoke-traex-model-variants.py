@@ -43,7 +43,7 @@ def rpc(method, params):
     raise RuntimeError('native message limit')
 
 try:
-    rpc('initialize', {'clientInfo': {'name': 'latte-work-mode-smoke', 'version': '0.1.0'}})
+    rpc('initialize', {'clientInfo': {'name': 'continue-mode-smoke', 'version': '0.1.0'}})
     process.stdin.write('{"method":"initialized"}\n')
     process.stdin.flush()
     entries = []

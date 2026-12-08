@@ -31,7 +31,7 @@ it("bounds persisted visits, updates titles, and rejects non-web entries", () =>
 }, 20_000);
 it("retains saved records and unrelated settings when storage writes fail", () => {
   recordBrowserVisit("https://example.com");
-  localStorage.setItem("latte-work.link-target.v1", "system");
+  localStorage.setItem("continue.link-target.v1", "system");
   const previous = readBrowserHistory();
   const store = vi
     .spyOn(Storage.prototype, "setItem")
@@ -42,5 +42,5 @@ it("retains saved records and unrelated settings when storage writes fail", () =
   store.mockRestore();
   expect(readBrowserHistory()).toEqual(previous);
   clearBrowserHistory();
-  expect(localStorage.getItem("latte-work.link-target.v1")).toBe("system");
+  expect(localStorage.getItem("continue.link-target.v1")).toBe("system");
 });

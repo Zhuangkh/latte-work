@@ -1,9 +1,13 @@
 [package]
-name = "latte-work-desktop"
+name = "continue-desktop"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 default-run = "continue"
+
+[lib]
+name = "continue_desktop"
+path = "src/lib.rs"
 
 [[bin]]
 name = "continue"
@@ -16,12 +20,12 @@ tauri-build = { version = "2", features = [] }
 [dependencies]
 anyhow.workspace = true
 uuid.workspace = true
-latte-work-config.workspace = true
-latte-work-log.workspace = true
+continue-config.workspace = true
+continue-log.workspace = true
 tauri = { version = "2", features = ["unstable"] }
 tauri-plugin-dialog = "2"
-latte-work-protocol.workspace = true
-latte-work-client.workspace = true
+continue-protocol.workspace = true
+continue-client.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true

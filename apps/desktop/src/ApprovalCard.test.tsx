@@ -122,13 +122,13 @@ it("aligns Bash approval requests and resolved records with the unified terminal
     input: {
       command: "bash /solution/solve.sh",
       description: "Verify FC-071 end-to-end",
-      cwd: "/Users/dev/latte-work/packages/verifier",
+      cwd: "/Users/dev/continue/packages/verifier",
     },
   };
   const { container, rerender } = render(
     <ApprovalCard
       request={bashRequest}
-      projectPath="/Users/dev/latte-work"
+      projectPath="/Users/dev/continue"
       onDecision={vi.fn()}
     />,
   );
@@ -147,7 +147,7 @@ it("aligns Bash approval requests and resolved records with the unified terminal
       resolved
       decision="allowed"
       presentation="record"
-      projectPath="/Users/dev/latte-work"
+      projectPath="/Users/dev/continue"
       tool={{
         key: 7,
         type: "tool",

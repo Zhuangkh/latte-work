@@ -4,7 +4,9 @@ Requires Rust 1.97, Node 22+, macOS Command Line Tools. `make ci` also
 requires actionlint and ShellCheck (install with your package manager). Host server supports macOS
 and Linux; v0.1 desktop is validated on macOS. No Windows runtime claim.
 
-`make setup`, `make dev` starts the native application. `make ci` runs the local
+`make setup`, `make dev` starts the native application. On a fresh browser cache,
+also run `make setup-web-e2e` (`npx playwright install chromium`; add `--with-deps` on Linux)
+before running `make test-e2e-web`, `make test-e2e-fullstack`, `make test-e2e`, `make test`, or `make ci`. `make ci` runs the local
 gate; `make package` builds an app without Developer ID signing and standalone release host server,
 and on macOS also produces the verified drag-install DMG described below.
 Use `make build` for a debug native app bundle. On macOS, both build modes
@@ -13,12 +15,21 @@ finish with project-owned ad-hoc signing and strict bundle verification. The CLI
 ## CI and merge checks
 
 `make test-unit` runs Rust crate-local and frontend reducer tests.
-`make test-e2e` runs the final server binary through its real socket bridge with
-a deterministic Claude CLI fixture (when running inside an OpenCode ACP session whose
+`make test-e2e` aggregates decoupled per-module E2E suites (`make test-e2e-log`,
+`make test-e2e-protocol`, `make test-e2e-config`, `make test-e2e-client`,
+`make test-e2e-server` across domain-split
+`e2e_{core,claude,codex,traex,opencode,cursor,queue,workspace,skills_env,lifecycle,peer}` targets,
+`make test-e2e-terminal` running `e2e_terminal` with `latte-term-test` VT100/TrueColor/mode-ledger assertions against real server PTYs,
+`make test-e2e-web` domain-split Playwright browser tests (`workbench`, `terminal-ui`, `composer-queue`, `workspace-diff`, `settings-appearance`) against a typed Mock Tauri IPC harness,
+`make test-e2e-fullstack` bridging the real React Workbench and `@xterm/xterm` directly to a real compiled `latte-continue-server` binary with deterministic CLI fixtures (both browser suites require `make setup-web-e2e` / `npx playwright install chromium` once per machine), and
+`make test-e2e-app` on macOS using `prepare-stub` without building `continue-server`; when running inside an OpenCode ACP session whose
 inherited `OPENCODE_CONFIG_CONTENT` points at a live socket plugin, isolate the gate
 with `env -u OPENCODE_CONFIG_CONTENT make ci`). `make test-doc` runs Rust documentation
 tests. On macOS, `make test-native` compiles and runs the standalone WebKit
-site-data boundary and localhost favicon transport harnesses. They use a disposable
+site-data boundary and localhost favicon transport harnesses, prepares the real
+`latte-continue-server` sidecar, and runs `continue-desktop` unit tests plus both
+`e2e_desktop` and `e2e_sidecar` (`connect-local`, ownership claim, drain veto,
+lifecycle close, and clean idle shutdown). They use a disposable
 cookie store and loopback HTTP fixture, without browsing, login state or model calls.
 `make test` runs all three portable layers and includes `test-native` on macOS;
 `make ci` also checks formatting,
@@ -53,6 +64,17 @@ locks). Override CARGO_TARGET_DIR for a dedicated persistent build volume. CI
 caches Cargo dependencies and npm content, separately per OS/toolchain/lockfile.
 `make clean` never purges sccache, the Cargo registry, npm cache or runtime data.
 
+Upgrading from pre-rename `latte-work` data preserves persisted state without manual
+cleanup: the desktop frontend migrates allowlisted `latte-work.*` `localStorage` keys
+to `continue.*` at startup (and falls back on read/write under full storage quotas),
+`annotations.ts` and `predictions.rs` remain compatible with historical
+`<!-- latte-work-quotes:v1 ... -->` manifests, `continue-config` allows loading
+legacy `CONTINUE_*` overrides from pre-rename `providers.json` without blocking other
+hosts while still enforcing strict validation on save and turn launch, `skills.rs`
+honors legacy `platform:latte-work-context` preferences and `.latte-work-{disabled,uninstalled}`
+archive directories, and Codex side-chat provider IDs preserve their persisted prefix so
+existing threads do not fork on upgrade.
+
 The server owns projects, sessions, SQLite events and agent children. Exactly
 one daemon holds an exclusive file lock per canonical state directory (the
 standard user state directory is the default). Clients use a private Unix socket;
@@ -61,7 +83,7 @@ absent, then forwards bytes. Disconnecting a bridge does not stop the daemon.
 If a daemon's bound `control.sock` is unlinked or replaced while no client
 connections, terminals or auxiliary jobs are active and all managed Agent sessions
 are idle (`safe_to_close`), its periodic orphan check drains those idle sessions and
-exits cleanly (`LATTE_WORK_ORPHAN_CHECK_MS` overrides the 30-second interval for
+exits cleanly (`CONTINUE_ORPHAN_CHECK_MS` overrides the 30-second interval for
 tests); active turns, pending approvals/questions, background work and open terminals
 are intentionally preserved rather than forcibly killed.
 Native `host_request` failures from a broken client carry the private
@@ -89,7 +111,7 @@ SSH still uses `connect`, with no automatic remote replacement. Legacy daemons
 without the lifecycle handshake require a one-time manual restart after tasks
 finish and terminals close. Restarting only the desktop leaves them running.
 
-Wire protocol changes: edit latte-work-protocol then run `make types` and
+Wire protocol changes: edit continue-protocol then run `make types` and
 `make fmt`. Desktop presentation must not import or reproduce Claude wire types.
 
 Provider metadata optionally declares `models_1m` for existing base model IDs.
@@ -134,11 +156,11 @@ See docs/providers.md for module boundaries, persistence and compatibility limit
 ## Sidebar terminal development
 
 The terminal uses the v1 protocol contract on both the desktop and host. For isolated
-native tests, a debug desktop accepts `LATTE_WORK_SERVER` pointing at a wrapper
+native tests, a debug desktop accepts `CONTINUE_SERVER` pointing at a wrapper
 that invokes the checkout's server with `--state-dir` in a temporary directory.
 Do not replace a user's running daemon to perform smoke tests.
 
-Focused checks: `cargo test -p latte-work-server --test e2e terminal_ --locked`
+Focused checks: `cargo test -p continue-server --test e2e_terminal terminal_ --locked`
 and `npm test` (frontend includes PTY output-cursor and no-input-replay
 regressions). Native checks should cover Tab switching, panel hide/restore,
 multiple shells, resizing, shell exit, and keyboard copy/paste.
@@ -163,7 +185,7 @@ notice if a legacy host ignores `create_terminal.cwd`.
 
 ## Agent adapter development
 
-`crates/latte-work-server/src/agents/adapter.rs` defines the internal contract;
+`crates/continue-server/src/agents/adapter.rs` defines the internal contract;
 `agents/mod.rs` registers implementations: `agents/claude.rs` owns Claude Code
 and `agents/app_server.rs` implements the shared Codex/Traex app-server v2 state
 machine. `agents/codex.rs` and `agents/traex.rs` own their native capabilities.
@@ -186,7 +208,7 @@ inputs or lifecycle updates; descriptions, tool names and `task_type` are not ro
 Store merges preserve the role across native identity changes, progress, close and
 restart. Older records and Servers may omit it; the UI leaves it absent.
 
-Focused checks: `cargo test -p latte-work-server --bin latte-continue-server --locked`
+Focused checks: `cargo test -p continue-server --bin latte-continue-server --locked`
 for contract/adapter/runtime UT, followed by `make test-e2e` for real server/bridge
 behavior with the deterministic CLI fixture. These do not measure coverage or
 validate a live model service. Internal interface changes do not require a wire
@@ -195,7 +217,7 @@ protocol version increment.
 ### Cursor Agent per-turn transport
 
 Cursor uses `--print --output-format stream-json` and resumes only the persisted
-native ID. `LATTE_WORK_CURSOR` selects the Host executable. Its metadata and JSON
+native ID. `CONTINUE_CURSOR` selects the Host executable. Its metadata and JSON
 remain adapter-owned; Runtime owns spawning, output bounds, stderr redaction,
 cancellation and process-group retirement. No force/trust/MCP-approval defaults
 are injected. Model discovery is prompt-free; native-default permissions are not
@@ -227,10 +249,10 @@ bounded operation. An explicit path never changes.
 Each failed probe retires its owned group before a fallback is attempted. Queue edits
 reuse Cursor input validation before saving; execution keeps its guard for old rows.
 
-Focused checks: `cargo test -p latte-work-server --test e2e cursor_ --locked -- --test-threads=1`
-and `cargo test -p latte-work-server --bin latte-continue-server cursor --locked`.
+Focused checks: `cargo test -p continue-server --test e2e_cursor cursor_ --locked -- --test-threads=1`
+and `cargo test -p continue-server --bin latte-continue-server cursor --locked`.
 Installed `cargo-llvm-cov` can measure the new modules with
-`cargo llvm-cov -p latte-work-server --bin latte-continue-server --locked --json --output-path target/cursor-coverage.json`;
+`cargo llvm-cov -p continue-server --bin latte-continue-server --locked --json --output-path target/cursor-coverage.json`;
 report whole-project and Cursor-module coverage separately. Coverage output is local
 build data, never product source. Real account/model turns need separate confirmation
 and are not performed by deterministic fixtures. See [Cursor design](docs/cursor-agent.md).
@@ -247,7 +269,7 @@ quote before highlighting, with no fuzzy relocation after history projection cha
 
 The versioned annotation manifest is appended to ordinary prompt text before the
 existing file-reference manifest (and forwarded cross-chat quotes carry a
-versioned `latte-work-quotes:v1` manifest immediately before annotations so
+versioned `continue-quotes:v1` manifest immediately before annotations so
 handwritten Markdown `> ` blockquotes are never misclassified as forwarded
 quotes). It travels unchanged through Send, queue admission,
 native Agent input and persisted user events; no protocol field or Server upgrade is
@@ -332,7 +354,7 @@ same-host local conversations omit the badge. Selected conversations render as i
 speech-bubble chips with a 350ms hover card (title, project, host, status) and
 click-to-jump navigation in both the composer and rendered user transcripts. Sent
 user messages also collapse cross-chat forwarded `> ...` quote blocks (marked with
-`latte-work-quotes:v1`) into a compact disclosure chip (`ForwardedQuoteSummary`)
+`continue-quotes:v1`) into a compact disclosure chip (`ForwardedQuoteSummary`)
 matching `AnnotationSummary`.
 
 Prompts serialize session references as backward-compatible `type: "file"` `session://`
@@ -454,7 +476,7 @@ native clipboard tests and actual remote-host execution separately.
 
 ## App-owned Provider configuration
 
-`latte-work-config` owns App Provider definitions and per-host/Agent choices. It has
+`continue-config` owns App Provider definitions and per-host/Agent choices. It has
 no runtime Agent or Server dependency. Tauri accesses it on a blocking worker using
 a short-lived OS file lock. UI Provider CRUD must use `provider_request`, never
 `host_request` or a local Server connection. Only model discovery and execution
@@ -499,7 +521,7 @@ with the original daemon ID and owner ID. Each acknowledgement retires that
 resource. If the bridge breaks, the journal retains the failed and unattempted
 resources for a later connection. Remote recovery continues to adopt live resources.
 The Linux and macOS final-binary suites run this case against the baseline
-`899411e` daemon. Locally, set `LATTE_WORK_TEST_LEGACY_SERVER` to that
+`899411e` daemon. Locally, set `CONTINUE_TEST_LEGACY_SERVER` to that
 executable when running `make test-e2e`. The default uses the checkout's Server.
 
 The size-bounded quit journal accepts larger host inventories and retains acknowledged remote adoption owners across a partial
@@ -594,7 +616,7 @@ Reopening reconciles events without replaying prompts.
 
 - `make package`: build the release server and desktop, ad-hoc sign, then create the DMG.
 - `make package-dmg`: package the existing signed release app without rebuilding it.
-- Output: `$CARGO_TARGET_DIR/release/bundle/dmg/Latte-Work-<version>-<arch>.dmg`
+- Output: `$CARGO_TARGET_DIR/release/bundle/dmg/Continue-<version>-<arch>.dmg`
   and the adjacent `.dmg.sha256`. The default target directory is this checkout's `target/`.
   Version and architecture come from the app bundle and Mach-O binary, not hardcoded release names.
 
@@ -677,7 +699,7 @@ child reads retain the owning launch snapshot and all UUID/symlink/path checks.
 Installation discovery and permission/command probes still use the host shell.
 
 Names are POSIX-style, at most 255 bytes, with 64 variables / 8 KiB per value /
-32 KiB total. NUL, host identity/cwd names and `LATTE_WORK_*` controls are rejected.
+32 KiB total. NUL, host identity/cwd names and `CONTINUE_*` controls are rejected.
 Values are not shell-expanded. Debug formatting hides values; credential-named
 variables and authenticated proxy URLs are redacted from persisted Agent events.
 Redaction visits typed content fields, preserving protocol tags and correlation
@@ -723,12 +745,12 @@ The snapshot stays in memory and is reused for Agent discovery, permission probe
 command discovery and execution. It does not mutate the daemon environment or
 Claude settings. Local and SSH Servers capture independently on their own hosts.
 
-Shell exports overlay inherited variables; host identity, cwd and `LATTE_WORK_*`
+Shell exports overlay inherited variables; host identity, cwd and `CONTINUE_*`
 controls remain authoritative. Adapter-specific environment removals/overrides and
 the explicit per-turn Provider settings apply afterwards. Shell aliases/functions
 and project-directory hooks are not imported. New shell configuration is loaded
 on Server restart. For service managers or curated environments, set
-`LATTE_WORK_AGENT_ENV=inherit` before starting Server to skip shell initialization.
+`CONTINUE_AGENT_ENV=inherit` before starting Server to skip shell initialization.
 
 Capture has a 3-second timeout, a 512 KiB output cap and process-group cleanup.
 Startup output is discarded using a unique NUL-delimited marker, not logged.
@@ -741,7 +763,7 @@ Provider authentication defaults follow the selected protocol: Anthropic uses
 cleared; switching to None removes the stored secret. Existing explicit auth
 choices remain compatible. Claude Code requires a nonempty credential before
 making a request, so the None adapter sends the public, non-secret token
-`latte-work-no-auth` rather than inheriting a real credential. Thus None needs no
+`continue-no-auth` rather than inheriting a real credential. Thus None needs no
 server-side authentication, but does not promise absence of the Authorization
 header for Claude Code. Gateways that reject any such header are not supported
 by this adapter.
@@ -811,7 +833,7 @@ completed process returns; a new group still starts collapsed.
 
 Opening an unarchived conversation also opens its native Agent session, even without
 sending a message. Switching conversations preserves all opened sessions (an optional
-`LATTE_WORK_IDLE_SESSION_TTL_MS` override with a `15,000 ms` minimum floor — above
+`CONTINUE_IDLE_SESSION_TTL_MS` override with a `15,000 ms` minimum floor — above
 the 10s hidden-window poll ceiling — can auto-release background idle runtimes that
 have stopped receiving foreground `Poll` reads without altering durable status or
 `native_id`). `ProjectAgentSessions` projects each managed session's host-clock
@@ -905,7 +927,7 @@ failures surface through the existing status-issue panel; a cancelled dialog
 is silent. Views without workspace actions keep plain code. Ordinary code,
 branch names, commit hashes and shell snippets never become interactive;
 classification stays heuristic and misses are harmless. Focused tests:
-`inlineReferences`, `MessageContent` and the `latte-work-desktop` command
+`inlineReferences`, `MessageContent` and the `continue-desktop` command
 suite, which `make test-native` runs inside the CI gate.
 
 ## Native subagent presentation
@@ -1386,7 +1408,7 @@ inactive or unanswered conversations until explicitly closed.
 Dock reopening uses the native Window handle because a multi-WebView window is
 no longer a WebviewWindow. Server/Agent execution and SSH contracts are unchanged.
 
-Browser preference lives in `latte-work.link-target.v1` local storage (default
+Browser preference lives in `continue.link-target.v1` local storage (default
 `internal`). Browser URL/title metadata follows workspace persistence; pages are
 created lazily when selected. Native IDs are per-mounted-pane, so first-send draft
 migration does not collide with a retained draft surface. Focused tests cover link
@@ -1812,7 +1834,7 @@ The client merges it into the session draft, preserving existing text and attach
 references, and focuses the composer. Submitting uses a new request ID and appends
 to the host queue. No in-place edit or automatic resend occurs.
 
-Sidebar project ordering is an App-only preference (`latte-work.project-order.v1`),
+Sidebar project ordering is an App-only preference (`continue.project-order.v1`),
 keyed by the host/project pair rather than names or paths. Mixed-host ordering
 survives project catalog refresh and restart; new projects append, and temporarily
 absent hosts retain their saved slots. Pointer-based dragging shows a floating
@@ -1825,7 +1847,7 @@ ordinary hover must not become a drag or suppress project expansion. No Server
 mutation or Agent request is used to save this display order.
 
 Pinned conversations share the pointer/keyboard reorder implementation with projects.
-Their independent App preference (`latte-work.pinned-order.v1`) uses host/session
+Their independent App preference (`continue.pinned-order.v1`) uses host/session
 identity, retaining absent entries and appending newly discovered pins after an
 explicit order exists. Live timestamps, status and title refreshes do not override
 this order. Reordering never sends a host request, opens a conversation or changes
@@ -1849,7 +1871,7 @@ the desktop exposes take-to-edit and per-item deletion only.
 New tasks can select Claude Code or Traex above the composer. A saved task keeps
 its Agent; model, effort and permission preferences are isolated per host/Agent.
 The Server discovers both CLIs independently through the host shell environment.
-`LATTE_WORK_TRAEX` overrides the executable; otherwise discovery checks
+`CONTINUE_TRAEX` overrides the executable; otherwise discovery checks
 `~/.local/bin/traex` and PATH. Install on the selected execution host; native CLI
 configuration additionally needs its own service login. App Providers supply their
 own authentication.
@@ -1936,8 +1958,8 @@ Ordinary durable FIFO queueing and explicit stop-and-send use the shared runtime
 Native child activity fences reconfiguration; it is not inferred to be finished
 when the main turn completes. No dependencies or send-request fields are added.
 
-Focused checks: `cargo test -p latte-work-server --bin latte-continue-server --locked traex`
-and `cargo test -p latte-work-server --test e2e --locked traex_ -- --test-threads=1`.
+Focused checks: `cargo test -p continue-server --bin latte-continue-server --locked traex`
+and `cargo test -p continue-server --test e2e_traex --locked traex_ -- --test-threads=1`.
 The deterministic CLI fixture runs no model and requires no login.
 `python3 scripts/smoke-traex.py` validates a real installed CLI's metadata and
 prompt-free open in an isolated Server/project. Add `--live` for two small model
@@ -1982,7 +2004,7 @@ enabled by default. Corrupt, oversized or symlinked preferences skip platform
 injection without blocking Agent startup or command discovery. Inventory still
 shows native skills and a diagnostic with the preferences path; the damaged file
 is preserved rather than silently reset.
-The initial `latte-work-context` skill explains host paths and attached references.
+The initial `continue-context` skill explains host paths and attached references.
 Enabled platform content is passed only to Work's Claude child through
 `--append-system-prompt`, and to Traex thread start/resume through the native
 `developerInstructions` field, appended to the native configured developer instructions.
@@ -2020,9 +2042,9 @@ and invalid names are reported with names/paths. Showing a skill does not assert
 native discovery and eligibility remain Agent-specific.
 
 Native enable/disable moves the complete top-level directory or symlink between
-`skills` and its sibling `skills.latte-work-disabled`; uninstall moves it to the
-sibling `skills.latte-work-uninstalled`, retaining a recoverable copy. Codex `.system`
-archives live outside `skills`, in `.codex/skills-system.latte-work-*`.
+`skills` and its sibling `skills.continue-disabled`; uninstall moves it to the
+sibling `skills.continue-uninstalled`, retaining a recoverable copy. Codex `.system`
+archives live outside `skills`, in `.codex/skills-system.continue-*` (legacy `.latte-work-*` archives remain readable on upgrade).
 The UI confirms the host/path and effect on other Agent launches using that root.
 The server never recursively deletes native skills, follows the top-level skill
 link for mutation, or overwrites a conflicting destination. Relative links that
@@ -2080,7 +2102,7 @@ CLI fixtures, browser layout, native UI and actual SSH execution are separate ev
 ## Codex integration
 
 New tasks offer Codex alongside Claude Code and Traex. Discovery uses the host's
-shell environment and PATH; `LATTE_WORK_CODEX` overrides its executable. Install
+shell environment and PATH; `CONTINUE_CODEX` overrides its executable. Install
 and authenticate Codex on each execution host, or select an App Responses Provider.
 No account credentials are copied from the desktop to another host. Local and SSH
 requests share the existing protocol, actor, durable queue and request ledger.
@@ -2120,9 +2142,9 @@ Contract baseline: codex-cli 0.162.0 and its generated JSON schema; see
 Focused checks:
 
 ```sh
-cargo test -p latte-work-server --bin latte-continue-server --locked app_server
-cargo test -p latte-work-server --bin latte-continue-server --locked codex
-cargo test -p latte-work-server --test e2e --locked codex_ -- --test-threads=1
+cargo test -p continue-server --bin latte-continue-server --locked app_server
+cargo test -p continue-server --bin latte-continue-server --locked codex
+cargo test -p continue-server --test e2e_codex --locked codex_ -- --test-threads=1
 python3 scripts/smoke-codex.py
 python3 scripts/smoke-codex-providers.py
 ```
@@ -2137,9 +2159,9 @@ localhost-upstream, actual model, native desktop and real SSH evidence are separ
 
 ## OpenCode integration
 
-Install OpenCode 2.x on each execution host and restart Latte Work Server.
+Install OpenCode 2.x on each execution host and restart Continue Server.
 Bind an App Provider or use the host's native OpenCode configuration and login.
-Discovery uses host PATH or `LATTE_WORK_OPENCODE` and rejects 1.x. Local and SSH
+Discovery uses host PATH or `CONTINUE_OPENCODE` and rejects 1.x. Local and SSH
 use the same host adapter.
 
 The host launches a private `opencode acp` process per open conversation. ACP
@@ -2367,7 +2389,7 @@ persistent fork for multi-turn follow-ups and reopening.
 
 ## Observability, storage concurrency, and incremental wire capabilities
 
-`crates/latte-work-log` provides bounded JSON-lines rotating logging (`10 MiB` per file
+`crates/continue-log` provides bounded JSON-lines rotating logging (`10 MiB` per file
 across at most `5` files, `8 KiB` per entry, `0o700` directory and `0o600` non-symlink
 file permissions) backed by a bounded non-blocking background writer queue (`1024`
 entries, atomic drop accounting on saturation) with built-in credential/proxy redaction
@@ -2375,7 +2397,7 @@ and panic hooks. The host daemon writes `<state_dir>/logs/server.log` (and
 `<state_dir>/logs/bootstrap.log` on pre-logger startup failures); the desktop app writes
 `~/.latte/continue/logs/desktop.log` with structured `rpc_method` and `lane` diagnostics
 and bridges rate-limited WebView `ErrorBoundary` / unhandled error events through
-`log_frontend_error`. `latte-work-client` retains a bounded `8 KiB` redacted `stderr`
+`log_frontend_error`. `continue-client` retains a bounded `8 KiB` redacted `stderr`
 ring buffer from local/SSH bridge children to surface transport failure diagnostics
 without logging prompts, replies, or credentials.
 
@@ -2415,7 +2437,7 @@ Histogram + Myers line diffing (zero snapshot writes, zero temporary diff direct
   runs every `30s` visible / `60s` hidden and immediately on `online`, `visibilitychange`,
   or `SessionResyncRequired`, while `PollSync` (`wait_ms: None`) runs every `10s` while the
   focused conversation is active (reset whenever a push arrives). Transport EOF emits
-  `latte-work:host-disconnected`, preserving `(server_id, state_seq, runtime_seq)` watermarks
+  `continue:host-disconnected`, preserving `(server_id, state_seq, runtime_seq)` watermarks
   and `historyCache` across offline gaps, triggering bounded backoff auto-reconnect
   (`1.5s..15s`) and immediate reconnect on `online`/`visibilitychange`, and catching up
   offline completions (prioritizing unread sessions on `reset`) without ever replaying
@@ -2448,3 +2470,30 @@ Histogram + Myers line diffing (zero snapshot writes, zero temporary diff direct
   `AttachmentChunkBase64` payloads in Base64 across SSH and Tauri `RawValue` IPC while
   remaining transparent to Rust `Client::request` callers and falling back to byte arrays
   for legacy servers.
+
+## Unified timeout policy and parallel workspace snapshots
+
+`continue_protocol::timeout` defines a shared `TimeoutPolicy` with five semantic classes
+(`Fast`, `LongPoll`, `Control`, `HeavyIo`, plus decoupled `AsyncSnapshot`) and three
+per-host profiles (`TimeoutProfile::Standard` 1x, `SlowDisk` 2x, `HighLatency` 3x) persisted
+as `timeout_profile` in `hosts.json` (defaulting to `standard` on legacy records) and
+editable per host in Settings. During the v1 `Hello` handshake, non-standard clients
+advertise `timeout_profile` (omitted for `standard` for wire-v1 compatibility) so the server
+binds a task-local `TimeoutPolicy` per request and raises daemon background snapshot budgets
+via monotonic `max_with`. `TimeoutPolicy::normalize()` clamps every value to safe min/max
+bounds and enforces strict non-inversion invariants across client/server, peer-bridge, and
+sync-snapshot budgets (`server_* < client_*`, `peer_read_wait > peer_lock_wait + client_control`,
+`peer_mutation_wait > peer_mutation_start + client_control`, and
+`snapshot_sync_max < server_heavy`). Operators and CI can override defaults safely via
+`CONTINUE_TIMEOUT_SCALE`, `CONTINUE_TIMEOUT_{FAST,CONTROL,HEAVY}_SECS`,
+`CONTINUE_SNAPSHOT_{STALL,MAX,SYNC_MAX,INVENTORY}_SECS`, and `CONTINUE_SNAPSHOT_WORKERS`
+(bounded `1..=8`).
+
+Workspace snapshots (`Snapshot::capture_core`) and live `Snapshot::summary()` Pass 1 hash
+regular files in a bounded `spawn_blocking` worker pool (`4..=8` workers, single blocking
+unit per file, lock-free atomic work index, per-worker directory containment cache) guarded
+by a progress-heartbeat watchdog: scans continue past slow-disk latency as long as files or
+1 MiB chunks keep advancing, fail fast on genuine I/O stalls (`snapshot_stall`, default 8s)
+or overall caps (`snapshot_max` 60s / `snapshot_sync_max` 40s), and abort immediately with
+`SnapshotCancelled` when a turn is stopped (`Cancel`) before Agent launch so `Undo` stays
+consistent without launching an orphaned turn.

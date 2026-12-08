@@ -1,7 +1,7 @@
 //! The native App owns provider configuration; never route management through a host.
 use crate::Connections;
-use latte_work_config::{ProviderStore, ProviderView};
-use latte_work_protocol::{Request, Response};
+use continue_config::{ProviderStore, ProviderView};
+use continue_protocol::{Request, Response};
 #[cfg(unix)]
 use std::os::unix::fs::MetadataExt;
 use std::{
@@ -149,7 +149,7 @@ async fn with_readonly_store_in_dir<T: Send + 'static>(
     .await
     .map_err(|err| {
         tracing::error!(
-            target: "latte_work_desktop::providers",
+            target: "continue_desktop::providers",
             "App Provider store worker panicked or cancelled: {err}"
         );
         "App Provider 配置任务失败".to_owned()
@@ -157,7 +157,7 @@ async fn with_readonly_store_in_dir<T: Send + 'static>(
     .map_err(|e| {
         let detail = format!("{e:#}");
         tracing::error!(
-            target: "latte_work_desktop::providers",
+            target: "continue_desktop::providers",
             "App Provider store read failed: {detail}"
         );
         detail
@@ -205,7 +205,7 @@ async fn with_store_in_dir<T: Send + 'static>(
     .await
     .map_err(|err| {
         tracing::error!(
-            target: "latte_work_desktop::providers",
+            target: "continue_desktop::providers",
             "App Provider store worker panicked or cancelled: {err}"
         );
         "App Provider 配置任务失败".to_owned()
@@ -213,7 +213,7 @@ async fn with_store_in_dir<T: Send + 'static>(
     .map_err(|e| {
         let detail = format!("{e:#}");
         tracing::error!(
-            target: "latte_work_desktop::providers",
+            target: "continue_desktop::providers",
             "App Provider store operation failed: {detail}"
         );
         detail
@@ -224,7 +224,7 @@ async fn with_store_in_dir<T: Send + 'static>(
 pub async fn agent_environments(
     app: tauri::AppHandle,
     host_id: String,
-) -> Result<std::collections::BTreeMap<String, latte_work_protocol::AgentEnvironment>, String> {
+) -> Result<std::collections::BTreeMap<String, continue_protocol::AgentEnvironment>, String> {
     with_readonly_store(app, move |store| store.environments_for_host(&host_id)).await
 }
 
@@ -233,8 +233,8 @@ pub async fn save_agent_environment(
     app: tauri::AppHandle,
     host_id: String,
     agent: String,
-    environment: latte_work_protocol::AgentEnvironment,
-) -> Result<latte_work_protocol::AgentEnvironment, String> {
+    environment: continue_protocol::AgentEnvironment,
+) -> Result<continue_protocol::AgentEnvironment, String> {
     with_store(app, move |store| {
         store.save_environment(&host_id, &agent, environment)
     })
@@ -322,8 +322,8 @@ pub async fn bind_agent_provider(
 #[tauri::command]
 pub async fn fetch_provider_models(
     app: tauri::AppHandle,
-    provider: latte_work_protocol::ProviderDraft,
-) -> Result<Vec<latte_work_config::discovery::DiscoveredModel>, String> {
+    provider: continue_protocol::ProviderDraft,
+) -> Result<Vec<continue_config::discovery::DiscoveredModel>, String> {
     let endpoint = with_readonly_store(app, move |store| store.model_endpoint(provider)).await?;
     tokio::task::spawn_blocking(move || endpoint.fetch())
         .await
@@ -334,7 +334,7 @@ pub async fn fetch_provider_models(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use latte_work_protocol::{ProviderAuth, ProviderDraft, ProviderProtocol, TurnProvider};
+    use continue_protocol::{ProviderAuth, ProviderDraft, ProviderProtocol, TurnProvider};
     use std::collections::BTreeMap;
 
     fn sample_draft(name: &str) -> ProviderDraft {
@@ -355,7 +355,7 @@ mod tests {
     #[tokio::test]
     async fn readonly_cache_never_retains_os_lock_across_sibling_churn_reloads_or_writes() {
         invalidate_cache();
-        let dir = std::env::temp_dir().join(format!("lw-provider-cache-{}", uuid::Uuid::new_v4()));
+        let dir = std::env::temp_dir().join(format!("ct-provider-cache-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
 
         // 1. Initial read initializes `providers.json` and populates `PROVIDER_CACHE`.
@@ -423,7 +423,7 @@ mod tests {
     fn concurrent_write_after_reader_unlock_never_stamps_stale_snapshot_as_latest() {
         invalidate_cache();
         let dir =
-            std::env::temp_dir().join(format!("lw-provider-cache-race-{}", uuid::Uuid::new_v4()));
+            std::env::temp_dir().join(format!("ct-provider-cache-race-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
 
         let (id_a, id_b) = {

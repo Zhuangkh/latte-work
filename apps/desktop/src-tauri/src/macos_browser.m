@@ -14,7 +14,7 @@ extern void latteBrowserSiteData(WKWebView *view, NSString *directory, NSString 
 
 static NSString *toolsRoot(void) {
     return [NSTemporaryDirectory() stringByAppendingPathComponent:
-        [NSString stringWithFormat:@"latte-work-browser-tools-%d", getpid()]];
+        [NSString stringWithFormat:@"continue-browser-tools-%d", getpid()]];
 }
 // Use Foundation's version query instead of Clang's availability runtime,
 // which Rust's release linker does not implicitly link for Objective-C objects.

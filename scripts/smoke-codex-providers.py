@@ -109,7 +109,7 @@ threading.Thread(target=httpd.serve_forever, daemon=True).start()
 report = {'cli_version': subprocess.check_output([codex, '--version'], text=True, timeout=5).strip(),
           'binary_sha256': hashlib.sha256(Path(binary).read_bytes()).hexdigest(), 'checks': []}
 try:
-    with tempfile.TemporaryDirectory(prefix='lw-codex-p-', dir='/tmp') as directory:
+    with tempfile.TemporaryDirectory(prefix='ct-codex-p-', dir='/tmp') as directory:
         root = Path(directory)
         project = root / 'project'
         project.mkdir()
@@ -118,8 +118,8 @@ try:
         origin = f'http://127.0.0.1:{httpd.server_port}'
         notify = root / 'notify.py'
         notify.write_text('import pathlib,sys\nwith pathlib.Path(__file__).with_suffix(".events").open("a") as f: f.write(sys.argv[-1]+"\\n")\n')
-        (native / 'config.toml').write_text(f'model="cli-model"\nmodel_provider="cli-fixture"\nmodel_reasoning_effort="high"\nnotify=["python3", {json.dumps(str(notify))}]\n[features]\nstable_environment_tools=true\nsleep_tool={{enabled=true,mode="always_on"}}\n[model_providers.cli-fixture]\nname="CLI Fixture"\nbase_url="{origin}/cli/v1"\nwire_api="responses"\nrequires_openai_auth=false\n[model_providers.latte-work]\nname="Old"\nbase_url="http://127.0.0.1:1"\nwire_api="responses"\nexperimental_bearer_token="legacy-fixture-token"\nhttp_headers={{X-Old-Header="legacy"}}\n')
-        env = {**os.environ, 'LATTE_WORK_AGENT_ENV': 'inherit', 'LATTE_WORK_CODEX': codex, 'CODEX_HOME': str(native),
+        (native / 'config.toml').write_text(f'model="cli-model"\nmodel_provider="cli-fixture"\nmodel_reasoning_effort="high"\nnotify=["python3", {json.dumps(str(notify))}]\n[features]\nstable_environment_tools=true\nsleep_tool={{enabled=true,mode="always_on"}}\n[model_providers.cli-fixture]\nname="CLI Fixture"\nbase_url="{origin}/cli/v1"\nwire_api="responses"\nrequires_openai_auth=false\n[model_providers.continue]\nname="Old"\nbase_url="http://127.0.0.1:1"\nwire_api="responses"\nexperimental_bearer_token="legacy-fixture-token"\nhttp_headers={{X-Old-Header="legacy"}}\n')
+        env = {**os.environ, 'CONTINUE_AGENT_ENV': 'inherit', 'CONTINUE_CODEX': codex, 'CODEX_HOME': str(native),
                'OPENAI_API_KEY': 'latte-builtin-openai-fixture-key'}
         env.pop('OPENAI_BASE_URL', None)
         server = subprocess.Popen([binary, 'serve', '--state-dir', str(root / 'state')], env=env,

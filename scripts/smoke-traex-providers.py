@@ -79,15 +79,15 @@ threading.Thread(target=httpd.serve_forever, daemon=True).start()
 report = {'cli_version': subprocess.check_output([traex, '--version'], text=True, timeout=5).strip(),
           'binary_sha256': hashlib.sha256(Path(binary).read_bytes()).hexdigest(), 'checks': []}
 try:
-    with tempfile.TemporaryDirectory(prefix='lw-traex-p-', dir='/tmp') as directory:
+    with tempfile.TemporaryDirectory(prefix='ct-traex-p-', dir='/tmp') as directory:
         root = Path(directory)
         project = root / 'project'
         project.mkdir()
         native = root / 'trae'
         native.mkdir()
         origin = f'http://127.0.0.1:{httpd.server_port}'
-        (native / 'traecli.toml').write_text(f'model="cli-model"\nmodel_provider="cli-fixture"\n[model_providers.cli-fixture]\nname="CLI Fixture"\nbase_url="{origin}/cli/v1"\nwire_api="chat_completions"\nrequires_openai_auth=false\n[model_providers.latte-work]\nname="Old"\nbase_url="http://127.0.0.1:1"\nwire_api="responses"\nexperimental_bearer_token="legacy-fixture-token"\nhttp_headers={{X-Old-Header="legacy"}}\n')
-        env = {**os.environ, 'LATTE_WORK_AGENT_ENV': 'inherit', 'LATTE_WORK_TRAEX': traex, 'TRAE_HOME': str(native)}
+        (native / 'traecli.toml').write_text(f'model="cli-model"\nmodel_provider="cli-fixture"\n[model_providers.cli-fixture]\nname="CLI Fixture"\nbase_url="{origin}/cli/v1"\nwire_api="chat_completions"\nrequires_openai_auth=false\n[model_providers.continue]\nname="Old"\nbase_url="http://127.0.0.1:1"\nwire_api="responses"\nexperimental_bearer_token="legacy-fixture-token"\nhttp_headers={{X-Old-Header="legacy"}}\n')
+        env = {**os.environ, 'CONTINUE_AGENT_ENV': 'inherit', 'CONTINUE_TRAEX': traex, 'TRAE_HOME': str(native)}
         server = subprocess.Popen([binary, 'serve', '--state-dir', str(root / 'state')], env=env,
                                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
         connection = None

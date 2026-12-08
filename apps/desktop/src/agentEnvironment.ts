@@ -31,10 +31,10 @@ export function parseEnvironment(text: string): AgentEnvironment {
         "SHLVL",
         "_",
       ].includes(name) ||
-      name.startsWith("LATTE_WORK_")
+      name.startsWith("CONTINUE_")
     )
       throw new Error(
-        `第 ${index + 1} 行不能覆盖主机身份、工作目录或 LATTE_WORK_ 变量。`,
+        `第 ${index + 1} 行不能覆盖主机身份、工作目录或 CONTINUE_ 变量。`,
       );
     const value = line.slice(equal + 1);
     const length = new TextEncoder().encode(value).length;

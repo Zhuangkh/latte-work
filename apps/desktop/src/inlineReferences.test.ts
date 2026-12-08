@@ -45,13 +45,13 @@ describe("classifyInlineCode", () => {
   it("detects external absolute and home-relative paths", () => {
     for (const [raw, path, line] of [
       [
-        "/Users/bytedance/Downloads/Latte-Work-0.1.0-arm64.dmg",
-        "/Users/bytedance/Downloads/Latte-Work-0.1.0-arm64.dmg",
+        "/Users/bytedance/Downloads/Continue-0.1.0-arm64.dmg",
+        "/Users/bytedance/Downloads/Continue-0.1.0-arm64.dmg",
         undefined,
       ],
       [
-        "~/Downloads/Latte-Work-0.1.0-arm64.dmg",
-        "~/Downloads/Latte-Work-0.1.0-arm64.dmg",
+        "~/Downloads/Continue-0.1.0-arm64.dmg",
+        "~/Downloads/Continue-0.1.0-arm64.dmg",
         undefined,
       ],
       ["/tmp/latte/state/control.sock:5", "/tmp/latte/state/control.sock", "5"],
@@ -66,10 +66,10 @@ describe("classifyInlineCode", () => {
 
   it("detects bare http(s) urls", () => {
     expect(
-      classifyInlineCode("https://github.com/latte-co/latte-work/pull/19"),
+      classifyInlineCode("https://github.com/latte-co/continue/pull/19"),
     ).toEqual({
       kind: "url",
-      url: "https://github.com/latte-co/latte-work/pull/19",
+      url: "https://github.com/latte-co/continue/pull/19",
     });
     expect(classifyInlineCode("http://localhost:8000/v1")).toEqual({
       kind: "url",
@@ -85,7 +85,7 @@ describe("classifyInlineCode", () => {
       "ff9b6e500b32c8291",
       "make clean",
       "Makefile",
-      "latte-work-server",
+      "continue-server",
       "...",
       "a.b/c",
       "C:/Users/bytedance",

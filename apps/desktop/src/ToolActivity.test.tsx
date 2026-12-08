@@ -505,14 +505,14 @@ describe("ToolRow and ToolGroup semantic presentation", () => {
   it("keeps Bash prompt sigil strictly '$' and renders cwd in header only when outside project root", () => {
     const { container, rerender } = render(
       <ToolRow
-        projectPath="/Users/dev/latte-work"
+        projectPath="/Users/dev/continue"
         tool={{
           key: 60,
           type: "tool",
           name: "Bash",
           input: {
             command: "npm test",
-            workdir: "/Users/dev/latte-work/",
+            workdir: "/Users/dev/continue/",
           },
           output: "ok",
           status: "completed",
@@ -526,14 +526,14 @@ describe("ToolRow and ToolGroup semantic presentation", () => {
 
     rerender(
       <ToolRow
-        projectPath="/Users/dev/latte-work"
+        projectPath="/Users/dev/continue"
         tool={{
           key: 61,
           type: "tool",
           name: "Bash",
           input: {
             command: "vitest run",
-            cwd: "/Users/dev/latte-work/apps/desktop",
+            cwd: "/Users/dev/continue/apps/desktop",
           },
           output: "ok",
           status: "completed",
@@ -545,7 +545,7 @@ describe("ToolRow and ToolGroup semantic presentation", () => {
     )!;
     expect(subdirHeader.textContent).toBe("apps/desktop");
     expect(subdirHeader.getAttribute("title")).toBe(
-      "/Users/dev/latte-work/apps/desktop",
+      "/Users/dev/continue/apps/desktop",
     );
     expect(container.querySelector(".activity-prompt-sigil")?.textContent).toBe(
       "$",
@@ -553,7 +553,7 @@ describe("ToolRow and ToolGroup semantic presentation", () => {
 
     rerender(
       <ToolRow
-        projectPath="/Users/dev/latte-work"
+        projectPath="/Users/dev/continue"
         tool={{
           key: 62,
           type: "tool",

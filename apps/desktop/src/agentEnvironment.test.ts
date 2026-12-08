@@ -20,7 +20,7 @@ it.each([
   "1BAD=x",
   "A=x\nA=y",
   "HOME=/other",
-  "LATTE_WORK_CODEX=other",
+  "CONTINUE_CODEX=other",
   "TOKEN=secret\0value",
   `VALUE=${"x".repeat(8193)}`,
   Array.from({ length: 65 }, (_, i) => `V_${i}=x`).join("\n"),

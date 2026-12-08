@@ -35,7 +35,7 @@ jobs:
       - run: make fmt-check
       - run: make types-check
       - run: node --test scripts/test-opencode-plugin.mjs
-      - run: RUSTDOCFLAGS='-D warnings' cargo doc --workspace --exclude latte-work-desktop --no-deps --locked
+      - run: RUSTDOCFLAGS='-D warnings' cargo doc --workspace --exclude continue-desktop --no-deps --locked
       - name: ShellCheck
         run: docker run --rm -v "${PWD}:/repo" -w /repo koalaman/shellcheck:v0.11.0 scripts/*.sh
       - name: actionlint
@@ -60,8 +60,8 @@ jobs:
           toolchain: 1.97.0
           components: clippy
       - uses: Swatinem/rust-cache@v2
-      - run: cargo check --workspace --exclude latte-work-desktop --all-targets --locked
-      - run: cargo clippy --workspace --exclude latte-work-desktop --all-targets --locked -- -D warnings
+      - run: cargo check --workspace --exclude continue-desktop --all-targets --locked
+      - run: cargo clippy --workspace --exclude continue-desktop --all-targets --locked -- -D warnings
 
   unit-tests:
     name: UT host (${{ matrix.label }})
@@ -81,7 +81,27 @@ jobs:
         with:
           toolchain: 1.97.0
       - uses: Swatinem/rust-cache@v2
-      - run: cargo test --workspace --exclude latte-work-desktop --lib --bins --locked
+      - run: cargo test --workspace --exclude continue-desktop --lib --bins --locked
+
+  e2e-modules:
+    name: E2E log, protocol, config, and client (${{ matrix.label }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            label: Linux
+          - os: macos-latest
+            label: macOS
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: 1.97.0
+      - uses: Swatinem/rust-cache@v2
+      - run: make test-e2e-log test-e2e-protocol test-e2e-config test-e2e-client
 
   e2e-host:
     name: E2E final server (${{ matrix.label }})
@@ -122,17 +142,50 @@ jobs:
         with:
           toolchain: 1.97.0
       - uses: Swatinem/rust-cache@v2
+      - name: Check whether this shard runs the legacy v1 server regression
+        id: legacy_check
+        run: echo "needed=$(python3 scripts/run-e2e-shard.py --shard "${{ matrix.shard }}" --shards "${{ matrix.shards }}" --needs-legacy-server)" >> "$GITHUB_OUTPUT"
       - name: Check out the v1 Server that stops a close batch at its first error
+        if: steps.legacy_check.outputs.needed == 'true'
         uses: actions/checkout@v4
         with:
           ref: 899411ed927fbd5779dbaab563d4605acf452a9a
           path: .legacy-server
           persist-credentials: false
       - name: Build the legacy daemon separately from the client under test
+        if: steps.legacy_check.outputs.needed == 'true'
         run: cargo build --manifest-path .legacy-server/Cargo.toml -p latte-work-server --locked --target-dir "$RUNNER_TEMP/legacy-target"
       - run: python3 scripts/run-e2e-shard.py --shard "${{ matrix.shard }}" --shards "${{ matrix.shards }}"
         env:
-          LATTE_WORK_TEST_LEGACY_SERVER: ${{ runner.temp }}/legacy-target/debug/latte-work-server
+          CONTINUE_TEST_LEGACY_SERVER: ${{ steps.legacy_check.outputs.needed == 'true' && format('{0}/legacy-target/debug/latte-work-server', runner.temp) || '' }}
+
+  e2e-terminal:
+    name: E2E terminal & TUI (${{ matrix.label }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            label: Linux
+          - os: macos-latest
+            label: macOS
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: 1.97.0
+      - uses: Swatinem/rust-cache@v2
+      - run: make test-e2e-terminal
+        env:
+          LATTE_E2E_ARTIFACT_DIR: target/e2e-terminal-artifacts
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: e2e-terminal-artifacts-${{ matrix.label }}
+          path: target/e2e-terminal-artifacts
+          if-no-files-found: ignore
 
   ssh-skills:
     name: Skills over real OpenSSH
@@ -149,8 +202,8 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y openssh-server
           sudo mkdir -p /run/sshd
-      - name: Build SSH test binary with a separate cold-cache budget
-        run: cargo test -p latte-work-server --test e2e --locked --no-run
+      - name: Build isolated SSH test binary with a separate cold-cache budget
+        run: cargo test -p continue-server --test e2e_ssh --locked --no-run
         timeout-minutes: 15
       - run: make test-ssh-skills
         timeout-minutes: 10
@@ -166,9 +219,9 @@ jobs:
           toolchain: 1.97.0
           components: clippy
       - uses: Swatinem/rust-cache@v2
-      - run: cargo check -p latte-work-protocol -p latte-work-client --all-targets --locked
-      - run: cargo clippy -p latte-work-protocol -p latte-work-client --all-targets --locked -- -D warnings
-      - run: cargo test -p latte-work-protocol -p latte-work-client --lib --bins --locked
+      - run: cargo check -p continue-log -p continue-protocol -p continue-client --all-targets --locked
+      - run: cargo clippy -p continue-log -p continue-protocol -p continue-client --all-targets --locked -- -D warnings
+      - run: cargo test -p continue-log -p continue-protocol -p continue-client --lib --bins --tests --locked
 
   frontend:
     name: Frontend UT and build (${{ matrix.label }})
@@ -195,6 +248,50 @@ jobs:
       - run: npm test
       - run: npm run web-build
 
+  web-e2e:
+    name: Web UI E2E (Playwright)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: npm
+      - run: node scripts/check-npm-lock.mjs
+      - run: npm ci
+      - run: npx playwright install --with-deps chromium
+      - run: make test-e2e-web
+
+  fullstack-e2e:
+    name: Full-stack E2E (${{ matrix.label }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            label: Linux
+            playwright_install: npx playwright install --with-deps chromium
+          - os: macos-latest
+            label: macOS
+            playwright_install: npx playwright install chromium
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: 1.97.0
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: npm
+      - run: node scripts/check-npm-lock.mjs
+      - run: npm ci
+      - run: ${{ matrix.playwright_install }}
+      - run: make test-e2e-fullstack
+
   release-server:
     name: Release server (${{ matrix.label }})
     runs-on: ${{ matrix.os }}
@@ -213,7 +310,7 @@ jobs:
         with:
           toolchain: 1.97.0
       - uses: Swatinem/rust-cache@v2
-      - run: cargo build --release -p latte-work-server --locked
+      - run: cargo build --release -p continue-server --locked
       - uses: actions/upload-artifact@v4
         with:
           name: latte-continue-server-${{ matrix.label }}-${{ runner.arch }}
@@ -236,6 +333,9 @@ jobs:
           cache: npm
       - run: node scripts/check-npm-lock.mjs
       - run: npm ci
+      - name: Decoupled desktop shell E2E
+        run: make test-e2e-app
+        timeout-minutes: 10
       - name: WebKit site-data, favicon transport and desktop command tests
         run: make test-native
         timeout-minutes: 15
@@ -260,10 +360,14 @@ jobs:
       - repository-quality
       - host-check
       - unit-tests
+      - e2e-modules
       - e2e-host
+      - e2e-terminal
       - ssh-skills
       - portable-windows
       - frontend
+      - web-e2e
+      - fullstack-e2e
       - release-server
       - desktop-native
     steps:
@@ -273,15 +377,19 @@ jobs:
           QUALITY: ${{ needs.repository-quality.result }}
           HOST_CHECK: ${{ needs.host-check.result }}
           UNIT: ${{ needs.unit-tests.result }}
+          E2E_MODULES: ${{ needs.e2e-modules.result }}
           E2E: ${{ needs.e2e-host.result }}
+          E2E_TERMINAL: ${{ needs.e2e-terminal.result }}
           SSH_SKILLS: ${{ needs.ssh-skills.result }}
           PORTABLE_WINDOWS: ${{ needs.portable-windows.result }}
           FRONTEND: ${{ needs.frontend.result }}
+          WEB_E2E: ${{ needs.web-e2e.result }}
+          FULLSTACK_E2E: ${{ needs.fullstack-e2e.result }}
           RELEASE_SERVER: ${{ needs.release-server.result }}
           DESKTOP_NATIVE: ${{ needs.desktop-native.result }}
         run: |
           failed=0
-          for name in QUALITY HOST_CHECK UNIT E2E SSH_SKILLS PORTABLE_WINDOWS FRONTEND RELEASE_SERVER DESKTOP_NATIVE; do
+          for name in QUALITY HOST_CHECK UNIT E2E_MODULES E2E E2E_TERMINAL SSH_SKILLS PORTABLE_WINDOWS FRONTEND WEB_E2E FULLSTACK_E2E RELEASE_SERVER DESKTOP_NATIVE; do
             result="${!name}"
             if [[ "$result" != success ]]; then
               echo "::error::$name was $result; every PR Gate dependency must succeed"

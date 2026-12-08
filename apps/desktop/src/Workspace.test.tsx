@@ -326,7 +326,7 @@ it("closes only the exited terminal on its original host and persists the remain
   expect(mocks.disposed).not.toHaveBeenCalledWith(local.id);
   const saved = JSON.parse(
     localStorage.getItem(
-      `latte-work.conversation-workspace.v1:${props.workspaceId}`,
+      `continue.conversation-workspace.v1:${props.workspaceId}`,
     )!,
   );
   expect(saved.tabs.map((tab: { id: string }) => tab.id)).toEqual([local.id]);

@@ -1,7 +1,7 @@
 //! Native clipboard file URLs and bounded staging/SSH transfer. No agent execution.
 use crate::{Connections, local_client};
-use latte_work_client::Client;
-use latte_work_protocol::{FileEntry, Request, Response};
+use continue_client::Client;
+use continue_protocol::{FileEntry, Request, Response};
 use std::{path::Path, sync::Arc};
 use tauri::State;
 use tokio::{io::AsyncReadExt, sync::Mutex};

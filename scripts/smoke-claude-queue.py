@@ -25,7 +25,7 @@ args = parser.parse_args()
 binary = str(Path(args.binary).resolve())
 claude = str(Path(args.claude).resolve())
 KEY = 'latte-local-fixture-key'
-with tempfile.TemporaryDirectory(prefix='lw-real-queue-', dir='/tmp') as directory:
+with tempfile.TemporaryDirectory(prefix='ct-real-queue-', dir='/tmp') as directory:
     root = Path(directory)
     project = root / 'project'
     project.mkdir()
@@ -119,7 +119,7 @@ sys.exit(process.wait())
     httpd = http.server.ThreadingHTTPServer(('127.0.0.1', 0), Handler)
     threading.Thread(target=httpd.serve_forever, daemon=True).start()
     env = {k: v for (k, v) in os.environ.items() if not k.startswith(('ANTHROPIC_', 'CLAUDE_', 'CLAUDECODE'))}
-    env.update(CLAUDE_CONFIG_DIR=str(root / 'claude'), LATTE_WORK_CLAUDE=str(wrapper), CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC='1')
+    env.update(CLAUDE_CONFIG_DIR=str(root / 'claude'), CONTINUE_CLAUDE=str(wrapper), CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC='1')
     server = subprocess.Popen([binary, 'serve', '--state-dir', str(root / 'state')], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     try:
         deadline = time.monotonic() + 15
@@ -211,7 +211,7 @@ sys.exit(process.wait())
         summary['source_dirty'] = bool(subprocess.check_output(['git', 'status', '--porcelain'], text=True).strip())
         summary['source_files_sha256'] = {
             name: hashlib.sha256(Path(name).read_bytes()).hexdigest()
-            for name in ['crates/latte-work-server/src/runtime.rs', 'crates/latte-work-server/src/agents/claude.rs', 'crates/latte-work-server/src/store.rs']
+            for name in ['crates/continue-server/src/runtime.rs', 'crates/continue-server/src/agents/claude.rs', 'crates/continue-server/src/store.rs']
         }
         if args.output:
             args.output.write_text(json.dumps(summary, ensure_ascii=False, indent=2) + '\n')

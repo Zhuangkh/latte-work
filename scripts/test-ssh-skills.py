@@ -85,10 +85,10 @@ Host latte-skill-badkey
                         time.sleep(0.05)
                 else:
                     raise RuntimeError('disposable sshd readiness timeout')
-                env = {**os.environ, 'PATH': str(tools) + os.pathsep + os.environ['PATH'], 'LATTE_WORK_TEST_SSH': '1'}
+                env = {**os.environ, 'PATH': str(tools) + os.pathsep + os.environ['PATH'], 'CONTINUE_TEST_SSH': '1'}
                 subprocess.run([str(wrapper), '-T', '-o', 'BatchMode=yes', 'latte-skill-test', 'true'],
                                env=env, check=True, timeout=15)
-                subprocess.run(['cargo', 'test', '-p', 'latte-work-server', '--test', 'e2e', '--locked',
+                subprocess.run(['cargo', 'test', '-p', 'continue-server', '--test', 'e2e_ssh', '--locked',
                     'global_skills_over_real_ssh', '--', '--ignored', '--test-threads=1'], env=env, check=True, timeout=480)
             except Exception:
                 log.seek(0)

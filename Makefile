@@ -7,32 +7,54 @@ SCCACHE := $(shell command -v sccache 2>/dev/null)
 ifneq ($(SCCACHE),)
 export RUSTC_WRAPPER ?= $(SCCACHE)
 endif
-.PHONY: help setup fmt fmt-check lint test test-unit test-e2e test-doc test-native web-build types ci build dev package server clean cache-info
+.PHONY: help setup setup-web-e2e fmt fmt-check lint test test-unit test-e2e test-e2e-log test-e2e-protocol test-e2e-config test-e2e-client test-e2e-server test-e2e-terminal test-e2e-app test-e2e-web test-e2e-fullstack test-doc test-native web-build types ci build dev package server clean cache-info prepare prepare-stub types-check lint-ci package-dmg test-ssh-skills smoke-traex-skill-contract icons
 help: ## Show developer commands
-	@awk 'BEGIN {FS = ":.*## "} /^[a-zA-Z0-9_-]+:.*## / {printf "  %-16s %s\n", $$1, $$2}' $(MAKEFILE_LIST)
+	@awk 'BEGIN {FS = ":.*## "} /^[a-zA-Z0-9_-]+:.*## / {printf "  %-20s %s\n", $$1, $$2}' $(MAKEFILE_LIST)
 setup: ## Install frontend dependencies, respecting lockfile
 	npm ci
-.PHONY: icons
+setup-web-e2e: ## Install Playwright Chromium browser for local web-ui E2E
+	npx playwright install chromium
 icons: ## Regenerate desktop icons from the vector source
 	bash scripts/icons.sh
 types: ## Generate UI types from Rust wire types
-	cargo run -q -p latte-work-protocol --bin export-types --locked > apps/desktop/src/protocol.ts
+	cargo run -q -p continue-protocol --bin export-types --locked > apps/desktop/src/protocol.ts
 fmt: ## Format Rust and frontend
 	cargo fmt --all
 	npm run format
 fmt-check: ## Check Rust and frontend formatting
 	cargo fmt --all -- --check
 	npm run format:check
-lint: prepare ## Check all Rust crates, denying warnings
+lint: prepare-stub ## Check all Rust crates, denying warnings
 	cargo clippy --workspace --all-targets --locked -- -D warnings
 test-unit: ## Rust crate-local unit tests and frontend reducers
-	cargo test --workspace --exclude latte-work-desktop --lib --bins --locked
+	cargo test --workspace --exclude continue-desktop --lib --bins --locked
 	node --test scripts/test-opencode-plugin.mjs
 	npm test
-test-e2e: ## Final server binary, socket bridge, and deterministic Claude fixture
-	cargo test -p latte-work-server --test e2e --locked -- --test-threads=1
+test-e2e-log: ## Bounded log rotation, secret redaction, and stderr ring capture E2E
+	cargo test -p continue-log --test e2e_log --locked
+test-e2e-protocol: ## Wire contract, TypeScript export sync, and secret-redaction E2E
+	cargo test -p continue-protocol --test e2e_protocol --locked
+test-e2e-config: ## Offline Provider store, OS file lock, and ENV guard E2E
+	cargo test -p continue-config --test e2e_config --locked
+test-e2e-client: ## Transport framing, capability gating, and batch recovery E2E
+	cargo test -p continue-client --test e2e_client --locked
+test-e2e-server: ## Modular final-binary server E2E suites with deterministic CLI fixtures
+	python3 scripts/run-e2e-shard.py --shard 1 --shards 1
+test-e2e-terminal: ## Standalone server PTY & VT100/TUI E2E (latte-term-test)
+	cargo test -p continue-server --test e2e_terminal --locked -- --test-threads=1
+test-e2e-app: prepare-stub ## Standalone desktop shell IPC lanes, askpass, and cleanup E2E
+	cargo test -p continue-desktop --test e2e_desktop --locked
+test-e2e-web: ## Standalone domain-split browser UI E2E (Playwright + typed Mock Tauri IPC)
+	npm run test:e2e
+test-e2e-fullstack: ## Full-stack browser E2E (real React UI + xterm.js <-> real latte-continue-server)
+	cargo build -p continue-server --locked
+	npm run test:e2e:fullstack
+test-e2e: test-e2e-log test-e2e-protocol test-e2e-config test-e2e-client test-e2e-server test-e2e-terminal test-e2e-web test-e2e-fullstack ## Run all modular E2E suites
+ifeq ($(shell uname -s),Darwin)
+test-e2e: test-e2e-app
+endif
 test-doc: ## Rust documentation tests
-	cargo test --workspace --exclude latte-work-desktop --doc --locked
+	cargo test --workspace --exclude continue-desktop --doc --locked
 test-native: ## macOS WebKit boundaries, desktop command guards and packaging-tool isolation
 	python3 scripts/test-site-data.py
 	python3 scripts/test-site-icons.py
@@ -40,7 +62,7 @@ test-native: ## macOS WebKit boundaries, desktop command guards and packaging-to
 	python3 scripts/test-dmg-tools.py
 	# The desktop bin links the server sidecar at build time; prepare it first.
 	bash scripts/desktop.sh prepare
-	cargo test -p latte-work-desktop --bins --locked
+	cargo test -p continue-desktop --lib --bins --test e2e_desktop --test e2e_sidecar --locked
 test: test-unit test-e2e test-doc ## Run every supported test layer (including native on macOS)
 ifeq ($(shell uname -s),Darwin)
 test: test-native
@@ -56,7 +78,7 @@ dev: ## Launch real desktop with development UI
 package: ## Build release app/server and verified drag-install DMG on macOS
 	./scripts/desktop.sh package
 server: ## Start host service in foreground
-	cargo run -p latte-work-server --locked -- serve
+	cargo run -p continue-server --locked -- serve
 clean: ## Remove only this checkout's Cargo build artifacts
 	cargo clean
 cache-info: ## Show build cache configuration
@@ -64,25 +86,23 @@ cache-info: ## Show build cache configuration
 	@echo "RUSTC_WRAPPER=$${RUSTC_WRAPPER:-disabled (install sccache to enable)}"
 	@if command -v sccache >/dev/null; then sccache --show-stats; fi
 
-.PHONY: prepare
-prepare: ## Prepare native sidecar before checking desktop
+prepare: ## Prepare real native server sidecar for desktop bundling
 	./scripts/desktop.sh prepare
 
-.PHONY: types-check
+prepare-stub: ## Ensure placeholder sidecar exists for decoupled desktop lint/tests
+	./scripts/desktop.sh prepare-stub
+
 types-check: ## Check generated Rust/TypeScript protocol stays synchronized
 	./scripts/check-types.sh
 
-.PHONY: lint-ci
 lint-ci: ## Validate GitHub workflow, shell scripts, and lockfile origins
 	actionlint
 	shellcheck scripts/*.sh
 	node scripts/check-npm-lock.mjs
 
-.PHONY: package-dmg
 package-dmg: ## Repackage the existing signed release app without rebuilding
 	./scripts/package-dmg.sh
 
-.PHONY: test-ssh-skills smoke-traex-skill-contract
 # Explicit integration entries; neither changes a configured remote host.
 test-ssh-skills: ## Real OpenSSH loopback skill integration (requires sshd)
 	python3 scripts/test-ssh-skills.py

@@ -197,7 +197,7 @@ describe("conversation copy", () => {
 
 it("does not restore live Agent session state from the persistent pinned cache", () => {
   localStorage.setItem(
-    "latte-work.pinned-sessions.v1",
+    "continue.pinned-sessions.v1",
     JSON.stringify({
       local: [
         {

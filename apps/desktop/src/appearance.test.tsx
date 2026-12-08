@@ -264,7 +264,7 @@ it("migrates untouched legacy Latte palettes while preserving explicit serif cho
   });
 
   // Interim editorial-v2 dev sessions reset default serif back to inherit once.
-  localStorage.setItem("latte-work.appearance.editorial-v2", "1");
+  localStorage.setItem("continue.appearance.editorial-v2", "1");
   const fromInterim = readAppearance().settings;
   expect(fromInterim.dark.contentFont).toBe("inherit");
   expect(fromInterim.light.contentFont).toBe("inherit");
@@ -285,7 +285,7 @@ it("migrates untouched legacy Latte palettes while preserving explicit serif cho
 
   // Previous interim amber and Warm Obsidian Latte/Continue defaults migrate cleanly to Crisp Obsidian / Pure Daylight,
   // and PR #50 drifted third-party presets migrate once to their official upstream triples.
-  localStorage.removeItem("latte-work.appearance.editorial-v2");
+  localStorage.removeItem("continue.appearance.editorial-v2");
   const interim = defaultAppearance();
   interim.dark = {
     ...interim.dark,
@@ -382,7 +382,7 @@ it("preserves user-saved uiWeight 400 and imported historical palettes when upgr
     },
   };
   localStorage.setItem(APPEARANCE_KEY, JSON.stringify(savedOnMainCustom));
-  localStorage.setItem("latte-work.appearance.migrated-v1", "1");
+  localStorage.setItem("continue.appearance.migrated-v1", "1");
   expect(readAppearance().settings).toEqual(savedOnMainCustom);
 
   // 2. User imported and saved historical v0 Latte palette on main (`migrated-v1`).
@@ -407,7 +407,7 @@ it("preserves user-saved uiWeight 400 and imported historical palettes when upgr
     },
   };
   localStorage.setItem(APPEARANCE_KEY, JSON.stringify(savedOnMainHistorical));
-  localStorage.setItem("latte-work.appearance.migrated-v1", "1");
+  localStorage.setItem("continue.appearance.migrated-v1", "1");
   expect(readAppearance().settings).toEqual(savedOnMainHistorical);
 
   // 3. User kept main's built-in preset colors (`v1`) but explicitly saved uiWeight "400" on main (`migrated-v1`).
@@ -434,7 +434,7 @@ it("preserves user-saved uiWeight 400 and imported historical palettes when upgr
     APPEARANCE_KEY,
     JSON.stringify(savedOnMainPresetWith400),
   );
-  localStorage.setItem("latte-work.appearance.migrated-v1", "1");
+  localStorage.setItem("continue.appearance.migrated-v1", "1");
   const upgraded = readAppearance().settings;
   expect(upgraded.dark).toMatchObject({
     ...presets.dark.Continue,

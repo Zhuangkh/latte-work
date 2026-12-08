@@ -611,7 +611,7 @@ it("renders frames cleanly across all 6 built-in canvas effects in both dark and
   let timestamp = performance.now() + 60;
   for (const polarity of ["dark", "light"] as const) {
     document.documentElement.dataset.theme = polarity;
-    window.dispatchEvent(new Event("latte-work:appearance"));
+    window.dispatchEvent(new Event("continue:appearance"));
     for (const item of WELCOME_EFFECT_VISUAL_OPTIONS) {
       act(() => {
         setAmbientMotionStyle(item.value);
@@ -953,7 +953,7 @@ it("migrates legacy v1/boolean storage and keeps in-session switch/style respons
   localStorage.setItem(WELCOME_EFFECT_KEY, "none");
   expect(readAmbientMotion()).toEqual({ enabled: false, style: "auto" });
   localStorage.clear();
-  localStorage.setItem("latte-work.welcome-snow.v1", "false");
+  localStorage.setItem("continue.welcome-snow.v1", "false");
   expect(readAmbientMotion()).toEqual({ enabled: false, style: "auto" });
   localStorage.clear();
 

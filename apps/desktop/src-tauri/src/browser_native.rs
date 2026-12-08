@@ -13,8 +13,7 @@ pub async fn run(
 ) -> Result<(Value, Option<Vec<u8>>), String> {
     use std::{os::unix::fs::DirBuilderExt, time::Duration};
     let nonce = uuid::Uuid::new_v4().to_string();
-    let root =
-        std::env::temp_dir().join(format!("latte-work-browser-tools-{}", std::process::id()));
+    let root = std::env::temp_dir().join(format!("continue-browser-tools-{}", std::process::id()));
     match std::fs::DirBuilder::new().mode(0o700).create(&root) {
         Ok(()) => (),
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => (),

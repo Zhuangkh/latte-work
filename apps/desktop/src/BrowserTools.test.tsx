@@ -117,7 +117,7 @@ it("runs find and zoom on the selected native view and routes keyboard shortcuts
 });
 it("requires explicit confirmation to clear data and preserves app settings", async () => {
   recordBrowserVisit("https://example.com", "Example");
-  localStorage.setItem("latte-work.link-target.v1", "system");
+  localStorage.setItem("continue.link-target.v1", "system");
   mount();
   menu();
   fireEvent.click(screen.getByRole("menuitem", { name: "清除浏览数据…" }));
@@ -136,7 +136,7 @@ it("requires explicit confirmation to clear data and preserves app settings", as
     }),
   );
   await waitFor(() => expect(readBrowserHistory()).toHaveLength(0));
-  expect(localStorage.getItem("latte-work.link-target.v1")).toBe("system");
+  expect(localStorage.getItem("continue.link-target.v1")).toBe("system");
 });
 it("keeps history after a failed native clear and shows real download outcomes", async () => {
   recordBrowserVisit("https://example.com", "Example");

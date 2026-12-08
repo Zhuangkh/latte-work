@@ -5,7 +5,7 @@ import { createServer } from "node:net";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import plugin from "../crates/latte-work-server/src/agents/opencode/index.mjs";
+import plugin from "../crates/continue-server/src/agents/opencode/index.mjs";
 const step = {
   type: "session.step.started",
   data: { sessionID: "root", model: { providerID: "p", id: "m" } },
@@ -15,7 +15,7 @@ const end = {
   data: { sessionID: "root" },
 };
 async function probe(version, sequence, lookup, expected, interrupt = false) {
-  const directory = await mkdtemp(join(tmpdir(), "lw-plugin-"));
+  const directory = await mkdtemp(join(tmpdir(), "ct-plugin-"));
   const messages = [];
   let socket,
     cleanup,
@@ -280,7 +280,7 @@ for (const version of ["2.0.0", "2.3.0"]) {
 }
 
 await test("2.0.0: legacy command routing allows skills with references via ACP and rejects native commands with references", async () => {
-  const directory = await mkdtemp(join(tmpdir(), "lw-plugin-cmd-"));
+  const directory = await mkdtemp(join(tmpdir(), "ct-plugin-cmd-"));
   const replies = [];
   const executed = [];
   let socket, cleanup;

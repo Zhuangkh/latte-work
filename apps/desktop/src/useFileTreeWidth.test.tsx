@@ -13,7 +13,7 @@ let available = 800;
 let measure: () => void;
 const capture = vi.fn();
 const release = vi.fn();
-const STORAGE_KEY = "latte-work.file-tree-width.v1";
+const STORAGE_KEY = "continue.file-tree-width.v1";
 
 function Harness({ enabled = true }: { enabled?: boolean }) {
   const tree = useFileTreeWidth(enabled);

@@ -6,7 +6,7 @@ import type {
 } from "./protocol";
 import { sameSession } from "./sessionEquality";
 
-export const HOST_SESSION_STATES_EVENT = "latte-work:host-session-states";
+export const HOST_SESSION_STATES_EVENT = "continue:host-session-states";
 /** Matches server `sync_session_states` reset baseline `LIMIT 200`. */
 export const SESSION_STATES_RESET_LIMIT = 200;
 

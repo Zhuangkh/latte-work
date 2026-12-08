@@ -1,8 +1,8 @@
 //! Explicit quit residual resources: finish local closes, reattach remote sessions.
 //! No passwords, prompts or Provider secrets.
 use crate::{Connections, Host};
-use latte_work_client::{Client, CloseReceipt};
-use latte_work_protocol::lifecycle::{RESOURCE_BATCH_LIMIT, Resource};
+use continue_client::{Client, CloseReceipt};
+use continue_protocol::lifecycle::{RESOURCE_BATCH_LIMIT, Resource};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeSet, HashSet},
@@ -368,7 +368,7 @@ async fn close_local_record(
         for (resource, error) in blocked {
             if has_unconfirmed_close(client, &resource).await? {
                 tracing::warn!(
-                    target: "latte_work_desktop::pending_close",
+                    target: "continue_desktop::pending_close",
                     resource_id = %resource.id(),
                     "local session close pending verification; retaining recovery record: {error}"
                 );
@@ -472,13 +472,13 @@ async fn has_unconfirmed_close(client: &mut Client, resource: &Resource) -> Resu
         return Ok(false);
     };
     let response = client
-        .request(latte_work_protocol::Request::Session {
+        .request(continue_protocol::Request::Session {
             session_id: id.clone(),
         })
         .await
         .map_err(|e| format!("{e:#}"))?;
     Ok(
-        matches!(response, latte_work_protocol::Response::Session { session }
+        matches!(response, continue_protocol::Response::Session { session }
         if session.id == *id && session.agent_close_pending.is_some()),
     )
 }
@@ -551,7 +551,7 @@ mod tests {
     }
     #[tokio::test]
     async fn quit_publishes_new_owner_while_recovery_holds_the_journal_lock() {
-        let directory = std::env::temp_dir().join(format!("lw-quit-{}", uuid::Uuid::new_v4()));
+        let directory = std::env::temp_dir().join(format!("ct-quit-{}", uuid::Uuid::new_v4()));
         let local = host();
         let old_owner = uuid::Uuid::new_v4().to_string();
         let setup = lock(&directory).unwrap();
@@ -652,7 +652,7 @@ for line in sys.stdin:
     }
     #[test]
     fn quit_intent_is_private_atomic_and_contains_no_authentication_secret() {
-        let directory = std::env::temp_dir().join(format!("lw-pending-{}", uuid::Uuid::new_v4()));
+        let directory = std::env::temp_dir().join(format!("ct-pending-{}", uuid::Uuid::new_v4()));
         let _lock = lock(&directory).unwrap();
         let intent = Intent {
             owner_id: uuid::Uuid::new_v4().to_string(),
@@ -681,7 +681,7 @@ for line in sys.stdin:
     }
     #[test]
     fn journal_rejects_symlinks_and_mismatched_owner_file() {
-        let directory = std::env::temp_dir().join(format!("lw-pending-{}", uuid::Uuid::new_v4()));
+        let directory = std::env::temp_dir().join(format!("ct-pending-{}", uuid::Uuid::new_v4()));
         let _lock = lock(&directory).unwrap();
         let outside = directory.join("outside");
         std::fs::write(&outside, "private").unwrap();
@@ -707,7 +707,7 @@ for line in sys.stdin:
         use std::os::unix::fs::PermissionsExt;
         for remote in [false, true] {
             let directory =
-                std::env::temp_dir().join(format!("lw-pending-{}", uuid::Uuid::new_v4()));
+                std::env::temp_dir().join(format!("ct-pending-{}", uuid::Uuid::new_v4()));
             let _lock = lock(&directory).unwrap();
             let binary = directory.join("bridge");
             std::fs::write(&binary, r#"#!/usr/bin/env python3
@@ -772,7 +772,7 @@ for line in sys.stdin:
     #[tokio::test]
     async fn partial_remote_adoption_retains_acknowledged_owner_for_retry() {
         let directory =
-            std::env::temp_dir().join(format!("lw-pending-batches-{}", uuid::Uuid::new_v4()));
+            std::env::temp_dir().join(format!("ct-pending-batches-{}", uuid::Uuid::new_v4()));
         let guard = lock(&directory).unwrap();
         let binary = directory.join("bridge");
         std::fs::write(
@@ -855,7 +855,7 @@ for line in sys.stdin:
     async fn lost_adoption_replies_reconcile_both_owners_across_repeated_app_restarts() {
         for transferred in [false, true] {
             let directory =
-                std::env::temp_dir().join(format!("lw-adoption-loss-{}", uuid::Uuid::new_v4()));
+                std::env::temp_dir().join(format!("ct-adoption-loss-{}", uuid::Uuid::new_v4()));
             let guard = lock(&directory).unwrap();
             let owner = uuid::Uuid::new_v4().to_string();
             let path = directory.join(format!("{owner}.json"));
@@ -968,7 +968,7 @@ for line in sys.stdin:
 
     #[tokio::test]
     async fn second_record_cleanup_failure_keeps_first_resources_in_durable_handoff() {
-        let directory = std::env::temp_dir().join(format!("lw-handoff-{}", uuid::Uuid::new_v4()));
+        let directory = std::env::temp_dir().join(format!("ct-handoff-{}", uuid::Uuid::new_v4()));
         let guard = lock(&directory).unwrap();
         let mut remote = host();
         remote.ssh = Some("fixture".into());
@@ -1071,7 +1071,7 @@ for line in sys.stdin:
     #[tokio::test]
     async fn local_unknown_close_retains_journal_but_allows_manual_confirmation_on_connection() {
         let directory =
-            std::env::temp_dir().join(format!("lw-local-confirm-{}", uuid::Uuid::new_v4()));
+            std::env::temp_dir().join(format!("ct-local-confirm-{}", uuid::Uuid::new_v4()));
         let guard = lock(&directory).unwrap();
         let owner = uuid::Uuid::new_v4().to_string();
         let local = host();
@@ -1176,13 +1176,16 @@ for line in sys.stdin:
         assert!(!client.is_broken());
         assert!(matches!(
             client
-                .request(latte_work_protocol::Request::Hello { version: 1 })
+                .request(continue_protocol::Request::Hello {
+                    version: 1,
+                    timeout_profile: None
+                })
                 .await
                 .unwrap(),
-            latte_work_protocol::Response::Hello { .. }
+            continue_protocol::Response::Hello { .. }
         ));
         client
-            .request(latte_work_protocol::Request::ConfirmAgentClosed {
+            .request(continue_protocol::Request::ConfirmAgentClosed {
                 session_id: "session".into(),
                 close_id: "verify-1".into(),
             })
@@ -1202,7 +1205,7 @@ for line in sys.stdin:
     #[tokio::test]
     async fn recovery_advances_past_128_after_new_quit_cleanup_fails() {
         let directory =
-            std::env::temp_dir().join(format!("lw-handoff-cap-{}", uuid::Uuid::new_v4()));
+            std::env::temp_dir().join(format!("ct-handoff-cap-{}", uuid::Uuid::new_v4()));
         let guard = lock(&directory).unwrap();
         let mut remote = host();
         remote.id = "remote".into();
@@ -1335,7 +1338,7 @@ for line in sys.stdin:
 
     #[test]
     fn directory_lock_releases_flock_even_while_duplicated_descriptor_is_open() {
-        let directory = std::env::temp_dir().join(format!("lw-lock-dup-{}", uuid::Uuid::new_v4()));
+        let directory = std::env::temp_dir().join(format!("ct-lock-dup-{}", uuid::Uuid::new_v4()));
         let guard = lock(&directory).unwrap();
         let duplicated = guard.0.try_clone().unwrap();
         assert!(lock(&directory).is_err());

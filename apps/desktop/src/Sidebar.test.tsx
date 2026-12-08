@@ -64,7 +64,7 @@ beforeEach(() => {
   localStorage.clear();
   // Existing cases isolate project/pinned rows; recent navigation is covered below.
   localStorage.setItem(
-    "latte-work.sidebar-sections.v1",
+    "continue.sidebar-sections.v1",
     JSON.stringify({ recent: false }),
   );
   vi.clearAllMocks();
@@ -362,7 +362,7 @@ it.each(["project", "pinned", "recent"])(
     const failed = session("failed", true);
     if (list === "recent")
       localStorage.setItem(
-        "latte-work.sidebar-sections.v1",
+        "continue.sidebar-sections.v1",
         JSON.stringify({ recent: true }),
       );
     mocks.request.mockImplementation(async (_, request) =>
@@ -477,7 +477,7 @@ it("opens recent history across projects and hosts without selecting on startup"
   fireEvent.click(recent.getByRole("button", { name: "最近" }));
   expect(recent.queryByRole("button", { name: "Remote history" })).toBeNull();
   expect(
-    JSON.parse(localStorage.getItem("latte-work.sidebar-sections.v1")!).recent,
+    JSON.parse(localStorage.getItem("continue.sidebar-sections.v1")!).recent,
   ).toBe(false);
 });
 it("keeps loaded recent history visible through a failed refresh and retry", async () => {
@@ -1388,7 +1388,7 @@ it("shows conversation-running dots for side chats and background prompt signals
 
 it("reconciles background project sessions on truncated 200-item reset snapshots even with incremental sync", async () => {
   localStorage.setItem(
-    "latte-work.project-expansion.v1",
+    "continue.project-expansion.v1",
     JSON.stringify({
       [projectOrderKey({ hostId: "local", id: "p-bg" })]: true,
     }),
@@ -1520,7 +1520,7 @@ it("reconciles background project sessions on truncated 200-item reset snapshots
 
 it("does not resurrect an archived background session when a stale sessions RPC resolves late", async () => {
   localStorage.setItem(
-    "latte-work.project-expansion.v1",
+    "continue.project-expansion.v1",
     JSON.stringify({
       [projectOrderKey({ hostId: "local", id: "p-bg" })]: true,
     }),
@@ -1612,7 +1612,7 @@ it("does not resurrect an archived background session when a stale sessions RPC 
 
 it("commits each background project reconcile before releasing its tracker so archiving project A while project B fetches never resurrects A", async () => {
   localStorage.setItem(
-    "latte-work.project-expansion.v1",
+    "continue.project-expansion.v1",
     JSON.stringify({
       [projectOrderKey({ hostId: "local", id: "p-bg-a" })]: true,
       [projectOrderKey({ hostId: "local", id: "p-bg-b" })]: true,

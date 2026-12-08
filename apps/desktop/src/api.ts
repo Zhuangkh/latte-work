@@ -15,6 +15,7 @@ import type {
   Request,
   Response,
   ServerEvent,
+  TimeoutProfile,
 } from "./protocol";
 import {
   clearHostCapabilities as clearExtraCapabilities,
@@ -29,6 +30,7 @@ export interface Host {
   auth?: "none" | "identity_file" | "password";
   identity_file?: string | null;
   port?: number | null;
+  timeout_profile?: TimeoutProfile;
 }
 export const localHost: Host = {
   id: "local",
@@ -37,8 +39,8 @@ export const localHost: Host = {
   server_path: null,
 };
 export const native = "__TAURI_INTERNALS__" in window;
-export const HOST_STREAM_EVENT = "latte-work:host-event";
-export const HOST_TRANSPORT_DISCONNECTED_EVENT = "latte-work:host-disconnected";
+export const HOST_STREAM_EVENT = "continue:host-event";
+export const HOST_TRANSPORT_DISCONNECTED_EVENT = "continue:host-disconnected";
 export interface HostStreamEvent {
   host_id: string;
   server_id: string;

@@ -48,6 +48,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "330a5ed07fa54e4702c9d6c4174f74427fc0ef6e214bbd677ae50a5099946470"
 
 [[package]]
+name = "arrayvec"
+version = "0.7.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "47a64a0fd06e123e9e3cf3ad01432af17dcab8185e8023edcf184fe696f9675d"
+
+[[package]]
 name = "atk"
 version = "0.18.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -392,6 +398,112 @@ checksum = "cfc320937d09e6de266b31b9afb480f197d7a861be86be7cb2ea7e5d1bfffc5e"
 dependencies = [
  "bytes",
  "memchr",
+]
+
+[[package]]
+name = "continue-client"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "base64 0.22.1",
+ "continue-log",
+ "continue-protocol",
+ "futures-util",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tokio",
+ "tokio-util",
+ "tracing",
+]
+
+[[package]]
+name = "continue-config"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "continue-protocol",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "url",
+ "uuid",
+]
+
+[[package]]
+name = "continue-desktop"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "cc",
+ "continue-client",
+ "continue-config",
+ "continue-log",
+ "continue-protocol",
+ "objc2-app-kit",
+ "objc2-foundation",
+ "serde",
+ "serde_json",
+ "tauri",
+ "tauri-build",
+ "tauri-plugin-dialog",
+ "tokio",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
+name = "continue-log"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "chrono",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tracing",
+ "tracing-core",
+]
+
+[[package]]
+name = "continue-protocol"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "serde",
+ "serde_json",
+ "ts-rs",
+]
+
+[[package]]
+name = "continue-server"
+version = "0.1.0"
+dependencies = [
+ "aho-corasick",
+ "anyhow",
+ "base64 0.22.1",
+ "continue-client",
+ "continue-config",
+ "continue-log",
+ "continue-protocol",
+ "filedescriptor",
+ "futures-util",
+ "jsonc-parser",
+ "latte-term-test",
+ "nix 0.30.1",
+ "portable-pty",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "tokio",
+ "tokio-util",
+ "tracing",
+ "url",
+ "uuid",
 ]
 
 [[package]]
@@ -1849,108 +1961,13 @@ dependencies = [
 ]
 
 [[package]]
-name = "latte-work-client"
+name = "latte-term-test"
 version = "0.1.0"
+source = "git+https://github.com/latte-co/latte-lens?rev=9d4f490c40d4519dc239a82588a884b7bfabc1c5#9d4f490c40d4519dc239a82588a884b7bfabc1c5"
 dependencies = [
- "anyhow",
- "base64 0.22.1",
- "futures-util",
- "latte-work-log",
- "latte-work-protocol",
  "serde",
  "serde_json",
- "sha2",
- "tokio",
- "tokio-util",
- "tracing",
-]
-
-[[package]]
-name = "latte-work-config"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "latte-work-protocol",
- "reqwest",
- "serde",
- "serde_json",
- "tempfile",
- "url",
- "uuid",
-]
-
-[[package]]
-name = "latte-work-desktop"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "cc",
- "latte-work-client",
- "latte-work-config",
- "latte-work-log",
- "latte-work-protocol",
- "objc2-app-kit",
- "objc2-foundation",
- "serde",
- "serde_json",
- "tauri",
- "tauri-build",
- "tauri-plugin-dialog",
- "tokio",
- "tracing",
- "uuid",
-]
-
-[[package]]
-name = "latte-work-log"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "chrono",
- "serde",
- "serde_json",
- "tempfile",
- "tokio",
- "tracing",
- "tracing-core",
-]
-
-[[package]]
-name = "latte-work-protocol"
-version = "0.1.0"
-dependencies = [
- "base64 0.22.1",
- "serde",
- "serde_json",
- "ts-rs",
-]
-
-[[package]]
-name = "latte-work-server"
-version = "0.1.0"
-dependencies = [
- "aho-corasick",
- "anyhow",
- "base64 0.22.1",
- "filedescriptor",
- "futures-util",
- "jsonc-parser",
- "latte-work-client",
- "latte-work-config",
- "latte-work-log",
- "latte-work-protocol",
- "nix 0.30.1",
- "portable-pty",
- "rusqlite",
- "serde",
- "serde_json",
- "sha2",
- "tempfile",
- "tokio",
- "tokio-util",
- "tracing",
- "url",
- "uuid",
+ "vt100",
 ]
 
 [[package]]
@@ -4476,6 +4493,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c6f5d3c3b1bf09027a88a6bc961fc00497d651009560b5463668dc81b0fa87a8"
 
 [[package]]
+name = "unicode-width"
+version = "0.2.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ca718471876992059f251e33aafc334346ada08042b7661dd1fe313a9bced557"
+
+[[package]]
 name = "untrusted"
 version = "0.9.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4560,6 +4583,27 @@ checksum = "fb067e4cbd1ff067d1df46c9194b5de0e98efd2810bbc95c5d5e5f25a3231150"
 dependencies = [
  "cc",
  "libc",
+]
+
+[[package]]
+name = "vt100"
+version = "0.18.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "eb05cdd19ae8707bf6a0a269972c07e6358103a7079faec749dec318a5b3dc23"
+dependencies = [
+ "itoa",
+ "unicode-width",
+ "vte",
+]
+
+[[package]]
+name = "vte"
+version = "0.15.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a5924018406ce0063cd67f8e008104968b74b563ee1b85dde3ed1f7cb87d3dbd"
+dependencies = [
+ "arrayvec",
+ "memchr",
 ]
 
 [[package]]

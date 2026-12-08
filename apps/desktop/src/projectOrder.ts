@@ -5,7 +5,7 @@ export {
   moveItemKeys as moveProjectKeys,
   moveItemOrder as moveProjectOrder,
 } from "./listOrder";
-const storageKey = "latte-work.project-order.v1";
+const storageKey = "continue.project-order.v1";
 export const readProjectOrder = () => readOrder(storageKey);
 export const writeProjectOrder = (order: string[]) =>
   writeOrder(storageKey, order);

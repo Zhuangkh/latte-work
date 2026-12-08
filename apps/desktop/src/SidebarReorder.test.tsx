@@ -86,7 +86,7 @@ function Harness({
 beforeEach(() => {
   localStorage.clear();
   localStorage.setItem(
-    "latte-work.sidebar-sections.v1",
+    "continue.sidebar-sections.v1",
     JSON.stringify({ recent: false }),
   );
   vi.stubGlobal("PointerEvent", MouseEvent);

@@ -114,7 +114,7 @@ it("capability cleanup does not erase the user's remembered choice and storage f
   expect(restored.result.current.error).toContain("无法保存");
 });
 it("ignores malformed or unbounded stored preferences", () => {
-  const key = 'latte-work.agent-selection.v1:["local","claude"]';
+  const key = 'continue.agent-selection.v1:["local","claude"]';
   for (const raw of [
     "{",
     "null",
@@ -230,7 +230,7 @@ it("remembers native permission ids per host/agent and restores session inherita
 
 it("preserves transient fallback models per draft scope across project round-trips without overwriting localStorage", () => {
   localStorage.setItem(
-    'latte-work.agent-selection.v1:["devbox","claude"]',
+    'continue.agent-selection.v1:["devbox","claude"]',
     JSON.stringify({ model: "opus", effort: "high", permissionMode: null }),
   );
   const hook = renderHook(
@@ -263,9 +263,8 @@ it("preserves transient fallback models per draft scope across project round-tri
   expect(hook.result.current.effort).toBe("high");
   expect(
     JSON.parse(
-      localStorage.getItem(
-        'latte-work.agent-selection.v1:["devbox","claude"]',
-      ) ?? "{}",
+      localStorage.getItem('continue.agent-selection.v1:["devbox","claude"]') ??
+        "{}",
     ).model,
   ).toBe("opus");
 
@@ -283,7 +282,7 @@ it("preserves transient fallback models per draft scope across project round-tri
 
 it("prunes the exited draft's transient fallback when transitioning to a session", () => {
   localStorage.setItem(
-    'latte-work.agent-selection.v1:["devbox","claude"]',
+    'continue.agent-selection.v1:["devbox","claude"]',
     JSON.stringify({ model: "opus", effort: "high", permissionMode: null }),
   );
   const hook = renderHook(

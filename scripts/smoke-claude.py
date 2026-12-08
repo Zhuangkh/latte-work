@@ -16,7 +16,7 @@ parser.add_argument('--binary', default='target/debug/latte-continue-server')
 parser.add_argument('--approval', action='store_true')
 args = parser.parse_args()
 binary = str(Path(args.binary).resolve())
-with tempfile.TemporaryDirectory(prefix='lw-live-', dir='/tmp') as state, tempfile.TemporaryDirectory(prefix='lw-proj-', dir='/tmp') as project:
+with tempfile.TemporaryDirectory(prefix='ct-live-', dir='/tmp') as state, tempfile.TemporaryDirectory(prefix='ct-proj-', dir='/tmp') as project:
     target = Path(project, 'approval.txt').resolve()
     if args.approval:
         settings = Path(project, '.claude')
@@ -43,7 +43,7 @@ with tempfile.TemporaryDirectory(prefix='lw-live-', dir='/tmp') as state, tempfi
         hello = rpc({'method': 'hello', 'version': 1})
         project_id = rpc({'method': 'add_project', 'path': project})['project']['id']
         session_id = rpc({'method': 'create_session', 'project_id': project_id, 'agent': 'claude'})['session']['id']
-        prompt = f'Application integration test: use Write to create exactly {target} containing LATTE_APPROVAL_OK. Do not use other tools. Then reply done.' if args.approval else 'Only reply LATTE_WORK_SMOKE_OK. Do not read files or call tools.'
+        prompt = f'Application integration test: use Write to create exactly {target} containing LATTE_APPROVAL_OK. Do not use other tools. Then reply done.' if args.approval else 'Only reply CONTINUE_SMOKE_OK. Do not read files or call tools.'
         rpc({'method': 'send', 'session_id': session_id, 'request_id': 'live-smoke', 'text': prompt})
         deadline = time.monotonic() + 120
         seen = set()
@@ -63,7 +63,7 @@ with tempfile.TemporaryDirectory(prefix='lw-live-', dir='/tmp') as state, tempfi
                     print(json.dumps({'tool': event['tool'], 'allowed': allow}), flush=True)
             if result['session']['status'] not in ('running', 'waiting'):
                 text = ''.join(item['event']['text'] for item in result['events'] if item['event']['kind'] == 'text')
-                verified = (approvals > 0 and target.exists() and target.read_text().strip() == 'LATTE_APPROVAL_OK') if args.approval else 'LATTE_WORK_SMOKE_OK' in text
+                verified = (approvals > 0 and target.exists() and target.read_text().strip() == 'LATTE_APPROVAL_OK') if args.approval else 'CONTINUE_SMOKE_OK' in text
                 summary = {'status': result['session']['status'], 'verified': verified, 'approvals': approvals, 'agents': hello['agents']}
                 print(json.dumps(summary, ensure_ascii=False), flush=True)
                 if result['session']['status'] != 'completed' or not verified:

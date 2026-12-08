@@ -1,16 +1,22 @@
 import { useEffect, useState } from "react";
 import { webLink } from "./browserLinks";
+import {
+  legacyStorageKey,
+  readStorageItem,
+  removeLegacyStorageItem,
+  writeStorageItem,
+} from "./storageMigration";
 export type BrowserVisit = {
   id: string;
   url: string;
   title: string;
   at: number;
 };
-const key = "latte-work.browser-history.v1";
-const changed = "latte-work-browser-history";
+const key = "continue.browser-history.v1";
+const changed = "continue-browser-history";
 const limit = 500;
 export function readBrowserHistory(): BrowserVisit[] {
-  const raw = localStorage.getItem(key);
+  const raw = readStorageItem(key);
   if (!raw) return [];
   if (raw.length > 5 * 1024 * 1024) throw new Error("浏览记录过大");
   const value: unknown = JSON.parse(raw);
@@ -30,7 +36,22 @@ export function readBrowserHistory(): BrowserVisit[] {
     );
 }
 function save(items: BrowserVisit[]) {
-  localStorage.setItem(key, JSON.stringify(items.slice(-limit)));
+  const next = items.slice(-limit);
+  const serialized = JSON.stringify(next);
+  try {
+    writeStorageItem(key, serialized);
+  } catch (error) {
+    // Clearing or removing the final legacy-only visit still succeeds when
+    // quota prevents writing "[]" because absent keys represent an empty list.
+    if (next.length === 0 && localStorage.getItem(key) === null) {
+      removeLegacyStorageItem(key);
+      if (readStorageItem(key) === null) {
+        window.dispatchEvent(new Event(changed));
+        return;
+      }
+    }
+    throw error;
+  }
   window.dispatchEvent(new Event(changed));
 }
 export function recordBrowserVisit(url: string, title?: string) {
@@ -84,7 +105,7 @@ export function useBrowserHistory(
     };
     reload();
     const storage = (event: StorageEvent) => {
-      if (event.key === key) reload();
+      if (event.key === key || event.key === legacyStorageKey(key)) reload();
     };
     window.addEventListener(changed, reload);
     window.addEventListener("storage", storage);

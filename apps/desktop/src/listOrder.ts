@@ -1,3 +1,5 @@
+import { readStorageItem, removeLegacyStorageItem } from "./storageMigration";
+
 export type HostedItem = { hostId: string; id: string };
 
 export const itemOrderKey = (item: HostedItem) =>
@@ -5,7 +7,7 @@ export const itemOrderKey = (item: HostedItem) =>
 
 export function readOrder(storageKey: string): string[] {
   try {
-    const value: unknown = JSON.parse(localStorage.getItem(storageKey) ?? "[]");
+    const value: unknown = JSON.parse(readStorageItem(storageKey) ?? "[]");
     return Array.isArray(value)
       ? [
           ...new Set(
@@ -20,6 +22,7 @@ export function readOrder(storageKey: string): string[] {
 export function writeOrder(storageKey: string, order: string[]) {
   try {
     localStorage.setItem(storageKey, JSON.stringify(order));
+    removeLegacyStorageItem(storageKey);
   } catch {
     /* The in-memory layout remains usable when preferences cannot be saved. */
   }

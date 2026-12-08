@@ -440,7 +440,7 @@ To keep every page visually calm, dense, and cohesive:
       disables the spotlight and effect layers with `transition: none` on Frame 0
       so uncached history loads maintain a uniform `--color-canvas` background
       with zero gradient flash before messages render.
-    - **Dual-Control Preference (`latte-work.ambient-motion.v2`)**: **Settings →
+    - **Dual-Control Preference (`continue.ambient-motion.v2`)**: **Settings →
       Appearance** separates a global **Interface Motion** (`界面动效`) master
       `<Switch>` from an **Effect Style** (`动效风格`) `<Select>` (`自适应`
       adaptive day/night & polarity resolver plus `雾凇飘雪`, `细雨落檐`,
@@ -826,7 +826,7 @@ var(--color-border)`) `.activity-well` containers:
   - **Lazy Theme-Synced `mermaid` Diagrams**: Splits `mermaid` into an on-demand
     async chunk, enforces `securityLevel: "strict"` + pure SVG `<text>`
     (`htmlLabels: false`) + DOM SVG sanitization, and re-renders live on
-    `latte-work:appearance` theme switches.
+    `continue:appearance` theme switches.
 - **Shadow-Isolated Dot-Grid Canvas & Fullscreen Lightbox**:
   - Mounts rendered SVGs inside an open `ShadowRoot` while keeping `<pre hidden>`
     in the light DOM so CSS `<style>` rules stay isolated and `annotations.ts`

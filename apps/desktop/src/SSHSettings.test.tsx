@@ -116,3 +116,41 @@ it("confirms SSH host removal inline without window.confirm", async () => {
     expect(state.removeSshHost).toHaveBeenCalledWith("devbox"),
   );
 });
+
+it("persists per-host timeout profile and displays non-standard profiles in the host list", async () => {
+  HTMLElement.prototype.scrollIntoView = vi.fn();
+  const state = makeState({
+    hosts: [
+      { id: "local", name: "本机", ssh: "", server_path: null },
+      {
+        id: "devbox",
+        name: "Devbox",
+        ssh: "user@devbox",
+        port: 2222,
+        server_path: "~/.local/bin/latte-continue-server",
+        auth: "none",
+        timeout_profile: "slow_disk",
+      },
+    ],
+  });
+  render(<SSHSettings state={state} onBusy={() => {}} />);
+
+  expect(
+    screen.getByText("user@devbox:2222 · 默认身份验证 · 慢盘 / Devbox (2×)"),
+  ).toBeTruthy();
+
+  fireEvent.click(screen.getByRole("button", { name: "编辑" }));
+  fireEvent.click(screen.getByRole("combobox", { name: "超时策略档位" }));
+  fireEvent.click(screen.getByRole("option", { name: /高延迟/ }));
+  fireEvent.click(screen.getByRole("button", { name: "保存并连接" }));
+
+  await waitFor(() =>
+    expect(state.saveSshHost).toHaveBeenCalledWith(
+      expect.objectContaining({
+        id: "devbox",
+        timeout_profile: "high_latency",
+      }),
+      undefined,
+    ),
+  );
+});

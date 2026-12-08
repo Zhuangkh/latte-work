@@ -7,6 +7,7 @@ export type JsonValue =
   | Array<JsonValue>
   | { [key in string]?: JsonValue }
   | null;
+export type TimeoutProfile = "standard" | "slow_disk" | "high_latency";
 export type Project = { id: string; name: string; path: string };
 export type TerminalInfo = {
   id: string;
@@ -593,7 +594,7 @@ export type TurnProvider =
     }
   | { kind: "cached"; snapshot: { digest: string } };
 export type Request =
-  | { method: "hello"; version: number }
+  | { method: "hello"; version: number; timeout_profile?: TimeoutProfile }
   | { method: "composer_prediction"; session_id: string }
   | { method: "projects" }
   | { method: "terminals"; project_id: string }

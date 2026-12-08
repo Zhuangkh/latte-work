@@ -21,12 +21,13 @@ import {
   StateBlock,
   Subbar,
 } from "./ui";
+import { readStorageItem } from "./storageMigration";
 
-const WRAP_STORAGE_KEY = "latte-work.file-wrap.v1";
+const WRAP_STORAGE_KEY = "continue.file-wrap.v1";
 
 function savedWrap() {
   try {
-    return localStorage.getItem(WRAP_STORAGE_KEY) !== "false";
+    return readStorageItem(WRAP_STORAGE_KEY) !== "false";
   } catch {
     return true;
   }
