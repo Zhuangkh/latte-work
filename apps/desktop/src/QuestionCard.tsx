@@ -103,74 +103,76 @@ export function QuestionCard({
         <MessageCircleQuestion size={16} />
         <span>需要你的回答</span>
       </div>
-      {request.questions.map((question) => (
-        <fieldset key={question.id} disabled={disabled || busy}>
-          <legend>{question.text}</legend>
-          {question.multi_select && (
-            <p className="question-selection-hint">可选择多项</p>
-          )}
-          <div className="question-choices">
-            {question.options.map((option, index) => (
-              <label key={index} className="question-choice">
+      <div className="question-fields">
+        {request.questions.map((question) => (
+          <fieldset key={question.id} disabled={disabled || busy}>
+            <legend>{question.text}</legend>
+            {question.multi_select && (
+              <p className="question-selection-hint">可选择多项</p>
+            )}
+            <div className="question-choices">
+              {question.options.map((option, index) => (
+                <label key={index} className="question-choice">
+                  <input
+                    type={question.multi_select ? "checkbox" : "radio"}
+                    name={`${request.request_id}:${question.id}`}
+                    checked={draft(question.id).selected.includes(index)}
+                    onChange={() =>
+                      update(question.id, (old) =>
+                        question.multi_select
+                          ? {
+                              ...old,
+                              selected: old.selected.includes(index)
+                                ? old.selected.filter((i) => i !== index)
+                                : [...old.selected, index],
+                            }
+                          : { ...old, selected: [index], custom: false },
+                      )
+                    }
+                  />
+                  <span>
+                    <strong>{option.label}</strong>
+                    {option.description && <small>{option.description}</small>}
+                  </span>
+                </label>
+              ))}
+              <label className="question-choice">
                 <input
                   type={question.multi_select ? "checkbox" : "radio"}
                   name={`${request.request_id}:${question.id}`}
-                  checked={draft(question.id).selected.includes(index)}
+                  checked={draft(question.id).custom}
                   onChange={() =>
-                    update(question.id, (old) =>
-                      question.multi_select
-                        ? {
-                            ...old,
-                            selected: old.selected.includes(index)
-                              ? old.selected.filter((i) => i !== index)
-                              : [...old.selected, index],
-                          }
-                        : { ...old, selected: [index], custom: false },
-                    )
+                    update(question.id, (old) => ({
+                      ...old,
+                      custom: question.multi_select ? !old.custom : true,
+                      selected: question.multi_select ? old.selected : [],
+                    }))
                   }
                 />
                 <span>
-                  <strong>{option.label}</strong>
-                  {option.description && <small>{option.description}</small>}
+                  <strong>其他</strong>
+                  <small>填写自己的回答</small>
                 </span>
               </label>
-            ))}
-            <label className="question-choice">
-              <input
-                type={question.multi_select ? "checkbox" : "radio"}
-                name={`${request.request_id}:${question.id}`}
-                checked={draft(question.id).custom}
-                onChange={() =>
+            </div>
+            {draft(question.id).custom && (
+              <TextArea
+                aria-label={`${question.header || question.text}的自填回答`}
+                placeholder="填写回答…"
+                maxLength={8000}
+                rows={3}
+                value={draft(question.id).text}
+                onChange={(event) =>
                   update(question.id, (old) => ({
                     ...old,
-                    custom: question.multi_select ? !old.custom : true,
-                    selected: question.multi_select ? old.selected : [],
+                    text: event.target.value,
                   }))
                 }
               />
-              <span>
-                <strong>其他</strong>
-                <small>填写自己的回答</small>
-              </span>
-            </label>
-          </div>
-          {draft(question.id).custom && (
-            <TextArea
-              aria-label={`${question.header || question.text}的自填回答`}
-              placeholder="填写回答…"
-              maxLength={8000}
-              rows={3}
-              value={draft(question.id).text}
-              onChange={(event) =>
-                update(question.id, (old) => ({
-                  ...old,
-                  text: event.target.value,
-                }))
-              }
-            />
-          )}
-        </fieldset>
-      ))}
+            )}
+          </fieldset>
+        ))}
+      </div>
       <div className="approval-actions">
         <Button
           variant="subtle"

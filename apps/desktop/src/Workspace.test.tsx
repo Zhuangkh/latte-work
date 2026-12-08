@@ -11,7 +11,6 @@ import { renderWithStatus as render } from "./test/renderWithStatus";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { MAX_RETAINED_IDLE_WORKSPACE_PAGES, Workspace } from "./Workspace";
 import { useState } from "react";
-import { useSidebarPreview } from "./useSidebarPreview";
 import { StatusCenter } from "./StatusCenter";
 import {
   updateWorkspace,
@@ -130,42 +129,31 @@ it.each([true, false])(
   },
 );
 it.each([true, false])(
-  "supports hover preview and click-to-pin in merged workspace headers (project=%s)",
+  "ignores hover on the merged workspace sidebar trigger and toggles only on click (project=%s)",
   (hasProject) => {
     vi.useFakeTimers();
     try {
       updateWorkspace(props.workspaceId, { expanded: true });
-      function PreviewWorkspace() {
+      function MergedWorkspace() {
         const [open, setOpen] = useState(false);
-        const preview = useSidebarPreview({
-          open,
-          enabled: true,
-          interactionLocked: false,
-          toggle: () => setOpen((old) => !old),
-        });
         return (
           <>
-            <aside
-              ref={preview.panel}
-              aria-label="导航"
-              hidden={!open && !preview.visible}
-              {...preview.panelProps}
-            />
+            <aside aria-label="导航" hidden={!open} />
             <Workspace
               {...props}
               project={hasProject ? project : undefined}
               sidebarOpen={open}
-              toggleSidebar={() => {}}
-              sidebarPreview={preview}
+              toggleSidebar={() => setOpen((old) => !old)}
             />
           </>
         );
       }
-      render(<PreviewWorkspace />);
-      fireEvent.pointerEnter(screen.getByRole("button", { name: "展开侧栏" }));
-      act(() => vi.advanceTimersByTime(200));
-      expect(screen.getByLabelText("导航").hidden).toBe(false);
-      fireEvent.click(screen.getByRole("button", { name: "固定侧栏" }));
+      render(<MergedWorkspace />);
+      const trigger = screen.getByRole("button", { name: "展开侧栏" });
+      fireEvent.pointerEnter(trigger);
+      act(() => vi.advanceTimersByTime(500));
+      expect(screen.getByLabelText("导航").hidden).toBe(true);
+      fireEvent.click(trigger);
       expect(screen.queryByRole("button", { name: "展开侧栏" })).toBeNull();
       expect(screen.getByLabelText("导航").hidden).toBe(false);
     } finally {
@@ -174,7 +162,7 @@ it.each([true, false])(
     }
   },
 );
-it("opens independent child tabs, reuses a selected child, retains the list and closes without stopping", async () => {
+it("keeps a single unified subagents tab while switching children in place, toggling the task list, and closing without stopping", async () => {
   updateWorkspace(props.workspaceId, {
     tabs: [{ id: "subagents", kind: "subagents" }],
     current: "subagents",
@@ -198,18 +186,24 @@ it("opens independent child tabs, reuses a selected child, retains the list and 
   };
   const view = render(<Workspace {...props} subagents={subagents} />);
   await act(async () => {});
-  fireEvent.click(screen.getByRole("button", { name: "完成 · 2" }));
-  fireEvent.click(screen.getByRole("button", { name: /alpha.*已完成/ }));
+  expect(screen.getAllByRole("tab")).toHaveLength(1);
   expect(
-    screen.getByRole("tab", { name: "alpha" }).getAttribute("aria-selected"),
+    screen.getByRole("tab", { name: "子智能体" }).getAttribute("aria-selected"),
   ).toBe("true");
   expect(screen.getByText("alpha result")).toBeTruthy();
   expect(screen.queryByText("任务标识")).toBeNull();
-  fireEvent.click(screen.getByRole("tab", { name: "子智能体" }));
+  expect(screen.getByText("1/2")).toBeTruthy();
+
+  fireEvent.click(screen.getByRole("button", { name: "完成 · 2" }));
   fireEvent.click(screen.getByRole("button", { name: /beta.*已完成/ }));
-  fireEvent.click(screen.getByRole("tab", { name: "子智能体" }));
+  expect(screen.getAllByRole("tab")).toHaveLength(1);
+  expect(screen.getByText("beta result")).toBeTruthy();
+  expect(screen.getByText("2/2")).toBeTruthy();
+
   fireEvent.click(screen.getByRole("button", { name: /alpha.*已完成/ }));
-  expect(screen.getAllByRole("tab")).toHaveLength(3);
+  expect(screen.getAllByRole("tab")).toHaveLength(1);
+  expect(screen.getByText("1/2")).toBeTruthy();
+
   const live = {
     ...subagents,
     tasks: subagents.tasks.map((task) =>
@@ -218,8 +212,23 @@ it("opens independent child tabs, reuses a selected child, retains the list and 
   };
   view.rerender(<Workspace {...props} subagents={live} />);
   expect(screen.getByText("updated alpha result")).toBeTruthy();
-  fireEvent.click(screen.getByRole("button", { name: "关闭alpha" }));
-  expect(screen.getAllByRole("tab")).toHaveLength(2);
+
+  const listToggle = screen.getByRole("button", { name: "子智能体列表" });
+  expect(listToggle.dataset.active).toBe("true");
+  expect(listToggle.getAttribute("aria-expanded")).toBe("true");
+  fireEvent.click(listToggle);
+  expect(listToggle.dataset.active).toBeUndefined();
+  expect(listToggle.getAttribute("aria-expanded")).toBe("false");
+  expect(
+    screen.queryByRole("complementary", { name: "子智能体列表" }),
+  ).toBeNull();
+  fireEvent.click(listToggle);
+  expect(
+    screen.getByRole("complementary", { name: "子智能体列表" }),
+  ).toBeTruthy();
+
+  fireEvent.click(screen.getByRole("button", { name: "关闭子智能体" }));
+  expect(screen.queryAllByRole("tab")).toHaveLength(0);
   expect(
     mocks.request.mock.calls.some(([, request]) =>
       ["send", "cancel", "close_agent_session"].includes(request.method),

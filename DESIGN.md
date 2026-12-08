@@ -105,16 +105,20 @@ import {
 
 ### Multi-Plane Spatial Hierarchy
 
-1. **`L1` Window Shell & Sidebar (`--color-shell` / `--color-sidebar`)**: Outer
-   ambient shell (`#0D0D0D` in default dark, `#F8F8F8` in default light — pure
-   achromatic `R = G = B`) with optional macOS vibrancy
-   (`backdrop-filter: blur(28px) saturate(150%)`) and a floating `12px`
-   `.sidebar-preview` hover-peek drawer when collapsed.
-2. **`L2` Clipped Single Stage Island (`StageIsland`, `--color-canvas`)**: Houses
-   both the primary conversation canvas and the collapsible right workspace
-   inside **one** `12px` rounded container (`--island-inset: 6px`) with
-   `overflow: clip; isolation: isolate` and crisp `1px` perimeter elevation
-   (`--shadow-island`).
+1. **`L1` Window Shell & Sidebar (`--color-shell` / `--color-sidebar`)**: Left
+   navigation plane (`--color-sidebar`) with optional macOS vibrancy
+   (`backdrop-filter: blur(28px) saturate(150%)`) and a pinned top-left sidebar
+   toggle beside the macOS traffic lights (`x = 80px`, explicit click-only toggle
+   without hover-peek popups).
+2. **`L2` Left-Edge Sheet Stage (`StageIsland`, `--color-canvas`)**: Houses both
+   the primary conversation canvas and the collapsible right workspace in one
+   container whose **top, right, and bottom edges always stay `0px` flush** with
+   the native macOS window (`margin: 0`, constant `44px` titlebar height), while
+   its **left edge** carries `12px` rounded corners
+   (`border-radius: var(--radius-island) 0 0 var(--radius-island)`) and subtle
+   leftward elevation (`--shadow-island`) over the open sidebar — straightening
+   cleanly to `border-radius: 0; box-shadow: none` when collapsed without any
+   outer moat or top/right/bottom expansion jump.
 3. **`L2b` Auxiliary Workspace Tint (`--workspace-bg`)**: Non-expanded right
    workspace panes (`任务概览`, `文件`, `变更 Diff`, `终端`, `浏览器`, `SideChat`)
    use a subtle recessed mix (`78% canvas + 22% shell`) separated from the focal
@@ -126,7 +130,7 @@ import {
 ### Narrow-Window Stage Budget (`workspaceState.ts` & `@container` Queries)
 
 - **Stage Width Floor**: `CONVERSATION_MIN_WIDTH = 340px`,
-  `WORKSPACE_MIN_WIDTH = 280px`, `STAGE_ISLAND_INSET = 6px`,
+  `WORKSPACE_MIN_WIDTH = 280px`, `STAGE_ISLAND_INSET = 0px`,
   `SIDEBAR_HANDLE_WIDTH = 4px`, `WORKSPACE_HANDLE_WIDTH = 1px`. Right workspace
   width clamps dynamically to `stageWidth - 340 - 1` so opening the right pane on
   a `960 × 640` window never crushes the conversation column.
@@ -146,7 +150,7 @@ import {
 | `--radius-island` | `12px` | `StageIsland`, `.sidebar-preview`, `Composer`, user message bubble |
 | `--radius-card` / `--radius-track` | `10px` | `Card`, `CardList`, `DataTable`, `EmptyState`, `ApprovalCard`, `Popover`, `.composer-menu`, `Segmented` track |
 | `--radius-control` | `8px` | **All** buttons, icon buttons, inputs, `SearchInput`, `Select`, `NoticeBanner`, `NavRow`, `MenuRow`, `FloatingPill`, `.activity-well`, workspace tabs, segmented thumbs |
-| `--radius-badge` | `5px` | `<Kbd>`, `<Badge>`, inline `<code>`, `.composer-link-pill`, `.annotation-marker`, `.annotation-index`, tool status tags |
+| `--radius-badge` | `5px` | `<Kbd>`, `<Badge>`, inline `<code>`, `.composer-link-pill`, `.annotation-marker`, tool status tags |
 | `--radius-pill` | `999px` | Reserved strictly for `Switch` tracks, status dots, and circular swatches |
 
 Do not introduce arbitrary intermediate radii (`3px`, `18px`, `20px`, `24px`, or
@@ -189,6 +193,16 @@ the subpixel:
     - `subtle`: Default secondary keycap (`--color-btn-bg` + `--color-border`) for
       `取消`, `编辑` (clean label without redundant trailing `>` chevrons), `拒绝`, and
       `跳过`.
+    - `ghost` (`IconButton` default across `Topbar`, `Workspace` tab header, `Subbar`,
+      `Sidebar`, `BrowserPane`, and `TaskInfo`): `28×28` (`size="sm"`, `6px` radius)
+      borderless chrome control — transparent at rest, `--color-hover` on hover, and
+      flat borderless neutral fill (`background: var(--color-selected)`,
+      `border-color: transparent`, `color: var(--color-text)`, `box-shadow: none`,
+      never brand-blue icon tint) whenever toggled on or holding an open popover/menu.
+      Across workspace `Subbar`s (`子智能体` `List`, `文件` `Folders`, `变更` `PanelRight`,
+      `浏览器` `MoreHorizontal`), transient actions (`刷新`) precede stateful view toggles
+      (`源码/预览`, `自动换行`, `并排差异`) and the right-rail/menu toggle anchors in the
+      far-right `8px` slot directly aligned beneath the workspace header's `PanelRight`.
     - `danger` & `intent="danger"`: Calibrated crimson keycap (`--color-danger-surface`,
       `--color-danger-border`, `--color-danger-text`) for destructive confirmations
       (`确认移除`, `确认删除`, `卸载`). Row-level delete icons use `variant="ghost"
@@ -217,10 +231,11 @@ the subpixel:
 
 - **5-Step Type Scale**: `11px` (`--text-xs` micro metadata/badges) · `12px`
   (`--text-sm` labels/toolbars/code/descriptions) · `13px` (`--text-md` default UI,
-  lists, tool rows, composer editor) · `14px` (`--text-lg` / `--text-body` Markdown
-  prose, tables & user bubbles) · `18px` (`--text-heading` page titles; `15px`
-  `--text-subheading` for modal/pane headers; `20px` `--text-page-title` for welcome
-  hero).
+  lists, tool rows, composer editor) · `14px` (`--text-lg` UI primary actions &
+  user bubbles) / `14.5px` (`--text-body` Markdown prose & tables, `line-height: 1.7`) ·
+  `18px` (`--text-heading` page titles; `15px` `--text-subheading` for modal/pane
+  headers; `20px` `--text-page-title` for welcome hero; `18.5px / 16.5px / 15.5px / 14.5px`
+  for Markdown `h1`–`h4+` headings).
 - **Strict Two-Family Font Norm (`fonts.css` + `tokens.css` + `appearance.ts`)**:
   To prevent visual fragmentation across dense Chinese + English engineering screens,
   every surface in Continue obeys a strict **Two-Family Rule** (`--font-ui` unified
@@ -228,9 +243,10 @@ the subpixel:
   pairings on macOS and offline bundled SIL OFL variable `.woff2` fonts (`Inter Variable`,
   `JetBrains Mono Variable`, `Newsreader Variable` in `apps/desktop/src/fonts/`):
   1. **Unified Primary Sans-Serif (`--font-ui`, inherited by `--font-content` via default `contentFont: "inherit"`)**:
-     - Stack: `-apple-system, BlinkMacSystemFont, "SF Pro Text", "Inter Variable", "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei UI", sans-serif` (`--weight-ui: 500`, `--weight-content: 400`).
+     - Stack: `-apple-system, BlinkMacSystemFont, "SF Pro Text", "Inter Variable", "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei UI", sans-serif` (`--weight-ui: 500`, `--weight-content: 400`, `--weight-content-emphasis: 600`).
      - Covers **95% of the interface**: sidebar navigation, topbars, welcome screen,
-       assistant/SideChat Markdown headings & prose (`14px`, `line-height: 1.75–1.8`),
+       assistant/SideChat Markdown headings & prose (`14.5px`, `line-height: 1.7`,
+       with `strong` rendered at `600` in high-contrast `--color-text-strong`),
        GFM data tables, composer controls, `ModelPicker` (`gemini-4-carbon / 1M`,
        `跟随 Agent`), `AgentPicker` / `.agent-badge` (`Claude Code`), host labels
        (`Devbox`), status `<Badge>`s, turn elapsed summaries (`用时 53秒`), phase step
@@ -263,16 +279,24 @@ the subpixel:
        code blocks from degrading to `STHeiti`, and `font-variant-ligatures: none` on
        `code`/`pre`/diffs keeps `--flag` and `---` unambiguous.
   3. **Terminal ANSI SGR Sanitization (`ansi.tsx`)**: `FullToolOutput` and
-     `TurnErrorRow` parse SGR ANSI color/weight sequences into theme-aware `.ansi-*`
-     spans while stripping non-SGR CSI/OSC/control bytes (`0x1B`) so CLI tools never
-     leak missing-glyph tofu boxes.
-- **Markdown GFM Table Readability (`.markdown-table-wrap` + `MessageContent.tsx`)**:
-  - **Framed `10px` Scroll Container**: Wrap Markdown `<table>` inside
-    `.markdown-table-wrap` (`border-radius: var(--radius-card); border: 1px solid
+     `TurnErrorRow` parse SGR ANSI color/weight sequences into theme-synced `.ansi-*`
+     spans (`--color-ansi-0`..`--color-ansi-15`) while stripping non-SGR CSI/OSC/control
+     bytes (`0x1B`) so CLI tools never leak missing-glyph tofu boxes.
+- **Markdown GFM Table & Inline Code Readability (`.markdown-table-wrap` + `MessageContent.tsx`)**:
+  - **Semantic Inline Code vs. Interactive File Pills**: Static Markdown inline
+    `<code>` spans use restrained neutral graphite capsules (`--color-code-inline-bg`,
+    `--color-code-inline-fg`, `--color-code-inline-border` — `#202228` / `#E6EAF2`
+    in default dark and `#F2F4F7` / `#1F242D` in default light) so code-dense
+    technical replies stay calm without blue saturation, whereas interactive
+    workspace file pills (`.inline-ref-button`, `.inline-ref-link`) pair
+    `--color-brand-text` with a subtle `--color-brand-soft` tint for immediate
+    clickability recognition.
+  - **Framed `10px` Horizontal-Hairline Scroll Container**: Wrap Markdown `<table>`
+    inside `.markdown-table-wrap` (`border-radius: var(--radius-card); border: 1px solid
     var(--color-border); overflow-x: auto`) while preserving native `display: table;
-    width: 100%` layout, top-aligned cells (`vertical-align: top`), `1px` vertical
-    column hairlines (`th + th`, `td + td`), distinct `12px` `thead` fill, and subtle
-    even-row / hover tracking.
+    width: 100%` layout, top-aligned cells (`vertical-align: top`), clean horizontal
+    row hairlines without noisy vertical column grid lines, distinct `12px` `thead`
+    fill, and subtle even-row / hover tracking.
   - **Adaptive CJK Column Floors**: Compute content-aware `minWidth` floors per
     `<th>`/`<td>` (`6.5rem–14.5rem` for CJK/prose columns while leaving tiny `#` /
     status columns unconstrained) so CJK category columns never collapse into
@@ -338,45 +362,63 @@ To keep every page visually calm, dense, and cohesive:
 
 ---
 
-## 5. Perceptual OKLCH Palette, Optical Surfaces & Signals
+## 5. Perceptual OKLCH Palette, Official Preset Alignment & Signals
 
-- **OKLCH Derivation, Warm Obsidian / Warm Alabaster Base & Glacier Slate Blue Point Accent (`appearance.ts`)**:
+- **Neutral Carbon / Pure Daylight Base, Official 12-Theme Palettes & OKLCH Custom Engine (`appearance.ts` + `terminalTheme.ts`)**:
   - **12 Symmetric Built-in Presets (`Continue`, `Material`, `GitHub`, `One`, `Tokyo Night`, `Catppuccin`, `Nord`, `Rosé Pine`, `Ayu`, `Solarized`, `Everforest`, `Gruvbox`)**:
-    - Every preset name is paired 1:1 across Dark and Light modes:
-      - Dark: `Continue` (default Warm Obsidian `#161514` canvas / `#100F0E`
-        shell, `#F2F0EC` warm alabaster ink, `#7CA6F2` Glacier Slate Blue point
-        accent — cleanly decoupled from semantic warning amber `#E8B658`),
-        `Material` (`#1E272C`), `GitHub` (`#0D1117`), `One` (`#21252B`),
-        `Tokyo Night` (`#1A1B26`), `Catppuccin` (`#1E1E2E`), `Nord` (`#242933`),
-        `Rosé Pine` (`#191724`), `Ayu` (`#131721`), `Solarized` (`#002B36`),
-        `Everforest` (`#232A2E`), and `Gruvbox` (`#1D2021`) with damped
-        surface/border chroma so tinted dark themes stay crisp rather than muddy.
-      - Light: `Continue` (default Warm Alabaster `#F8F7F4` canvas / `#EFEEE9`
-        shell with elevated `#FFFFFF` cards & composer, `#181816` warm charcoal
-        ink, `#2B5CD9` deep slate-blue point accent), `Material` (`#F7F9FB`),
-        `GitHub` (`#F6F8FA`), `One` (`#FAFAFA`), `Tokyo Night` (`#F2F4F8`),
-        `Catppuccin` (`#EFF1F5`), `Nord` (`#ECEFF4`), `Rosé Pine` (`#FAF4ED`),
-        `Ayu` (`#FCFCFD`), `Solarized` (`#FDF6E3`), `Everforest` (`#FAF6E8`),
-        and `Gruvbox` (`#FBF1C7`).
-    - **Legacy Default Migration**: `readAppearance()` seamlessly upgrades
-      untouched legacy default color triples in `localStorage` to the current
-      `Continue` preset while preserving custom palettes, contrast, vibrancy, and
-      font preferences.
-  - **4-Step Editorial Luminosity Ladder**: Interpolates in OKLab/OKLCH while
-    preserving clear figure-ground contrast (`> 6.5:1` contrast drop between
-    primary and secondary ink) and WCAG AA `>= 4.5:1` legibility for all
-    primary, secondary, and muted UI text across all seven surface planes
-    (`canvas`, `sidebar`, `surface`, `card`, `elevated`, `input`, `composer`):
-    1. `--color-text`: High-polarity primary ink (`#F2F0EC` `16.2:1` dark /
-       `#181816` `16.8:1` light).
-    2. `--color-text-secondary`: Calm reading support (`>= 6.2:1` across all
-       surfaces; `#B5B5B5` `~9.7:1` dark / `#4E4E4E` `~8.3:1` light).
-    3. `--color-text-muted`: Quiet metadata, timestamps, step counts, and
-       placeholders (`>= 4.65:1` across all surfaces; `#878787` `~5.4:1` dark /
-       `#6E6E6E` `~5.1:1` light), meeting WCAG AA `>= 4.5:1` without crowding
-       headings or code.
-    4. `--color-text-faint`: Non-textual decorative chrome (`$` prompt sigils,
-       `/` separators, resting chevrons, diff line-number gutters; `>= 2.55:1`).
+    - Every preset name is paired 1:1 across Dark and Light modes and backed by a
+      complete official palette specification (multi-plane surfaces, border ramp,
+      monotonic subtext hierarchy, code syntax tokens, inline code capsules, semantic
+      status and diff colors, and 16-color xterm ANSI terminal palette), while keeping
+      the `version: 1` `ThemeConfig` JSON schema (`accent`, `background`, `foreground`)
+      100% backward compatible:
+      - Dark: `Continue` (default micro-cool Neutral Carbon `#121316` canvas / `#0D0E10`
+        sidebar, `#F3F4F6` crisp alabaster ink with `#FFFFFF` emphasis and `#C9CBD2`
+        high-legibility secondary ink, restrained `#202228` / `#E6EAF2` inline code
+        capsules, and `#6EA1F7` Glacier Ice Blue point accent),
+        `Material` (`#263238` / `#EEFFFF` / `#82AAFF`), `GitHub` (`#0D1117` /
+        `#E6EDF3` / `#2F81F7`), `One` (`#282C34` / `#ABB2BF` / `#528BFF`),
+        `Tokyo Night` (`#1A1B26` / `#C0CAF5` / `#7AA2F7`), `Catppuccin` (Mocha
+        `#1E1E2E` / `#CDD6F4` / `#CBA6F7`), `Nord` (`#2E3440` / `#ECEFF4` /
+        `#88C0D0`), `Rosé Pine` (`#191724` / `#E0DEF4` / `#EBBCBA`), `Ayu`
+        (`#0F1419` / `#BFBDB6` / `#E6B450`), `Solarized` (`#002B36` / `#93A1A1` /
+        `#268BD2`), `Everforest` (`#2D353B` / `#D3C6AA` / `#A7C080`), and
+        `Gruvbox` (`#282828` / `#EBDBB2` / `#FABD2F`).
+      - Light: `Continue` (default Pure Daylight `#FFFFFF` canvas / `#F5F6F8`
+        sidebar with recessed `#F3F5F8` control wells, `#15171A` deep carbon ink
+        with `#090A0C` emphasis and `#3D4148` secondary ink, restrained `#F2F4F7` /
+        `#1F242D` inline code capsules, and `#2563EB` royal blue point accent),
+        `Material` (Lighter `#FAFAFA` / `#546E7A` / `#2962FF`),
+        `GitHub` (`#FFFFFF` / `#1F2328` / `#0969DA`), `One` (`#FAFAFA` / `#383A42` /
+        `#526FFF`), `Tokyo Night` (Day `#E1E2E7` / `#343B58` / `#2E7DE9`),
+        `Catppuccin` (Latte `#EFF1F5` / `#4C4F69` / `#8839EF`), `Nord` (`#ECEFF4` /
+        `#2E3440` / `#5E81AC`), `Rosé Pine` (Dawn `#FAF4ED` / `#575279` / `#D7827E`),
+        `Ayu` (`#FCFCFC` / `#5C6166` / `#FF9940`), `Solarized` (`#FDF6E3` /
+        `#586E75` / `#268BD2`), `Everforest` (`#FDF6E3` / `#5C6A72` / `#8DA101`),
+        and `Gruvbox` (`#FBF1C7` / `#3C3836` / `#B57614`).
+    - **Legacy Default & Preset Migration**: `readAppearance()` (`migrated-v3`)
+      performs source-versioned migration (`v0` -> `v1` -> `v2` -> `v3`), upgrading
+      untouched legacy `Continue`/`Latte` defaults and earlier drifted third-party
+      preset triples in `localStorage` to their aligned official palettes while
+      preserving user-customized palettes, imported historical JSON files, explicit
+      `400` UI font weights saved on `main`, contrast, translucency, and font
+      preferences.
+  - **5-Step High-Clarity Luminosity Ladder**: Preserves crisp figure-ground
+    readability across all seven surface planes (`canvas`, `sidebar`, `surface`,
+    `card`, `elevated`, `input`, `composer`) without dimming navigation or tool
+    streams into murky mid-gray:
+    1. `--color-text-strong`: Maximum-anchor emphasis ink for Markdown headings,
+       `**strong**` spans (`600`), and active rows (`#FFFFFF` dark / `#090A0C` light).
+    2. `--color-text`: High-polarity primary prose ink (`#F3F4F6` `16.8:1` dark /
+       `#15171A` `18.0:1` light).
+    3. `--color-text-secondary`: Clear reading support for sidebar lists, tool
+       wells, blockquotes, and diff context (`#C9CBD2` `11.3:1` dark / `#3D4148`
+       `10.3:1` light).
+    4. `--color-text-muted`: Quiet metadata, timestamps, step counts, and
+       placeholders (`>= 4.52:1` across all surfaces; `#9397A1` `~6.3:1` dark /
+       `#646A75` `~5.5:1` light), meeting WCAG AA `>= 4.5:1`.
+    5. `--color-text-faint`: Non-textual decorative chrome (`$` prompt sigils,
+       `/` separators, resting chevrons, diff line-number gutters; `>= 2.52:1`).
   - **Surgical Point Anchors & Soft Composer Focus Halo**: `--color-primary` is
     reserved for high-signal semantic anchors — Markdown hyperlinks, Composer
     `:focus-within` soft halo (`--shadow-composer-focus`: `1px` `32%–34%`
@@ -418,26 +460,35 @@ To keep every page visually calm, dense, and cohesive:
       active coding sessions, and paused immediately when `settingsOpen`,
       `document.hidden`, `preparingHistory`, or `prefers-reduced-motion: reduce`
       is active).
-    - **Task Lifecycle & Focus Motion** (pure GPU-composited CSS, all gated on
-      `data-ambient-motion="on"` and disabled under `prefers-reduced-motion`):
-      - Active running sessions render a subtle `1.5px` style-matched top-edge
-        stream (`.composer-running-stream`) along `.composer`.
-      - Pending approval and question cards gently pulse (`3.6s`) to catch
-        peripheral attention without jarring flashes.
+    - **Task Lifecycle, Status Signal & Focus Motion** (pure GPU-composited CSS,
+      globally gated on `:root[data-ambient-motion="on"]` — so turning off
+      `界面动效` freezes welcome stages, `.composer-running-stream`, completion
+      glints, `<WorkingStatus>` `•••`, `<StatusSignal>` `•••` / `>_`, and task
+      dock icon breathing into crisp static glyphs — and also disabled under
+      `prefers-reduced-motion`):
+      - **Single-Heartbeat Bottom Budget**: While `<WorkingStatus>` (`•••` in
+        `--color-primary`, calm static label without text shimmer) is visible in
+        the `.conversation-scroll` viewport, it owns the sole turn heartbeat;
+        `.composer-running-stream` activates softly along `.composer`'s top edge
+        **only** when `<WorkingStatus>` is outside the scroll viewport (measured
+        directly via viewport bounds / `IntersectionObserver`, never decoupled
+        scroll-distance thresholds).
+      - Pending approval and question cards (`.approval-card` / `.question-card`)
+        use a calm, unclipped static `inset 0 0 0 1px` `--color-primary`-tinted
+        border (`color-mix(in srgb, var(--color-primary) 34%, var(--color-border))`)
+        without outer pulsing halos that would clip inside `.approval-dock`.
       - Long-running tasks (`>= 15s`) emit a single `880ms` emerald-primary
         completion glint (`.conversation-completion-glint`) along the top edge
         when transitioning to `completed`.
       - Collapsing the sidebar into Focus Mode reveals a serene static top-edge
         ambient wash (`.conversation-focus-ambient`) on active conversations.
-  - **Light-Mode 3-Tier Paper Elevation & Ink Polarity**: In light themes, the
-    shell/sidebar recedes softly below the daylight canvas (`#EFEEE9` vs
-    `#F8F7F4` in default Warm Alabaster), while `Card`, `CardList`, `Composer`,
-    and form controls (`--color-control-bg`) lift cleanly to crisp `#FFFFFF`
-    separated by `1px` `--color-border-subtle` / `--color-border` hairlines and
-    soft diffusion shadows, paired with solid `#181816` primary commit CTAs
-    (`--color-action`). This off-white canvas also provides optical headroom so
-    all six built-in light-mode welcome effects remain clearly legible without
-    glare.
+  - **Light-Mode 3-Tier Paper & Recessed Control Elevation**: In light themes
+    with pure or near-white canvases (`#FFFFFF` in `Continue` and `GitHub`,
+    `#FAFAFA` in `One` and `Material`), the shell/sidebar (`#F6F7F9` in `Continue`)
+    and form control slots (`--color-control-bg`: `#F4F6F9`) recede cleanly below
+    `#FFFFFF` cards, dialogs, and popovers, separated by `1px` `--color-border`
+    hairlines and soft diffusion shadows so inputs inside `#FFFFFF` cards never
+    flatten into white-on-white.
   - **Placeholder Contrast Invariant**: `--color-placeholder` equals the contrast-
     verified `--color-text-muted` token directly (`opacity: 1`), never diluted
     with background `color-mix`, so empty composer and search prompts remain
@@ -465,19 +516,23 @@ To keep every page visually calm, dense, and cohesive:
      soft row fills (`--color-hover` / `--color-row-selected`) with zero focus
      border rings (`box-shadow: none`).
 - **Six-State Semantic Signal Grammar (`StatusSignal`)**:
-  - `running`: 3-dot emerald pulse (`•••`, `--color-success`) — reserved for
-    active main-conversation turns.
-  - `background`: Breathing emerald terminal prompt (`>_` `<TerminalPromptIcon animated />`,
-    `--color-success`) — used when the main conversation turn is idle while
-    subagents, background commands, or side chats are running, and on active
-    `ComposerTaskDock` triggers/rows.
+  - `running`: 3-dot `--color-primary` wave (`•••`, `3.5px` micro-dots, `1.8s`
+    calm `0.21 → 0.88` wave) — primary foreground heartbeat reserved for active
+    conversation turns (main conversation or side chat).
+  - `background`: Baseline-aligned micro terminal prompt (`>_`
+    `<TerminalPromptIcon animated />` in `16×16` viewBox, `strokeWidth: 1.28` /
+    `~1.12px` physical stroke, secondary `--color-primary` mix, `1.8s` 2-beat
+    left-to-right `>` → `_` soft wave at `0.86` peak) — optically lighter than
+    `running` `•••`, used when conversation turns are idle while subagents or
+    background commands are running, and inside `ComposerTaskDrawer` rows.
   - `waiting`: Amber `CirclePause` (`13.5px`, `--color-warning`)
-  - `unread`: `6px` sky-blue solid dot (`--color-unread`)
+  - `unread`: `5.5px` sky-blue solid dot (`--color-unread`)
   - `failed`: Coral-red `CircleAlert` (`13.5px`, `--color-danger`)
   - `unknown`: Muted `CircleHelp` (`13.5px`, `--color-text-muted`) — **Safety
     invariant:** never infer completion or success after a transport/daemon
     interruption; preserve `unknown` (`状态待确认`) until reconciled.
-  - `idle`: **Visual silence** (render nothing).
+  - `idle`: **Visual silence** (render nothing across project, pinned, and
+    recent session rows — never add decorative host globes to idle history rows).
 
 ---
 
@@ -514,14 +569,17 @@ To keep every page visually calm, dense, and cohesive:
     multi-segment stopped turns show one top `.turn-stop-summary` banner (`CircleStop`
     + total step count + `<DiffStat>` + compact duration + `已停止` pill) so child
     `ProcessSummary` segments do not repeat `已停止`.
-  - Unconfirmed tools never assert completed edits or reads (`发起 N 项操作`); if a
-    background task or async subagent from that turn is still active, the leading
-    `>_` prompt stays animated. When expanded, `.turn-process-content` separates
-    process logs from the final reply below with a `1px` `--color-border-subtle`
-    bottom hairline.
+  - Unconfirmed tools never assert completed edits or reads (`发起 N 项操作`), and
+    folded `<ProcessSummary>` headers keep a calm static `>_` icon so active
+    background work does not duplicate motion above `ComposerTaskTriggers`. When
+    expanded, `.turn-process-content` separates process logs from the final reply
+    below with a `1px` `--color-border-subtle` bottom hairline.
 - **Unified `>_` Terminal Prompt Execution Icon (`TerminalPromptIcon`)**:
-  - Pending `<ToolGroup>` headers and pending `<ToolRow>` items render a breathing
-    `14px` `<TerminalPromptIcon animated />` (`>_` chevron + softly pulsing cursor)
+  - Collapsed Level-1 `<ToolGroup>` headers and collapsed standalone Level-1
+    `<ToolRow>` rows render a static `14px` `<TerminalPromptIcon />` so they do
+    not compete with `<WorkingStatus>` right below them; expanded standalone
+    `<ToolRow>` items and expanded Level-2 pending `<ToolRow>` items inside a
+    `<ToolGroup>` render `<TerminalPromptIcon animated />` (`1.8s` 2-beat wave)
     in place of a spinning loader ring.
   - Once completed, `Bash`, `Monitor`, and subagent (`Task` / `Agent` / `Subagent`)
     rows and groups settle into the static `>_` `<TerminalPromptIcon />`.
@@ -629,11 +687,14 @@ var(--color-border)`) `.activity-well` containers:
 - **`TurnNavigator` (`TURN_PAGE_SIZE = 12`)**:
   - Anchored along the left conversation gutter (`width: 28px`), rendering up to
     **12** compact horizontal turn bars (`6px` resting, `10px` hover, `12px` solid
-    `--color-primary` — exact `2×` resting length — for `aria-current="location"`).
+    `--color-primary` — exact `2×` resting length — for `aria-current="location"`),
+    all centered symmetrically along the rail's `x = 14px` vertical spine inside a
+    constant `12px` opaque paint box.
   - When a session exceeds 12 turns (or `hasEarlierHistory` on host), renders `^`
-    (`上一页对话轮次`) and `v` (`下一页对话轮次`) pagination buttons that page the
-    12-bar preview window (fetching earlier turns on demand with `LoaderCircle`)
-    without jumping the user's scroll viewport until a bar is clicked.
+    (`上一页轮次`) and `v` (`下一页轮次`) pagination buttons centered on the exact
+    same `x = 14px` axis that page the 12-bar preview window (fetching earlier turns
+    on demand with `LoaderCircle`) without jumping the user's scroll viewport until
+    a bar is clicked.
   - Hovering or focusing any bar opens `.turn-navigator-preview` (`max-width:
     360px`) showing a 2-line prompt excerpt, 3-line reply excerpt, and turn status.
 - **Feed-Style Upward Scroll Auto-Loading**:
@@ -657,9 +718,11 @@ var(--color-border)`) `.activity-well` containers:
     `running` or `paused` items exist in that category (collapsed by default;
     zero idle chrome; unconfirmed/disconnected items downgrade to `unknown` and
     do not claim live activity).
-  - Each trigger displays `<StatusSignal>` (`background` `>_` emerald breathing
-    prompt or `waiting` amber pause) + label + tabular count (`tabular-nums`) +
-    rotating `13px` chevron.
+  - Each trigger preserves its category icon (`Bot` for `子智能体` and micro `>_`
+    `<StatusSignal status="background" />` for `后台任务`, switching to `waiting`
+    amber pause when paused) + label + tabular count (`tabular-nums`) + rotating
+    `13px` chevron, staying static while the main turn is actively running and
+    gently breathing only when the main turn is idle.
   - Clicking a trigger opens an anchored non-full-width `10px` elevated popover
     (`.composer-task-drawer`: `width: min(360px, 100%)`, `--color-elevated`,
     `--shadow-popover`, `32px` header + `6px`-rounded scrollable rows) floating
@@ -684,6 +747,21 @@ var(--color-border)`) `.activity-well` containers:
     `foreground_busy` is true, clicking automatically opens a fresh terminal tab
     in the target directory (`create_terminal` `cwd`) without polluting the
     running foreground process.
+- **Unified Single-Tab Subagents Master-Detail Pane (`SubagentsPanel.tsx` + `workspaceState.ts`)**:
+  - Each conversation workspace maintains at most **one** `子智能体` (`id: "subagents"`,
+    `kind: "subagents"`, optional `taskId`) tab; legacy persisted per-child
+    `kind: "subagent"` tabs coalesce automatically into this unified tab on load.
+  - **`0` Subagents (Full-Pane Calm Empty State)**: Hides the secondary `<Subbar>`
+    and right task rail so an empty session never renders a double-empty split
+    view, centering `<EmptyState>` (`当前对话尚未启动子智能体`) across the pane.
+  - **`>= 1` Subagents (Responsive Master-Detail + Always-Toggleable Task List)**:
+    Renders a `38px` `<Subbar>` with the selected subagent's live status glyph,
+    title, `role · duration` badge, tabular `i/N` position counter, and a
+    `[≡ 列表]` toggle button (`aria-expanded`, usable even when `N === 1`).
+    Containers `>= 560px` dock the `228px` right task rail alongside the live
+    `<SubagentTranscript>`; narrower panes (`< 560px`, e.g. default `350px`
+    sidebar) collapse the list into an in-pane slide-over drawer that dismisses
+    on selection, scrim click, or `Escape`.
 
 ### Rich WYSIWYG Markdown Composer & Ultra-Compact `@` / `/` Menus
 

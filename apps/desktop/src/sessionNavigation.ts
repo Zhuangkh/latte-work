@@ -7,8 +7,8 @@ export function sessionKey(hostId: string, id: string) {
   return JSON.stringify([hostId, id]);
 }
 export type SessionSidebarActivity =
-  | { kind: "running" }
-  | { kind: "background"; reason: "sideChat" | "tasks" }
+  | { kind: "running"; reason: "main" | "sideChat" }
+  | { kind: "background"; reason: "tasks" }
   | { kind: "waiting"; reason: "main" | "sideChat" | "tasks" }
   | { kind: "idle" };
 
@@ -20,11 +20,13 @@ export function sessionSidebarActivity(
     activeTasks?: "running" | "waiting" | "idle";
   },
 ): SessionSidebarActivity {
-  if (session.status === "running") return { kind: "running" };
+  if (session.status === "running") {
+    return { kind: "running", reason: "main" };
+  }
   if (session.status === "waiting") return { kind: "waiting", reason: "main" };
   if (options?.hostConnected !== false) {
     if (session.side_chat_status === "running") {
-      return { kind: "background", reason: "sideChat" };
+      return { kind: "running", reason: "sideChat" };
     }
     if (session.side_chat_status === "waiting") {
       return { kind: "waiting", reason: "sideChat" };

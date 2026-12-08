@@ -22,8 +22,8 @@
   min-height: 0;
   display: flex;
   position: relative;
-  margin: var(--island-inset) var(--island-inset) var(--island-inset) 0;
-  border-radius: var(--radius-island);
+  margin: 0;
+  border-radius: var(--radius-island) 0 0 var(--radius-island);
   background: var(--color-canvas);
   box-shadow: var(--shadow-island);
   overflow: clip;
@@ -31,15 +31,20 @@
 }
 
 .app.sidebar-collapsed .ui-stage-island,
-.workbench.sidebar-collapsed .ui-stage-island,
+.workbench.sidebar-collapsed .ui-stage-island {
+  border-radius: 0;
+  box-shadow: none;
+}
+
 .ui-stage-island[data-full-inset="true"] {
-  margin-left: var(--island-inset);
+  margin: var(--island-inset);
+  border-radius: var(--radius-island);
 }
 
 .ui-topbar {
   height: var(--topbar-height);
   flex-shrink: 0;
-  padding: 0 var(--space-3);
+  padding: var(--island-inset) var(--space-3) 0;
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -1965,25 +1970,27 @@
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  gap: 3px;
-  width: 18px;
+  gap: 2.75px;
+  width: 17px;
   height: 16px;
-  flex: 0 0 18px;
-  color: var(--color-success);
+  flex: 0 0 17px;
+  color: var(--color-primary);
 }
 .ui-signal-dots > i {
-  width: 4px;
-  height: 4px;
+  width: 3.5px;
+  height: 3.5px;
   border-radius: var(--radius-pill);
   background: currentColor;
-  opacity: 0.32;
-  animation: ui-pulse-dot 1.5s infinite ease-in-out;
+  opacity: 0.21;
 }
-.ui-signal-dots > i:nth-child(2) {
-  animation-delay: 200ms;
+.ui-signal-dots:not([data-animated="false"]) > i {
+  animation: ui-pulse-dot 1.8s infinite ease-in-out;
 }
-.ui-signal-dots > i:nth-child(3) {
-  animation-delay: 400ms;
+.ui-signal-dots:not([data-animated="false"]) > i:nth-child(2) {
+  animation-delay: 210ms;
+}
+.ui-signal-dots:not([data-animated="false"]) > i:nth-child(3) {
+  animation-delay: 420ms;
 }
 
 .ui-signal-terminal {
@@ -1993,7 +2000,7 @@
   width: 16px;
   height: 16px;
   flex: 0 0 16px;
-  color: var(--color-success);
+  color: color-mix(in srgb, var(--color-primary) 88%, var(--color-text-muted));
 }
 
 .ui-terminal-prompt {
@@ -2001,17 +2008,28 @@
   flex-shrink: 0;
 }
 
+.ui-terminal-prompt-chevron {
+  opacity: 0.84;
+}
+
+.ui-terminal-prompt-cursor {
+  opacity: 0.88;
+}
+
 .ui-terminal-prompt[data-animated="true"] .ui-terminal-prompt-chevron {
-  animation: ui-terminal-chevron 2.2s ease-in-out infinite;
+  opacity: 0.24;
+  animation: ui-terminal-wave 1.8s ease-in-out infinite;
 }
 
 .ui-terminal-prompt[data-animated="true"] .ui-terminal-prompt-cursor {
-  animation: ui-terminal-cursor 1.2s ease-in-out infinite;
+  opacity: 0.24;
+  animation: ui-terminal-wave 1.8s ease-in-out infinite;
+  animation-delay: 260ms;
 }
 
 .ui-signal-unread {
-  width: 6px;
-  height: 6px;
+  width: 5.5px;
+  height: 5.5px;
   border-radius: var(--radius-pill);
   background: var(--color-unread);
   display: inline-block;
@@ -2162,37 +2180,43 @@
 
 @keyframes ui-pulse-dot {
   0%,
-  80%,
+  72%,
   100% {
-    opacity: 0.32;
+    opacity: 0.21;
   }
-  40% {
-    opacity: 1;
+  36% {
+    opacity: 0.88;
   }
 }
 
-@keyframes ui-terminal-chevron {
+@keyframes ui-terminal-wave {
   0%,
+  74%,
   100% {
-    opacity: 0.8;
+    opacity: 0.24;
   }
-  50% {
-    opacity: 1;
+  37% {
+    opacity: 0.86;
   }
 }
 
-@keyframes ui-terminal-cursor {
-  0%,
-  42% {
-    opacity: 1;
-  }
-  56%,
-  88% {
-    opacity: 0.14;
-  }
-  100% {
-    opacity: 1;
-  }
+[data-ambient-motion="off"] .ui-signal-dots > i {
+  animation: none !important;
+  opacity: 0.78;
+}
+
+[data-ambient-motion="off"]
+  .ui-terminal-prompt[data-animated="true"]
+  .ui-terminal-prompt-chevron {
+  animation: none !important;
+  opacity: 0.84;
+}
+
+[data-ambient-motion="off"]
+  .ui-terminal-prompt[data-animated="true"]
+  .ui-terminal-prompt-cursor {
+  animation: none !important;
+  opacity: 0.88;
 }
 
 @media (prefers-reduced-motion: reduce) {
@@ -2208,5 +2232,14 @@
   .ui-disclosure-chevron {
     animation: none !important;
     transition: none !important;
+  }
+  .ui-signal-dots > i {
+    opacity: 0.78;
+  }
+  .ui-terminal-prompt[data-animated="true"] .ui-terminal-prompt-chevron {
+    opacity: 0.84;
+  }
+  .ui-terminal-prompt[data-animated="true"] .ui-terminal-prompt-cursor {
+    opacity: 0.88;
   }
 }

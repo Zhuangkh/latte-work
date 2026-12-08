@@ -411,7 +411,7 @@
   padding: 4px 8px;
   border-radius: 8px;
   background: var(--color-surface);
-  color: var(--color-primary);
+  color: var(--color-brand-text);
   font-size: var(--text-sm);
 }
 .composer-skill-preset button {

@@ -1,4 +1,56 @@
-import type { Event, TurnChanges, QuestionAnswer } from "./protocol";
+import type { Event, Status, TurnChanges, QuestionAnswer } from "./protocol";
+
+export type TurnChangesEvent = Extract<
+  Event["event"],
+  { kind: "turn_changes" }
+>;
+
+export interface SessionTurnChangeRecord {
+  firstSeq: number;
+  latestSeq: number;
+  latest: TurnChangesEvent;
+}
+
+export function isTerminalTurnStatus(status: Status): boolean {
+  return (
+    status === "completed" ||
+    status === "stopped" ||
+    status === "failed" ||
+    status === "unknown"
+  );
+}
+
+/**
+ * Autonomous follow-up runs (`state("running")` after a settled turn, such as
+ * scheduled cron ticks or post-completion background-task wakeups) start a new
+ * turn boundary so transcript rendering and path resolution share identical
+ * turn keys.
+ */
+export function startsAutonomousTurn(
+  event: Event["event"],
+  currentSettled: boolean,
+): boolean {
+  return currentSettled && event.kind === "state" && event.status === "running";
+}
+
+/** Index the first placement and latest snapshot of each `turn_changes` request across a session. */
+export function sessionTurnChanges(
+  events: readonly Event[],
+): Map<string, SessionTurnChangeRecord> {
+  const byRequest = new Map<string, SessionTurnChangeRecord>();
+  for (const { seq, event } of events) {
+    if (event.kind !== "turn_changes") continue;
+    const reqId = event.changes.request_id;
+    const existing = byRequest.get(reqId);
+    if (existing) {
+      existing.latestSeq = seq;
+      existing.latest = event;
+    } else {
+      byRequest.set(reqId, { firstSeq: seq, latestSeq: seq, latest: event });
+    }
+  }
+  return byRequest;
+}
 
 /** Match the change card's visibility before creating transcript boundaries. */
 export function hasTurnChangeFiles(changes: TurnChanges): boolean {
@@ -109,6 +161,7 @@ function isDuplicateTerminalErrorText(events: Event[], index: number): boolean {
 export function transcript(
   events: Event[],
   receipts = queuedInputReceipts(events),
+  allTurnChanges?: ReadonlyMap<string, SessionTurnChangeRecord>,
 ): Item[] {
   const items: Item[] = [];
   const resolved = new Map(
@@ -132,22 +185,21 @@ export function transcript(
         !["running", "waiting"].includes(e.event.status),
     )
     .map((e) => e.seq);
-  const turnChanges = new Map(
-    events.flatMap(({ event }) =>
-      event.kind === "turn_changes"
-        ? [[event.changes.request_id, event] as const]
-        : [],
-    ),
-  );
+  const turnChanges = allTurnChanges ?? sessionTurnChanges(events);
   const renderedChanges = new Set<string>();
   for (let index = 0; index < events.length; index++) {
     const { seq, event, at, session_id } = events[index];
     if (event.kind === "turn_changes") {
-      if (!renderedChanges.has(event.changes.request_id)) {
+      const record = turnChanges.get(event.changes.request_id);
+      if (
+        record &&
+        record.firstSeq === seq &&
+        !renderedChanges.has(event.changes.request_id)
+      ) {
         items.push({
           key: seq,
           type: "event",
-          value: turnChanges.get(event.changes.request_id)!,
+          value: record.latest,
         });
         renderedChanges.add(event.changes.request_id);
       }

@@ -11,7 +11,22 @@ const ANSI_TOKEN_PATTERN =
   /\x1b\][^\x07\x1b]*(?:\x07|\x1b\\|$)|\x1b\[([0-?]*[ -/]*[@-~])|\x1b[@-Z\\-_]|[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/g;
 
 type AnsiColor =
-  "muted" | "red" | "green" | "yellow" | "blue" | "magenta" | "cyan" | "white";
+  | "black"
+  | "red"
+  | "green"
+  | "yellow"
+  | "blue"
+  | "magenta"
+  | "cyan"
+  | "white"
+  | "bright-black"
+  | "bright-red"
+  | "bright-green"
+  | "bright-yellow"
+  | "bright-blue"
+  | "bright-magenta"
+  | "bright-cyan"
+  | "bright-white";
 
 interface AnsiStyle {
   bold: boolean;
@@ -77,22 +92,38 @@ function applySgrCodes(current: AnsiStyle, rawParams: string): AnsiStyle {
       next.underline = false;
     } else if (code === 39) {
       next.fg = null;
-    } else if (code === 30 || code === 90) {
-      next.fg = "muted";
-    } else if (code === 31 || code === 91) {
+    } else if (code === 30) {
+      next.fg = "black";
+    } else if (code === 31) {
       next.fg = "red";
-    } else if (code === 32 || code === 92) {
+    } else if (code === 32) {
       next.fg = "green";
-    } else if (code === 33 || code === 93) {
+    } else if (code === 33) {
       next.fg = "yellow";
-    } else if (code === 34 || code === 94) {
+    } else if (code === 34) {
       next.fg = "blue";
-    } else if (code === 35 || code === 95) {
+    } else if (code === 35) {
       next.fg = "magenta";
-    } else if (code === 36 || code === 96) {
+    } else if (code === 36) {
       next.fg = "cyan";
-    } else if (code === 37 || code === 97) {
+    } else if (code === 37) {
       next.fg = "white";
+    } else if (code === 90) {
+      next.fg = "bright-black";
+    } else if (code === 91) {
+      next.fg = "bright-red";
+    } else if (code === 92) {
+      next.fg = "bright-green";
+    } else if (code === 93) {
+      next.fg = "bright-yellow";
+    } else if (code === 94) {
+      next.fg = "bright-blue";
+    } else if (code === 95) {
+      next.fg = "bright-magenta";
+    } else if (code === 96) {
+      next.fg = "bright-cyan";
+    } else if (code === 97) {
+      next.fg = "bright-white";
     } else if (code === 38 || code === 48) {
       // Extended 256-color (38;5;n) or 24-bit truecolor (38;2;r;g;b): advance past args cleanly.
       const mode = Number.parseInt(parts[i + 1] ?? "", 10);

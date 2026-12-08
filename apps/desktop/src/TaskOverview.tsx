@@ -251,18 +251,20 @@ export function TaskOverview({
   const rect = trigger.current?.getBoundingClientRect();
   return (
     <>
-      <button
+      <IconButton
         ref={trigger}
-        className="panel-toggle icon-button"
-        aria-label="任务概览"
+        size="sm"
+        active={open}
+        className="panel-toggle"
+        label="任务概览"
         title="任务概览"
         aria-haspopup="dialog"
         aria-expanded={open}
         onClick={() => setOpen((value) => !value)}
       >
         <svg
-          width={16}
-          height={16}
+          width={15.5}
+          height={15.5}
           viewBox="0 0 24 24"
           fill="none"
           stroke="currentColor"
@@ -276,7 +278,7 @@ export function TaskOverview({
           <circle cx={5.5} cy={17.5} r={3} />
           <path d="M12.5 6.5h9M12.5 17.5h8" />
         </svg>
-      </button>
+      </IconButton>
       {open &&
         rect &&
         createPortal(

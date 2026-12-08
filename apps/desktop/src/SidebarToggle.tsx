@@ -1,27 +1,72 @@
 import { PanelLeft } from "lucide-react";
-import type { SidebarPreview } from "./useSidebarPreview";
+import { IconButton } from "./ui";
 
-/** The collapsed trigger is shared by conversation and merged workspace headers. */
-export function SidebarToggle({
-  toggle,
-  preview,
-}: {
-  toggle: () => void;
-  preview?: SidebarPreview;
-}) {
-  const label = preview?.visible ? "固定侧栏" : "展开侧栏";
+function isVisibleSidebarButton(button: HTMLButtonElement): boolean {
+  if (button.disabled) return false;
+  let current: HTMLElement | null = button;
+  while (current) {
+    if (
+      current.hidden ||
+      current.hasAttribute("inert") ||
+      (current as HTMLElement & { inert?: boolean }).inert === true ||
+      current.getAttribute("aria-hidden") === "true"
+    ) {
+      return false;
+    }
+    const style = window.getComputedStyle(current);
+    if (style.display === "none" || style.visibility === "hidden") {
+      return false;
+    }
+    current = current.parentElement;
+  }
+  return true;
+}
+
+export function findVisibleSidebarButton(
+  selector: "[data-sidebar-trigger]" | "[data-sidebar-toggle]",
+): HTMLButtonElement | null {
   return (
-    <button
-      className="panel-toggle icon-button"
-      data-sidebar-trigger
+    Array.from(document.querySelectorAll<HTMLButtonElement>(selector)).find(
+      isVisibleSidebarButton,
+    ) ?? null
+  );
+}
+
+/** Shared sidebar expand/collapse trigger pinned beside macOS traffic lights in both states. */
+export function SidebarToggle({
+  open = false,
+  toggle,
+}: {
+  open?: boolean;
+  toggle: () => void;
+}) {
+  const label = open ? "收起侧栏" : "展开侧栏";
+  return (
+    <IconButton
+      size="sm"
+      className="panel-toggle"
+      data-sidebar-toggle={open ? "" : undefined}
+      data-sidebar-trigger={!open ? "" : undefined}
       title={label}
-      aria-label={label}
-      aria-expanded={preview?.visible ?? false}
+      label={label}
+      aria-expanded={open}
       aria-controls="project-sidebar"
-      onClick={toggle}
-      {...preview?.triggerProps}
+      onClick={() => {
+        const hadFocus =
+          document.activeElement instanceof HTMLElement &&
+          (document.activeElement.hasAttribute("data-sidebar-toggle") ||
+            document.activeElement.hasAttribute("data-sidebar-trigger"));
+        toggle();
+        if (hadFocus) {
+          requestAnimationFrame(() => {
+            findVisibleSidebarButton(
+              open ? "[data-sidebar-trigger]" : "[data-sidebar-toggle]",
+            )?.focus();
+          });
+        }
+      }}
     >
-      <PanelLeft size={16} />
-    </button>
+      <PanelLeft size={15.5} />
+    </IconButton>
   );
 }

@@ -195,8 +195,10 @@ export function useComposerTaskDock(
 
 export function ComposerTaskTriggers({
   dock,
+  mainRunning = false,
 }: {
   dock: ComposerTaskDockModel;
+  mainRunning?: boolean;
 }) {
   const {
     activeSubagents,
@@ -215,6 +217,7 @@ export function ComposerTaskTriggers({
   const backgroundRunning = activeBackgroundTasks.some(
     (item) => item.status === "running",
   );
+  const idleBreath = !mainRunning;
 
   return (
     <div
@@ -234,10 +237,19 @@ export function ComposerTaskTriggers({
           data-active={expanded === "subagents" ? "true" : undefined}
           onClick={() => toggle("subagents")}
         >
-          <StatusSignal
-            status={subagentsRunning ? "background" : "waiting"}
-            label={subagentsRunning ? "运行中" : "已暂停"}
-          />
+          {subagentsRunning ? (
+            <span
+              className="composer-task-trigger-bot"
+              data-animated={idleBreath ? "true" : undefined}
+              role="img"
+              aria-label="运行中"
+              title="运行中"
+            >
+              <Bot size={13.5} aria-hidden="true" />
+            </span>
+          ) : (
+            <StatusSignal status="waiting" label="已暂停" />
+          )}
           <span className="composer-task-trigger-label">子智能体</span>
           <span className="composer-task-trigger-count">
             {activeSubagents.length}
@@ -263,6 +275,7 @@ export function ComposerTaskTriggers({
           <StatusSignal
             status={backgroundRunning ? "background" : "waiting"}
             label={backgroundRunning ? "运行中" : "已暂停"}
+            animated={idleBreath}
           />
           <span className="composer-task-trigger-label">后台任务</span>
           <span className="composer-task-trigger-count">

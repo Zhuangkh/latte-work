@@ -16,10 +16,9 @@ import { isMarkdownFile } from "./FileTextView";
 import { supportsSideChatAgent } from "./composerActions";
 import { Workspace } from "./Workspace";
 import { Sidebar } from "./Sidebar";
-import { SidebarToggle } from "./SidebarToggle";
+import { findVisibleSidebarButton, SidebarToggle } from "./SidebarToggle";
 import { WindowControls } from "./WindowControls";
 import { SessionMenuButton } from "./SessionMenuButton";
-import { useSidebarPreview } from "./useSidebarPreview";
 import { SkillsPage } from "./SkillsPage";
 import { SettingsPage } from "./SettingsPage";
 import { HostDialogs } from "./HostDialogs";
@@ -100,16 +99,8 @@ export default function App() {
     resize,
     setRetry,
   } = workbench;
-  const [sidebarInteraction, setSidebarInteraction] = useState(false);
-  const [statusOpen, setStatusOpen] = useState(false);
   const dialogOpen =
     !!workbench.passwordPrompt || !!workbench.standaloneSideChat;
-  const sidebarPreview = useSidebarPreview({
-    open: sidebarOpen,
-    enabled: (!workbench.modal || skillsOpen) && !dialogOpen,
-    interactionLocked: sidebarInteraction || statusOpen,
-    toggle: toggleSidebar,
-  });
   const merged = panel && workbench.workspace.expanded && !skillsOpen;
   const conversationHidden = merged && !workbench.workspace.conversationActive;
   const conversationVisible =
@@ -122,16 +113,13 @@ export default function App() {
     workbench.workspace.tabs.some(
       (tab) =>
         tab.id === workbench.workspace.current &&
-        (tab.kind === "subagents" ||
-          tab.kind === "subagent" ||
-          tab.kind === "taskInfo"),
+        (tab.kind === "subagents" || tab.kind === "taskInfo"),
     );
   const sessionBusy =
     !!session &&
     (session.status === "running" ||
       session.status === "waiting" ||
       !!session.agent_session_busy);
-  const sidebarVisible = sidebarOpen || sidebarPreview.visible;
   const subagents = useSubagents(
     hostId,
     session?.id,
@@ -140,7 +128,7 @@ export default function App() {
     workbench.hostConnectionVersions?.[hostId] ?? 0,
     subagentWorkspaceVisible ||
       ((conversationVisible ||
-        (sidebarVisible && !workbench.modal && !dialogOpen)) &&
+        (sidebarOpen && !workbench.modal && !dialogOpen)) &&
         sessionBusy),
     workbench.serverId,
     conversationVisible,
@@ -225,13 +213,10 @@ export default function App() {
   useStatusNotices(statusNotices);
   const statusCenter =
     (!workbench.modal || skillsOpen) && !dialogOpen ? (
-      <StatusCenter onOpenChange={setStatusOpen} />
-    ) : null;
-  const collapsedStatusCenter = sidebarPreview.visible ? (
-    <span className="titlebar-control-slot" aria-hidden="true" />
-  ) : (
-    statusCenter
-  );
+      <StatusCenter />
+    ) : (
+      <span className="titlebar-control-slot" aria-hidden="true" />
+    );
   useEffect(() => {
     workbench.setPredictionVisible(
       !conversationHidden &&
@@ -344,9 +329,7 @@ export default function App() {
             state={workbench}
             subagents={subagents}
             historyPending={historyPending}
-            preview={sidebarPreview}
-            onInteractionChange={setSidebarInteraction}
-            statusCenter={sidebarVisible ? statusCenter : null}
+            statusCenter={sidebarOpen ? statusCenter : null}
           />
           <SplitHandle
             label="调整侧栏宽度"
@@ -354,7 +337,7 @@ export default function App() {
             hidden={!sidebarOpen}
             onPointerDown={(e) => resize(e, "left")}
           />
-          <StageIsland fullInset={!sidebarOpen}>
+          <StageIsland>
             <main
               id="conversation-panel"
               hidden={skillsOpen}
@@ -374,11 +357,8 @@ export default function App() {
                 <div className="topbar-project">
                   {!sidebarOpen && (
                     <div className="topbar-controls">
-                      {!merged && collapsedStatusCenter}
-                      <SidebarToggle
-                        toggle={toggleSidebar}
-                        preview={sidebarPreview}
-                      />
+                      {!merged && statusCenter}
+                      <SidebarToggle toggle={toggleSidebar} />
                       <IconButton
                         size="sm"
                         className="panel-toggle"
@@ -654,13 +634,12 @@ export default function App() {
                 />
               }
               conversationActions={conversationActions}
-              statusCenter={!sidebarOpen ? collapsedStatusCenter : null}
+              statusCenter={!sidebarOpen ? statusCenter : null}
               subagents={subagents}
               workspaceId={workbench.workspaceId}
               conversationTitle={session?.title ?? "新任务"}
               sidebarOpen={sidebarOpen}
               toggleSidebar={toggleSidebar}
-              sidebarPreview={sidebarPreview}
               hostId={hostId}
               hostName={host.name}
               project={project}
@@ -712,9 +691,7 @@ export default function App() {
                 requestAnimationFrame(() => {
                   (sidebarOpen
                     ? document.getElementById("sidebar-skills")
-                    : document.querySelector<HTMLElement>(
-                        ".topbar-controls [data-sidebar-trigger]",
-                      )
+                    : findVisibleSidebarButton("[data-sidebar-trigger]")
                   )?.focus();
                 });
               }}
@@ -722,11 +699,8 @@ export default function App() {
                 !sidebarOpen ? (
                   <>
                     <span className="topbar-controls">
-                      {collapsedStatusCenter}
-                      <SidebarToggle
-                        toggle={toggleSidebar}
-                        preview={sidebarPreview}
-                      />
+                      {statusCenter}
+                      <SidebarToggle toggle={toggleSidebar} />
                     </span>
                     <span className="titlebar-divider" aria-hidden="true" />
                   </>

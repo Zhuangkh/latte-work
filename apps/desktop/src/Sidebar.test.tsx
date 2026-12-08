@@ -11,7 +11,6 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { renderWithStatus as render } from "./test/renderWithStatus";
 import { Sidebar } from "./Sidebar";
 import { useState } from "react";
-import { useSidebarPreview } from "./useSidebarPreview";
 import { SidebarToggle } from "./SidebarToggle";
 import type { Workbench } from "./useWorkbench";
 import type { Session } from "./protocol";
@@ -74,57 +73,41 @@ afterEach(() => {
   cleanup();
   vi.useRealTimers();
 });
-it("keeps the real sidebar and its portaled session menu usable during preview, then pins it", () => {
+it("never opens the sidebar on hover and toggles cleanly on explicit click", () => {
   vi.useFakeTimers();
-  function PreviewSidebar() {
+  function ToggleableSidebar() {
     const [open, setOpen] = useState(false);
-    const [locked, setLocked] = useState(false);
-    const preview = useSidebarPreview({
-      open,
-      enabled: true,
-      interactionLocked: locked,
-      toggle: () => setOpen((old) => !old),
-    });
+    const toggle = () => setOpen((old) => !old);
     return (
       <>
-        {!open && <SidebarToggle toggle={() => {}} preview={preview} />}
+        {!open && <SidebarToggle toggle={toggle} />}
         <Sidebar
-          state={{ ...state([session("completed")]), sidebarOpen: open }}
-          preview={preview}
-          onInteractionChange={setLocked}
+          state={{
+            ...state([session("completed")]),
+            sidebarOpen: open,
+            toggleSidebar: toggle,
+          }}
         />
       </>
     );
   }
-  render(<PreviewSidebar />);
+  render(<ToggleableSidebar />);
   const trigger = screen.getByRole("button", { name: "展开侧栏" });
   fireEvent.pointerEnter(trigger);
-  act(() => vi.advanceTimersByTime(200));
+  act(() => vi.advanceTimersByTime(500));
   const panel = document.getElementById("project-sidebar")!;
-  expect(panel.hidden).toBe(false);
-  const more = screen.getByRole("button", { name: "Task 的更多操作" });
-  act(() => more.focus());
-  fireEvent.click(more);
-  fireEvent.pointerLeave(trigger);
-  fireEvent.pointerLeave(panel);
-  act(() => vi.advanceTimersByTime(1000));
-  expect(screen.getByRole("menu", { name: "Task 会话操作" })).toBeTruthy();
-  expect(panel.hidden).toBe(false);
-  fireEvent.keyDown(window, { key: "Escape" });
-  expect(screen.queryByRole("menu")).toBeNull();
-  expect(document.activeElement).toBe(more);
-  expect(panel.hidden).toBe(false);
-  fireEvent.keyDown(window, { key: "Escape" });
   expect(panel.hidden).toBe(true);
-  expect(document.activeElement).toBe(trigger);
-  fireEvent.pointerEnter(trigger);
-  act(() => vi.advanceTimersByTime(200));
-  fireEvent.click(within(panel).getByRole("button", { name: "固定侧栏" }));
-  expect(screen.queryByRole("button", { name: "展开侧栏" })).toBeNull();
-  expect(screen.getByRole("button", { name: "收起侧栏" })).toBeTruthy();
-  fireEvent.pointerLeave(panel);
-  act(() => vi.advanceTimersByTime(1000));
+  expect(screen.queryByRole("button", { name: "固定侧栏" })).toBeNull();
+
+  fireEvent.click(trigger);
   expect(panel.hidden).toBe(false);
+  expect(screen.queryByRole("button", { name: "展开侧栏" })).toBeNull();
+  const collapseBtn = screen.getByRole("button", { name: "收起侧栏" });
+  expect(collapseBtn).toBeTruthy();
+
+  fireEvent.click(collapseBtn);
+  expect(panel.hidden).toBe(true);
+  expect(screen.getByRole("button", { name: "展开侧栏" })).toBeTruthy();
 });
 it("shows five project conversations after filtering and lets the user reveal and collapse the rest", () => {
   const histories = historySessions(7, "History");
@@ -598,7 +581,8 @@ it("waits for remote readiness and reads history immediately after connection su
   expect(recent.queryByText("暂无历史对话")).toBeNull();
   ready = true;
   view.rerender(<Sidebar state={{ ...props }} />);
-  await recent.findByRole("button", { name: "Task" });
+  const remoteRow = await recent.findByRole("button", { name: "Task" });
+  expect(within(remoteRow).queryByRole("img", { name: "远程对话" })).toBeNull();
   expect(recent.queryByText(/失败/)).toBeNull();
   expect(props.openSession).not.toHaveBeenCalled();
 });
@@ -1258,7 +1242,7 @@ it("places Skills directly below New task as a primary navigation entry", () => 
   ).toBe(false);
 });
 
-it("shows background-running and waiting indicators on conversations and collapsed folders when side chats or background tasks execute", () => {
+it("shows conversation-running dots for side chats and background prompt signals for background tasks on conversations and collapsed folders", () => {
   vi.useFakeTimers();
   const sideRunning: Session = {
     ...session("completed"),
@@ -1269,8 +1253,8 @@ it("shows background-running and waiting indicators on conversations and collaps
   const view = render(<Sidebar state={base} />);
 
   const row = screen.getByRole("button", { name: "Task" });
-  const runningBadge = within(row).getByRole("img", { name: "后台执行中" });
-  expect(runningBadge.classList.contains("ui-signal-terminal")).toBe(true);
+  const runningBadge = within(row).getByRole("img", { name: "执行中" });
+  expect(runningBadge.classList.contains("ui-signal-dots")).toBe(true);
   expect(runningBadge.getAttribute("title")).toBe("侧边聊天执行中");
 
   fireEvent.mouseEnter(row);
@@ -1299,10 +1283,10 @@ it("shows background-running and waiting indicators on conversations and collaps
   const projectButton = screen.getByRole("button", { name: "Project" });
   fireEvent.click(projectButton);
   expect(
-    within(projectButton).getByRole("img", { name: "项目中有后台任务执行中" }),
+    within(projectButton).getByRole("img", { name: "项目中有对话执行中" }),
   ).toBeTruthy();
 
-  // Open session with active subagents/background tasks uses the `>_` background signal, while main `running` keeps `•••`
+  // Open session with active subagents/background tasks uses the `>_` background signal, while main/side conversations keep `•••`
   view.rerender(
     <Sidebar
       state={state([

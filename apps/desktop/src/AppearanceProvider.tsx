@@ -14,6 +14,7 @@ import {
   type Appearance,
   type ThemeKind,
 } from "./appearance";
+import { useAmbientMotion } from "./welcomeSnowStore";
 const AppearanceContext = createContext<{
   settings: Appearance;
   kind: ThemeKind;
@@ -27,6 +28,12 @@ export function AppearanceProvider({ children }: { children: ReactNode }) {
   const [systemDark, setSystemDark] = useState(
     () => window.matchMedia("(prefers-color-scheme: dark)").matches,
   );
+  const ambientMotion = useAmbientMotion();
+  useLayoutEffect(() => {
+    document.documentElement.dataset.ambientMotion = ambientMotion.enabled
+      ? "on"
+      : "off";
+  }, [ambientMotion.enabled]);
   useEffect(() => {
     const query = window.matchMedia("(prefers-color-scheme: dark)");
     const change = () => setSystemDark(query.matches);

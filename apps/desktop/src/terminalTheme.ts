@@ -1,68 +1,77 @@
 import type { ITheme } from "@xterm/xterm";
 import { contrastRatio } from "./appearance";
+
+const FALLBACK_DARK_ANSI = [
+  "#8d94a2",
+  "#f87171",
+  "#4ade80",
+  "#fbbf24",
+  "#6ea1f7",
+  "#c792ea",
+  "#5eead4",
+  "#d6dae2",
+  "#a3aab8",
+  "#fca5a5",
+  "#86efac",
+  "#fde047",
+  "#93c5fd",
+  "#e0b8ff",
+  "#99f6e4",
+  "#f3f4f6",
+] as const;
+
+const FALLBACK_LIGHT_ANSI = [
+  "#1e293b",
+  "#c81e1e",
+  "#15803d",
+  "#92400e",
+  "#1d4ed8",
+  "#7e22ce",
+  "#0f766e",
+  "#475569",
+  "#4b5563",
+  "#dc2626",
+  "#16a34a",
+  "#b45309",
+  "#2563eb",
+  "#9333ea",
+  "#0d9488",
+  "#64748b",
+] as const;
+
+const ANSI_NAMES = [
+  "black",
+  "red",
+  "green",
+  "yellow",
+  "blue",
+  "magenta",
+  "cyan",
+  "white",
+  "brightBlack",
+  "brightRed",
+  "brightGreen",
+  "brightYellow",
+  "brightBlue",
+  "brightMagenta",
+  "brightCyan",
+  "brightWhite",
+] as const;
+
 export function terminalTheme(styles: CSSStyleDeclaration): ITheme {
   const token = (name: string) => styles.getPropertyValue(name).trim();
   const background = token("--color-canvas");
   const dark =
-    contrastRatio(background || "#111111", "#ffffff") >
-    contrastRatio(background || "#111111", "#111111");
-  const colors = dark
-    ? [
-        "#8c919b",
-        "#ed9595",
-        "#87c99a",
-        "#dfbc79",
-        "#91b3ed",
-        "#c5a2e3",
-        "#7cc8cb",
-        "#d5d8dd",
-        "#a4a9b1",
-        "#ffb0ad",
-        "#a4dfb3",
-        "#f0d096",
-        "#accbff",
-        "#dcbcff",
-        "#9ee0e1",
-        "#f1f2f4",
-      ]
-    : [
-        "#373d48",
-        "#a83236",
-        "#21683c",
-        "#795900",
-        "#285caf",
-        "#75429d",
-        "#176776",
-        "#5d6370",
-        "#535b69",
-        "#b23740",
-        "#28713f",
-        "#826000",
-        "#345fba",
-        "#8550a3",
-        "#1c7180",
-        "#686e78",
-      ];
-  const names = [
-    "black",
-    "red",
-    "green",
-    "yellow",
-    "blue",
-    "magenta",
-    "cyan",
-    "white",
-    "brightBlack",
-    "brightRed",
-    "brightGreen",
-    "brightYellow",
-    "brightBlue",
-    "brightMagenta",
-    "brightCyan",
-    "brightWhite",
-  ];
+    contrastRatio(background || "#121316", "#ffffff") >
+    contrastRatio(background || "#121316", "#121316");
+  const fallback = dark ? FALLBACK_DARK_ANSI : FALLBACK_LIGHT_ANSI;
   return {
-    ...Object.fromEntries(names.map((name, i) => [name, colors[i]])),
+    ...Object.fromEntries(
+      ANSI_NAMES.map((name, i) => [
+        name,
+        token(`--color-ansi-${i}`) || fallback[i],
+      ]),
+    ),
     background,
     foreground: token("--color-text"),
     cursor: token("--color-text"),

@@ -196,7 +196,7 @@ it("resolves adaptive ambient styles across light/dark polarity and time-of-day 
   expect(resolveAdaptiveEffect("dark", 11)).toBe("rime-snow");
 });
 
-it("syncs the master ambient motion switch and style dropdown without losing chosen style on quick-hide", () => {
+it("syncs the master ambient motion switch and style dropdown without losing chosen style on quick-hide", async () => {
   expect(readAmbientMotion()).toEqual({ enabled: true, style: "auto" });
   expect(WELCOME_EFFECT_STYLE_OPTIONS).toHaveLength(7);
 
@@ -304,11 +304,166 @@ it("syncs the master ambient motion switch and style dropdown without losing cho
   expect(screen.queryByRole("button", { name: "隐藏动效" })).toBeNull();
   expect(spotlight.getAttribute("data-active")).toBe("false");
   expect(stage.getAttribute("data-active")).toBe("false");
+  // While following at the bottom (!away), WorkingStatus owns the sole heartbeat
+  await act(async () => {
+    await new Promise<void>((resolve) =>
+      requestAnimationFrame(() => requestAnimationFrame(() => resolve())),
+    );
+  });
+  expect(runningStream.getAttribute("data-active")).toBe("false");
+
+  // Scrolling upward away from the live tail enables the subtle top-edge stream
+  const scroller = view.container.querySelector(
+    ".conversation-scroll",
+  ) as HTMLDivElement;
+  Object.defineProperty(scroller, "scrollHeight", {
+    configurable: true,
+    value: 1200,
+  });
+  Object.defineProperty(scroller, "clientHeight", {
+    configurable: true,
+    value: 400,
+  });
+  Object.defineProperty(scroller, "scrollTop", {
+    configurable: true,
+    value: 100,
+  });
+  fireEvent.scroll(scroller);
   expect(runningStream.getAttribute("data-active")).toBe("true");
 
-  // Turning off master switch disables the running stream and focus ambient completely
+  // Turning off master switch disables the running stream, focus ambient, and root status motion globally
   fireEvent.click(masterSwitch);
   expect(conversationEl.getAttribute("data-ambient-motion")).toBe("off");
+  expect(document.documentElement.getAttribute("data-ambient-motion")).toBe(
+    "off",
+  );
+  expect(runningStream.getAttribute("data-active")).toBe("false");
+});
+
+it("tracks WorkingStatus viewport visibility on 50px upward scrolls and short-conversation turn jumps without dual or missing signals", async () => {
+  const base = conversationProps();
+  const twoTurnEvents: Event[] = [
+    {
+      seq: 1,
+      at: 1,
+      session_id: "s-vis",
+      event: { kind: "user", text: "第一轮提问", request_id: "r1" },
+    },
+    {
+      seq: 2,
+      at: 2,
+      session_id: "s-vis",
+      event: { kind: "text", text: "第一轮回答" },
+    },
+    {
+      seq: 3,
+      at: 3,
+      session_id: "s-vis",
+      event: { kind: "user", text: "第二轮提问", request_id: "r2" },
+    },
+  ];
+  const runningSession = makeSession({
+    id: "s-vis",
+    title: "可见性联动",
+    status: "running",
+  });
+  const view = renderWithStatus(
+    <AppearanceProvider>
+      <Conversation {...base} session={runningSession} events={twoTurnEvents} />
+    </AppearanceProvider>,
+  );
+  await act(async () => {
+    await new Promise<void>((resolve) =>
+      requestAnimationFrame(() => requestAnimationFrame(() => resolve())),
+    );
+  });
+
+  const scroller = view.container.querySelector(
+    ".conversation-scroll",
+  ) as HTMLDivElement;
+  scroller.scrollTo = vi.fn();
+  const runningStream = view.container.querySelector(
+    ".composer-running-stream",
+  )!;
+  const workingDots = view.container.querySelector(
+    ".working .working-dots",
+  ) as HTMLElement;
+
+  // 1. Short 2-turn conversation without overflow: clicking the last turn mark in TurnNavigator
+  // must NOT light up composer-running-stream while WorkingStatus dots remain visible.
+  Object.defineProperty(scroller, "scrollHeight", {
+    configurable: true,
+    value: 320,
+  });
+  Object.defineProperty(scroller, "clientHeight", {
+    configurable: true,
+    value: 600,
+  });
+  Object.defineProperty(scroller, "scrollTop", {
+    configurable: true,
+    writable: true,
+    value: 0,
+  });
+  scroller.getBoundingClientRect = () =>
+    ({
+      top: 0,
+      bottom: 600,
+      left: 0,
+      right: 800,
+      width: 800,
+      height: 600,
+      x: 0,
+      y: 0,
+      toJSON: () => ({}),
+    }) as DOMRect;
+  let dotsTop = 280;
+  let dotsBottom = 296;
+  workingDots.getBoundingClientRect = () =>
+    ({
+      top: dotsTop,
+      bottom: dotsBottom,
+      left: 20,
+      right: 37,
+      width: 17,
+      height: 16,
+      x: 20,
+      y: dotsTop,
+      toJSON: () => ({}),
+    }) as DOMRect;
+
+  const turnNav = view.container.querySelector(".turn-navigator-list");
+  const navButtons = turnNav?.querySelectorAll("button");
+  expect(navButtons?.length).toBe(2);
+  fireEvent.click(navButtons![1]);
+  await act(async () => {
+    await new Promise<void>((resolve) =>
+      requestAnimationFrame(() => resolve()),
+    );
+  });
+  expect(runningStream.getAttribute("data-active")).toBe("false");
+  expect(screen.queryByRole("button", { name: "回到最新" })).toBeNull();
+
+  // 2. Long conversation scrolled up by 50px (less than FOLLOW_THRESHOLD = 90) so WorkingStatus
+  // dots move just below scroller's bottom edge -> composer-running-stream lights up immediately.
+  Object.defineProperty(scroller, "scrollHeight", {
+    configurable: true,
+    value: 1600,
+  });
+  Object.defineProperty(scroller, "scrollTop", {
+    configurable: true,
+    writable: true,
+    value: 950,
+  });
+  dotsTop = 626;
+  dotsBottom = 642;
+  fireEvent.scroll(scroller);
+  expect(runningStream.getAttribute("data-active")).toBe("true");
+
+  // Scrolling back down so WorkingStatus dots re-enter viewport turns composer-running-stream off.
+  scroller.scrollTop = 1000;
+  dotsTop = 576;
+  dotsBottom = 592;
+  fireEvent.scroll(scroller);
   expect(runningStream.getAttribute("data-active")).toBe("false");
 });
 

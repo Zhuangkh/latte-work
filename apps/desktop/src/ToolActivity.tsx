@@ -65,7 +65,13 @@ function numField(
   return typeof input[key] === "number" ? input[key] : undefined;
 }
 
-function ToolIcon({ tool }: { tool: ToolActivity }) {
+function ToolIcon({
+  tool,
+  animated = true,
+}: {
+  tool: ToolActivity;
+  animated?: boolean;
+}) {
   if (["waiting", "denied", "expired"].includes(tool.status))
     return (
       <CirclePause size={14} className="activity-icon activity-icon--warning" />
@@ -75,7 +81,13 @@ function ToolIcon({ tool }: { tool: ToolActivity }) {
       <CircleAlert size={14} className="activity-icon activity-icon--danger" />
     );
   if (tool.status === "pending")
-    return <TerminalPromptIcon size={14} animated className="activity-icon" />;
+    return (
+      <TerminalPromptIcon
+        size={14}
+        animated={animated}
+        className="activity-icon"
+      />
+    );
   const kind = tool.name.toLowerCase();
   if (
     kind === "bash" ||
@@ -101,7 +113,7 @@ function GroupIcon({
   pending: boolean;
 }) {
   if (pending)
-    return <TerminalPromptIcon size={14} animated className="activity-icon" />;
+    return <TerminalPromptIcon size={14} className="activity-icon" />;
   const succeeded = tools.filter((t) => t.status === "completed");
   const basis = succeeded.length > 0 ? succeeded : tools;
   const kinds = new Set(basis.map((t) => t.name.toLowerCase()));
@@ -875,18 +887,25 @@ export function ToolRow({
   loadContext,
   projectPath,
   onOpenSubagents,
+  nested = false,
 }: {
   tool: ToolActivity;
   loadContext?: ToolLoadContext;
   projectPath?: string;
   onOpenSubagents?: () => void;
+  nested?: boolean;
 }) {
+  const [open, setOpen] = useState(false);
   const label = toolLabel(tool).replace(/\s+/g, " ");
   const parts = toolDisplayParts(tool, true);
   return (
-    <details className="activity-row" data-status={tool.status}>
+    <details
+      className="activity-row"
+      data-status={tool.status}
+      onToggle={(event) => setOpen(event.currentTarget.open)}
+    >
       <summary title={label}>
-        <ToolIcon tool={tool} />
+        <ToolIcon tool={tool} animated={nested || open} />
         <span className="activity-label">
           {parts.verb && <span className="activity-verb">{parts.verb}</span>}
           {parts.target && (
@@ -996,6 +1015,7 @@ export function ToolGroup({
             loadContext={loadContext}
             projectPath={projectPath}
             onOpenSubagents={onOpenSubagents}
+            nested
           />
         ))}
       </div>

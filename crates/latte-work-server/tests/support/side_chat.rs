@@ -2890,3 +2890,86 @@ async fn side_chat_supports_model_and_slash_skills_while_rejecting_control_comma
         EventKind::State { message: Some(msg), .. } if msg.contains("侧边聊天不支持原生控制命令 /compact")
     )));
 }
+
+#[tokio::test]
+async fn claude_side_chat_disables_cron_on_fork_and_resume_while_main_keeps_cron_enabled() {
+    let directory = tempfile::Builder::new()
+        .prefix("lw-")
+        .tempdir_in("/tmp")
+        .unwrap();
+    fixture_bridge::prepare(
+        directory.path(),
+        &[],
+        Path::new(env!("CARGO_BIN_EXE_latte-continue-server")),
+    );
+    let process =
+        Host::spawn_with_removed_environment(directory.path(), &[], &["CLAUDE_CODE_DISABLE_CRON"]);
+    let host = Host { directory, process };
+    host.wait_ready().await;
+    let root = tempfile::tempdir().unwrap();
+    let mut client = host.client().await;
+    let project = terminal_project(&mut client, root.path()).await;
+
+    let parent = create_session(&mut client, project, "claude").await;
+    assert!(matches!(
+        send(&mut client, &parent.id, "main-cron", "cron-status").await,
+        Response::Accepted { duplicate: false }
+    ));
+    let main_events = wait(&mut client, &parent.id, Status::Completed).await;
+    assert!(main_events.iter().any(|e| matches!(
+        &e.event,
+        EventKind::Text { text } if text.contains("cron:unset:unset")
+    )));
+
+    // Turn 1 (`--fork-session`, default read-only side chat): cron disabled in env and settings.
+    let side = open_side(&mut client, &parent).await;
+    assert!(matches!(
+        send(&mut client, &side.id, "side-cron-fork", "cron-status").await,
+        Response::Accepted { duplicate: false }
+    ));
+    let fork_events = wait(&mut client, &side.id, Status::Completed).await;
+    assert!(fork_events.iter().any(|e| matches!(
+        &e.event,
+        EventKind::Text { text } if text.contains("cron:1:1")
+    )));
+    let turn1_end = fork_events.last().expect("turn 1 events").seq;
+
+    // Close and resume Turn 2 with `permission_mode: inherit`: cron must remain disabled.
+    assert!(matches!(
+        ask(
+            &mut client,
+            Request::CloseAgentSession {
+                session_id: side.id.clone(),
+                only_if_idle: Some(true),
+            }
+        )
+        .await,
+        Response::Ok
+    ));
+    assert!(matches!(
+        ask(
+            &mut client,
+            Request::Send {
+                session_id: side.id.clone(),
+                request_id: "side-cron-resume".into(),
+                text: "cron-status".into(),
+                model: None,
+                effort: None,
+                permission_mode: Some("inherit".into()),
+                provider: Some(TurnProvider::Cli),
+            }
+        )
+        .await,
+        Response::Accepted { duplicate: false }
+    ));
+    let resume_events = wait(&mut client, &side.id, Status::Completed).await;
+    assert!(
+        resume_events
+            .iter()
+            .filter(|e| e.seq > turn1_end)
+            .any(|e| matches!(
+                &e.event,
+                EventKind::Text { text } if text.contains("cron:1:1")
+            ))
+    );
+}

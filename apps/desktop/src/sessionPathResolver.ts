@@ -1,6 +1,11 @@
 import { userMessageContent } from "./annotations";
 import type { InlineReference } from "./inlineReferences";
 import type { Event, JsonValue } from "./protocol";
+import {
+  isTerminalTurnStatus,
+  sessionTurnChanges,
+  startsAutonomousTurn,
+} from "./transcript";
 
 export type PathReference = Extract<
   InlineReference,
@@ -952,17 +957,32 @@ export function buildSessionPathIndex(
   const toolOutcomes = new Map<string, { isError: boolean; seq: number }>();
   const toolOutputs = new Map<string, { content: JsonValue; seq: number }>();
   const deniedApprovals = new Map<string, number>();
+  const allTurnChanges = sessionTurnChanges(events);
   const relevantEvents: Event[] = [];
   const turnMaxSeqs: number[] = [];
 
+  let pass1Settled = false;
   for (const entry of events) {
     const ev = entry.event;
-    if (ev.kind === "user" || turnMaxSeqs.length === 0) {
+    const startsTurn =
+      ev.kind === "user" ||
+      turnMaxSeqs.length === 0 ||
+      startsAutonomousTurn(ev, pass1Settled);
+    if (startsTurn) {
       turnMaxSeqs.push(entry.seq);
-    } else if (entry.seq > turnMaxSeqs[turnMaxSeqs.length - 1]) {
-      turnMaxSeqs[turnMaxSeqs.length - 1] = entry.seq;
+      pass1Settled = ev.kind === "state" && isTerminalTurnStatus(ev.status);
+    } else {
+      if (entry.seq > turnMaxSeqs[turnMaxSeqs.length - 1]) {
+        turnMaxSeqs[turnMaxSeqs.length - 1] = entry.seq;
+      }
+      if (ev.kind === "state" && isTerminalTurnStatus(ev.status)) {
+        pass1Settled = true;
+      }
     }
-    if (isPathRelevantEvent(ev)) {
+    if (
+      isPathRelevantEvent(ev) ||
+      (ev.kind === "state" && (isTerminalTurnStatus(ev.status) || startsTurn))
+    ) {
       relevantEvents.push(entry);
     }
     if (ev.kind === "tool_result") {
@@ -1238,10 +1258,15 @@ export function buildSessionPathIndex(
     }
   };
 
+  let pass2Settled = false;
   for (const entry of events) {
     seqSet.add(entry.seq);
     const ev = entry.event;
-    if (ev.kind === "user" || !currentTurn) {
+    if (
+      ev.kind === "user" ||
+      !currentTurn ||
+      startsAutonomousTurn(ev, pass2Settled)
+    ) {
       const key = `${entry.session_id}:${entry.seq}`;
       currentTurn = {
         key,
@@ -1260,9 +1285,13 @@ export function buildSessionPathIndex(
       };
       turns.set(key, currentTurn);
       turnOrder.push(key);
+      pass2Settled = ev.kind === "state" && isTerminalTurnStatus(ev.status);
     } else {
       if (entry.at > currentTurn.endedAt) currentTurn.endedAt = entry.at;
       if (entry.seq > currentTurn.lastSeq) currentTurn.lastSeq = entry.seq;
+      if (ev.kind === "state" && isTerminalTurnStatus(ev.status)) {
+        pass2Settled = true;
+      }
     }
 
     const currentTurnMaxSeq =
@@ -1314,7 +1343,23 @@ export function buildSessionPathIndex(
       if (ev.tool_use_id && seenToolIds.has(ev.tool_use_id)) continue;
       processToolLike(currentTurn, ev.tool, ev.input, undefined);
     } else if (ev.kind === "turn_changes") {
-      for (const change of ev.changes.summary.entries) {
+      // Cross-turn status updates (e.g. `UndoTurnChanges` appending `unknown`
+      // then `reverted` after a later autonomous report) belong to the
+      // originating `request_id` turn and must not attribute the earlier turn's
+      // paths to the later turn, even on a paginated tail page whose `firstSeq`
+      // is the `unknown` transition.
+      const record = allTurnChanges.get(ev.changes.request_id);
+      if (!record || record.firstSeq !== entry.seq) continue;
+      if (
+        pass2Settled ||
+        ev.changes.undo === "reverted" ||
+        (ev.changes.undo === "unknown" &&
+          (!ev.changes.interrupted ||
+            record.latest.changes.undo === "reverted"))
+      ) {
+        continue;
+      }
+      for (const change of record.latest.changes.summary.entries) {
         if (change.status === "D" || change.status === "deleted") continue;
         const item = resolveItemAgainst(
           { kind: "project", dir: "" },
@@ -1352,14 +1397,30 @@ function isPathRelevantEvent(event: Event["event"]): boolean {
   );
 }
 
+function lastTurnSettled(events: readonly Event[]): boolean {
+  let settled = false;
+  let hasTurn = false;
+  for (const entry of events) {
+    const ev = entry.event;
+    if (ev.kind === "user" || !hasTurn || startsAutonomousTurn(ev, settled)) {
+      hasTurn = true;
+      settled = ev.kind === "state" && isTerminalTurnStatus(ev.status);
+    } else if (ev.kind === "state" && isTerminalTurnStatus(ev.status)) {
+      settled = true;
+    }
+  }
+  return settled;
+}
+
 /**
  * Incremental reader that reuses the same `SessionPathIndex` reference across
- * streaming `text`, `progress`, `usage`, and `state` updates when no path or
- * tool events changed.
+ * streaming `text`, `progress`, `usage`, and `state` updates when no path,
+ * tool, or autonomous-turn boundary events changed.
  */
 export function createSessionPathIndexReader() {
   let prevEvents: readonly Event[] = [];
   let prevRoot: string | undefined;
+  let prevSettled = false;
   let cached: SessionPathIndex | null = null;
 
   return (events: readonly Event[], projectRoot?: string): SessionPathIndex => {
@@ -1378,19 +1439,25 @@ export function createSessionPathIndexReader() {
       }
       if (prefixMatches) {
         let hasRelevantDelta = false;
+        let settled = prevSettled;
         // The very first event establishes the initial turn key even if it is text.
         if (prevEvents.length === 0 && events.length > 0) {
           hasRelevantDelta = true;
         } else {
           for (let i = prevEvents.length; i < events.length; i++) {
-            if (isPathRelevantEvent(events[i].event)) {
+            const ev = events[i].event;
+            if (isPathRelevantEvent(ev) || startsAutonomousTurn(ev, settled)) {
               hasRelevantDelta = true;
               break;
+            }
+            if (ev.kind === "state" && isTerminalTurnStatus(ev.status)) {
+              settled = true;
             }
           }
         }
         if (!hasRelevantDelta) {
           prevEvents = events;
+          prevSettled = settled;
           return cached;
         }
       }
@@ -1399,6 +1466,7 @@ export function createSessionPathIndexReader() {
     cached = buildSessionPathIndex(events, normalizedRoot);
     prevEvents = events;
     prevRoot = normalizedRoot;
+    prevSettled = lastTurnSettled(events);
     return cached;
   };
 }

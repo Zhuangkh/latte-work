@@ -67,14 +67,14 @@ export function readMermaidPalette(): MermaidPalette {
   if (typeof document === "undefined") {
     return {
       dark: true,
-      canvas: "#121212",
-      surface: "#181818",
-      card: "#181818",
-      text: "#F2F2F2",
-      textSecondary: "#B5B5B5",
-      border: "#272727",
-      borderStrong: "#303030",
-      primary: "#7CA6F2",
+      canvas: "#121316",
+      surface: "#181A1E",
+      card: "#18191D",
+      text: "#F3F4F6",
+      textSecondary: "#C9CBD2",
+      border: "#282B33",
+      borderStrong: "#343843",
+      primary: "#6EA1F7",
       fontFamily: "sans-serif",
     };
   }
@@ -83,22 +83,22 @@ export function readMermaidPalette(): MermaidPalette {
   const style = getComputedStyle(root);
   return {
     dark,
-    canvas: cssVar(style, "--color-canvas", dark ? "#121212" : "#FFFFFF"),
-    surface: cssVar(style, "--color-surface", dark ? "#181818" : "#F7F7F7"),
-    card: cssVar(style, "--color-card", dark ? "#181818" : "#FFFFFF"),
-    text: cssVar(style, "--color-text", dark ? "#F2F2F2" : "#0F0F0F"),
+    canvas: cssVar(style, "--color-canvas", dark ? "#121316" : "#FFFFFF"),
+    surface: cssVar(style, "--color-surface", dark ? "#181A1E" : "#F4F5F8"),
+    card: cssVar(style, "--color-card", dark ? "#18191D" : "#FFFFFF"),
+    text: cssVar(style, "--color-text", dark ? "#F3F4F6" : "#15171A"),
     textSecondary: cssVar(
       style,
       "--color-text-secondary",
-      dark ? "#B5B5B5" : "#4A4A4A",
+      dark ? "#C9CBD2" : "#3D4148",
     ),
-    border: cssVar(style, "--color-border", dark ? "#272727" : "#E5E5E5"),
+    border: cssVar(style, "--color-border", dark ? "#282B33" : "#DFE2EA"),
     borderStrong: cssVar(
       style,
       "--color-border-strong",
-      dark ? "#383838" : "#CFCFCF",
+      dark ? "#343843" : "#CCCED8",
     ),
-    primary: cssVar(style, "--color-primary", dark ? "#7CA6F2" : "#2B5CD9"),
+    primary: cssVar(style, "--color-primary", dark ? "#6EA1F7" : "#2563EB"),
     fontFamily:
       style.getPropertyValue("--font-ui").trim() ||
       '-apple-system, BlinkMacSystemFont, "PingFang SC", sans-serif',

@@ -2,9 +2,9 @@
   "version": 1,
   "mode": "system",
   "light": {
-    "accent": "#2B5CD9",
-    "background": "#F8F7F4",
-    "foreground": "#181816",
+    "accent": "#2563EB",
+    "background": "#FFFFFF",
+    "foreground": "#15171A",
     "contrast": 50,
     "translucentSidebar": false,
     "uiFont": "system",
@@ -15,9 +15,9 @@
     "codeWeight": "400"
   },
   "dark": {
-    "accent": "#7CA6F2",
-    "background": "#161514",
-    "foreground": "#F2F0EC",
+    "accent": "#6EA1F7",
+    "background": "#121316",
+    "foreground": "#F3F4F6",
     "contrast": 50,
     "translucentSidebar": false,
     "uiFont": "system",

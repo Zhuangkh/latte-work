@@ -11,6 +11,7 @@ import { renderWithStatus as render } from "./test/renderWithStatus";
 import {
   BROWSER_IDLE_TTL_MS,
   BrowserPane,
+  EXTERNAL_APP_PROMPT_TTL_MS,
   MAX_RETAINED_BROWSERS,
 } from "./BrowserPane";
 import { SiteIcon } from "./SiteIcon";
@@ -670,4 +671,557 @@ it("hibernates a hidden surface after BROWSER_IDLE_TTL_MS and restores it on re-
     cleanup();
     vi.useRealTimers();
   }
+});
+
+it("prompts for external app deep links every time, preserves the page, and launches via single-use token", async () => {
+  const ssoUrl = "https://passport.feishu.cn/accounts/page/login";
+  render(<BrowserPane {...props} tab={{ ...props.tab, url: ssoUrl }} />);
+  await waitFor(() =>
+    expect(mocks.invoke).toHaveBeenCalledWith(
+      "browser_create",
+      expect.anything(),
+    ),
+  );
+  const id = mocks.invoke.mock.calls.find(
+    ([cmd]) => cmd === "browser_create",
+  )![1].id as string;
+
+  await act(async () =>
+    mocks.events.get("browser-external-app")?.({
+      payload: {
+        id,
+        token: "11111111-1111-4111-8111-111111111111",
+        url: "lark://passport/sso?ticket=abc",
+        scheme: "lark",
+        appName: "飞书",
+        site: "passport.feishu.cn",
+        scope: "https://passport.feishu.cn",
+      },
+    }),
+  );
+
+  expect(
+    await screen.findByRole("dialog", { name: "打开“飞书”？" }),
+  ).toBeTruthy();
+  expect(
+    screen.getByText("passport.feishu.cn 请求打开外部应用“飞书”。"),
+  ).toBeTruthy();
+  expect(screen.getByText("lark://passport/sso?ticket=abc")).toBeTruthy();
+
+  // Native child WebView is hidden behind the preview while the confirmation modal is open.
+  await waitFor(() =>
+    expect(mocks.invoke).toHaveBeenCalledWith(
+      "browser_sync",
+      expect.objectContaining({ id, bounds: null }),
+    ),
+  );
+
+  await act(async () =>
+    fireEvent.click(screen.getByRole("button", { name: "打开“飞书”" })),
+  );
+  expect(mocks.invoke).toHaveBeenCalledWith("browser_open_external_app", {
+    id,
+    token: "11111111-1111-4111-8111-111111111111",
+  });
+  await waitFor(() =>
+    expect(screen.queryByRole("dialog", { name: "打开“飞书”？" })).toBeNull(),
+  );
+  await waitFor(() =>
+    expect(mocks.invoke).toHaveBeenLastCalledWith(
+      "browser_sync",
+      expect.objectContaining({
+        id,
+        bounds: expect.objectContaining({ width: 320 }),
+      }),
+    ),
+  );
+
+  // Subsequent clicks prompt again and can be cancelled cleanly.
+  await act(async () =>
+    mocks.events.get("browser-external-app")?.({
+      payload: {
+        id,
+        token: "33333333-3333-4333-8333-333333333333",
+        url: "lark://passport/sso?ticket=retry",
+        scheme: "lark",
+        appName: "飞书",
+        site: "passport.feishu.cn",
+      },
+    }),
+  );
+  expect(
+    await screen.findByRole("dialog", { name: "打开“飞书”？" }),
+  ).toBeTruthy();
+  fireEvent.click(screen.getByRole("button", { name: "取消" }));
+  expect(mocks.invoke).toHaveBeenCalledWith("browser_dismiss_external_app", {
+    id,
+    token: "33333333-3333-4333-8333-333333333333",
+  });
+  await waitFor(() =>
+    expect(screen.queryByRole("dialog", { name: "打开“飞书”？" })).toBeNull(),
+  );
+});
+
+it("hides the entire native page in side-by-side split layout even when the centered dialog does not overlap the browser column", async () => {
+  vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(
+    function (this: HTMLElement) {
+      if (this.classList.contains("browser-surface")) {
+        return {
+          x: 780,
+          y: 88,
+          width: 500,
+          height: 600,
+          left: 780,
+          top: 88,
+          right: 1280,
+          bottom: 688,
+          toJSON() {},
+        };
+      }
+      if (this.getAttribute("role") === "dialog") {
+        // Centered 380px modal in a 1280px split window (x = 450..830 or 260..640): zero overlap with right pane.
+        return {
+          x: 260,
+          y: 220,
+          width: 380,
+          height: 220,
+          left: 260,
+          top: 220,
+          right: 640,
+          bottom: 440,
+          toJSON() {},
+        };
+      }
+      return {
+        x: 0,
+        y: 0,
+        width: 0,
+        height: 0,
+        left: 0,
+        top: 0,
+        right: 0,
+        bottom: 0,
+        toJSON() {},
+      };
+    },
+  );
+
+  render(<BrowserPane {...props} />);
+  await waitFor(() =>
+    expect(mocks.invoke).toHaveBeenCalledWith(
+      "browser_sync",
+      expect.objectContaining({
+        bounds: expect.objectContaining({ x: 780, width: 500 }),
+      }),
+    ),
+  );
+  const id = mocks.invoke.mock.calls.find(
+    ([cmd]) => cmd === "browser_create",
+  )![1].id as string;
+
+  await act(async () =>
+    mocks.events.get("browser-external-app")?.({
+      payload: {
+        id,
+        token: "66666666-6666-4666-8666-666666666666",
+        url: "lark://passport/sso?ticket=split",
+        scheme: "lark",
+        appName: "飞书",
+        site: "example.com",
+      },
+    }),
+  );
+  expect(
+    await screen.findByRole("dialog", { name: "打开“飞书”？" }),
+  ).toBeTruthy();
+  await waitFor(() =>
+    expect(mocks.invoke).toHaveBeenLastCalledWith("browser_sync", {
+      id,
+      bounds: null,
+    }),
+  );
+  expect(
+    document.querySelector(".browser-page-preview")?.getAttribute("src"),
+  ).toBe("blob:page-preview");
+
+  fireEvent.click(screen.getByRole("button", { name: "取消" }));
+  await waitFor(() =>
+    expect(mocks.invoke).toHaveBeenLastCalledWith(
+      "browser_sync",
+      expect.objectContaining({
+        id,
+        bounds: expect.objectContaining({ x: 780, width: 500 }),
+      }),
+    ),
+  );
+});
+
+it("closes expired external-app prompts and adopts fresh retry grants after grant expiry", async () => {
+  vi.useFakeTimers();
+  try {
+    render(<BrowserPane {...props} />);
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(20);
+    });
+    const id = mocks.invoke.mock.calls.find(
+      ([cmd]) => cmd === "browser_create",
+    )![1].id as string;
+
+    // 1. If a newer grant arrives after backend expiry before the UI timer fires,
+    // replace the stale dialog instead of dismissing the fresh retry token.
+    await act(async () =>
+      mocks.events.get("browser-external-app")?.({
+        payload: {
+          id,
+          token: "77777777-7777-4777-8777-777777777777",
+          url: "lark://passport/sso?ticket=expired",
+          scheme: "lark",
+          appName: "飞书",
+          site: "example.com",
+        },
+      }),
+    );
+    expect(screen.getByRole("dialog", { name: "打开“飞书”？" })).toBeTruthy();
+
+    await act(async () =>
+      mocks.events.get("browser-external-app")?.({
+        payload: {
+          id,
+          token: "88888888-8888-4888-8888-888888888888",
+          url: "lark://passport/sso?ticket=fresh-retry",
+          scheme: "lark",
+          appName: "飞书",
+          site: "example.com",
+        },
+      }),
+    );
+    expect(mocks.invoke).toHaveBeenCalledWith("browser_dismiss_external_app", {
+      id,
+      token: "77777777-7777-4777-8777-777777777777",
+    });
+    expect(mocks.invoke).not.toHaveBeenCalledWith(
+      "browser_dismiss_external_app",
+      {
+        id,
+        token: "88888888-8888-4888-8888-888888888888",
+      },
+    );
+    expect(
+      screen.getByText("lark://passport/sso?ticket=fresh-retry"),
+    ).toBeTruthy();
+
+    // 2. Advancing past EXTERNAL_APP_PROMPT_TTL_MS automatically closes the expired dialog.
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(EXTERNAL_APP_PROMPT_TTL_MS + 50);
+    });
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(mocks.invoke).toHaveBeenCalledWith("browser_dismiss_external_app", {
+      id,
+      token: "88888888-8888-4888-8888-888888888888",
+    });
+
+    // 3. A subsequent retry opens and launches cleanly.
+    await act(async () =>
+      mocks.events.get("browser-external-app")?.({
+        payload: {
+          id,
+          token: "99999999-9999-4999-8999-999999999999",
+          url: "lark://passport/sso?ticket=after-ttl",
+          scheme: "lark",
+          appName: "飞书",
+          site: "example.com",
+        },
+      }),
+    );
+    await act(async () =>
+      fireEvent.click(screen.getByRole("button", { name: "打开“飞书”" })),
+    );
+    expect(mocks.invoke).toHaveBeenCalledWith("browser_open_external_app", {
+      id,
+      token: "99999999-9999-4999-8999-999999999999",
+    });
+  } finally {
+    cleanup();
+    vi.useRealTimers();
+  }
+});
+
+it("closes an open external-app confirmation dialog when the page navigates to about:blank", async () => {
+  render(<BrowserPane {...props} />);
+  await waitFor(() =>
+    expect(mocks.invoke).toHaveBeenCalledWith(
+      "browser_create",
+      expect.anything(),
+    ),
+  );
+  const id = mocks.invoke.mock.calls.find(
+    ([cmd]) => cmd === "browser_create",
+  )![1].id as string;
+
+  await act(async () =>
+    mocks.events.get("browser-external-app")?.({
+      payload: {
+        id,
+        token: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+        url: "lark://passport/sso?ticket=blank-test",
+        scheme: "lark",
+        appName: "飞书",
+        site: "example.com",
+      },
+    }),
+  );
+  expect(
+    await screen.findByRole("dialog", { name: "打开“飞书”？" }),
+  ).toBeTruthy();
+
+  await act(async () =>
+    mocks.events.get("browser-location")?.({
+      payload: { id, url: "about:blank", record: true },
+    }),
+  );
+  await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+  expect(mocks.invoke).toHaveBeenCalledWith("browser_dismiss_external_app", {
+    id,
+    token: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+  });
+});
+
+it("auto-dismisses background external-app prompts when inactive and keeps modal visible on preview failure", async () => {
+  mocks.preview.mockRejectedValue(new Error("网页画面暂不可用"));
+  const view = render(<BrowserPane {...props} active />);
+  await waitFor(() =>
+    expect(mocks.invoke).toHaveBeenCalledWith(
+      "browser_create",
+      expect.anything(),
+    ),
+  );
+  const id = mocks.invoke.mock.calls.find(
+    ([cmd]) => cmd === "browser_create",
+  )![1].id as string;
+
+  await act(async () =>
+    mocks.events.get("browser-external-app")?.({
+      payload: {
+        id,
+        token: "44444444-4444-4444-8444-444444444444",
+        url: "lark://applink.feishu.cn/client/op/open",
+        scheme: "lark",
+        appName: null,
+        site: null,
+      },
+    }),
+  );
+  expect(
+    await screen.findByRole("dialog", { name: "打开外部应用？" }),
+  ).toBeTruthy();
+  // Even when preview capture fails, the child WebView is hidden so the modal stays clickable.
+  await waitFor(() =>
+    expect(mocks.invoke).toHaveBeenCalledWith("browser_sync", {
+      id,
+      bounds: null,
+    }),
+  );
+
+  // Switching away from the tab dismisses the pending prompt and unlocks its grant.
+  view.rerender(<BrowserPane {...props} active={false} />);
+  expect(mocks.invoke).toHaveBeenCalledWith("browser_dismiss_external_app", {
+    id,
+    token: "44444444-4444-4444-8444-444444444444",
+  });
+
+  // Hidden tabs never pop modal prompts over unrelated active tabs.
+  await act(async () =>
+    mocks.events.get("browser-external-app")?.({
+      payload: {
+        id,
+        token: "55555555-5555-4555-8555-555555555555",
+        url: "lark://applink.feishu.cn/client/op/open",
+        scheme: "lark",
+        appName: "飞书",
+        site: "applink.feishu.cn",
+      },
+    }),
+  );
+  expect(mocks.invoke).toHaveBeenCalledWith("browser_dismiss_external_app", {
+    id,
+    token: "55555555-5555-4555-8555-555555555555",
+  });
+  expect(screen.queryByRole("dialog")).toBeNull();
+});
+
+it("remounts confirm controls and resets focus to Cancel when a replacement grant arrives", async () => {
+  render(<BrowserPane {...props} />);
+  await waitFor(() =>
+    expect(mocks.invoke).toHaveBeenCalledWith(
+      "browser_create",
+      expect.anything(),
+    ),
+  );
+  const id = mocks.invoke.mock.calls.find(
+    ([cmd]) => cmd === "browser_create",
+  )![1].id as string;
+
+  await act(async () =>
+    mocks.events.get("browser-external-app")?.({
+      payload: {
+        id,
+        token: "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
+        url: "lark://passport/sso?ticket=first-grant",
+        scheme: "lark",
+        appName: "飞书",
+        site: "passport.feishu.cn",
+        scope: "https://passport.feishu.cn",
+      },
+    }),
+  );
+  const oldConfirmButton = await screen.findByRole("button", {
+    name: "打开“飞书”",
+  });
+  act(() => oldConfirmButton.focus());
+  expect(document.activeElement).toBe(oldConfirmButton);
+
+  // Replacement grant arrives (e.g. after backend TTL expiry or retry): old confirm DOM node
+  // must unmount, keyboard focus must reset to Cancel, and stale clicks on oldConfirmButton must no-op.
+  await act(async () =>
+    mocks.events.get("browser-external-app")?.({
+      payload: {
+        id,
+        token: "cccccccc-cccc-4ccc-8ccc-cccccccccccc",
+        url: "lark://passport/sso?ticket=second-grant",
+        scheme: "lark",
+        appName: "飞书",
+        site: "embed.other.example",
+        scope: "https://embed.other.example",
+      },
+    }),
+  );
+  expect(mocks.invoke).toHaveBeenCalledWith("browser_dismiss_external_app", {
+    id,
+    token: "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
+  });
+  expect(oldConfirmButton.isConnected).toBe(false);
+
+  const newConfirmButton = screen.getByRole("button", { name: "打开“飞书”" });
+  const newCancelButton = screen.getByRole("button", { name: "取消" });
+  expect(newConfirmButton).not.toBe(oldConfirmButton);
+  expect(document.activeElement).toBe(newCancelButton);
+
+  await act(async () => fireEvent.click(oldConfirmButton));
+  expect(mocks.invoke).not.toHaveBeenCalledWith(
+    "browser_open_external_app",
+    expect.anything(),
+  );
+
+  await act(async () => fireEvent.click(newConfirmButton));
+  expect(mocks.invoke).toHaveBeenCalledWith("browser_open_external_app", {
+    id,
+    token: "cccccccc-cccc-4ccc-8ccc-cccccccccccc",
+  });
+});
+
+it("keeps cross-origin iframe prompts open across same-origin top-level updates and closes on top-level navigation", async () => {
+  const hostUrl = "https://console.example.com/workspace";
+  render(<BrowserPane {...props} tab={{ ...props.tab, url: hostUrl }} />);
+  await waitFor(() =>
+    expect(mocks.invoke).toHaveBeenCalledWith(
+      "browser_create",
+      expect.anything(),
+    ),
+  );
+  const id = mocks.invoke.mock.calls.find(
+    ([cmd]) => cmd === "browser_create",
+  )![1].id as string;
+
+  act(() =>
+    mocks.events.get("browser-location")?.({
+      payload: { id, url: hostUrl, title: "Workspace", record: true },
+    }),
+  );
+
+  await act(async () =>
+    mocks.events.get("browser-external-app")?.({
+      payload: {
+        id,
+        token: "dddddddd-dddd-4ddd-8ddd-dddddddddddd",
+        url: "lark://passport/sso?ticket=iframe-sso",
+        scheme: "lark",
+        appName: "飞书",
+        site: "sso.widget.example",
+        scope: "https://sso.widget.example",
+      },
+    }),
+  );
+  expect(
+    await screen.findByText("sso.widget.example 请求打开外部应用“飞书”。"),
+  ).toBeTruthy();
+
+  // Top-level title updates or same-origin SPA polling must not dismiss the iframe's prompt.
+  act(() =>
+    mocks.events.get("browser-location")?.({
+      payload: {
+        id,
+        url: "https://console.example.com/workspace?poll=1",
+        title: "Waiting for SSO",
+        record: false,
+      },
+    }),
+  );
+  expect(screen.getByRole("dialog", { name: "打开“飞书”？" })).toBeTruthy();
+
+  // Navigating the top-level document away—even to the iframe's own origin—closes and dismisses the prompt.
+  await act(async () =>
+    mocks.events.get("browser-location")?.({
+      payload: {
+        id,
+        url: "https://sso.widget.example/landing",
+        record: true,
+      },
+    }),
+  );
+  await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+  expect(mocks.invoke).toHaveBeenCalledWith("browser_dismiss_external_app", {
+    id,
+    token: "dddddddd-dddd-4ddd-8ddd-dddddddddddd",
+  });
+});
+
+it("renders generic attribution when request source is unverified and closes on uncommitted page navigation", async () => {
+  render(<BrowserPane {...props} tab={{ ...props.tab, url: "" }} />);
+  await waitFor(() =>
+    expect(mocks.invoke).toHaveBeenCalledWith(
+      "browser_create",
+      expect.anything(),
+    ),
+  );
+  const id = mocks.invoke.mock.calls.find(
+    ([cmd]) => cmd === "browser_create",
+  )![1].id as string;
+
+  await act(async () =>
+    mocks.events.get("browser-external-app")?.({
+      payload: {
+        id,
+        token: "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee",
+        url: "lark://passport/sso?ticket=unverified",
+        scheme: "lark",
+        appName: "飞书",
+        site: null,
+        scope: "about:blank",
+      },
+    }),
+  );
+  expect(
+    await screen.findByText("此网页 请求打开外部应用“飞书”。"),
+  ).toBeTruthy();
+
+  await act(async () =>
+    mocks.events.get("browser-location")?.({
+      payload: { id, url: "https://other.example/landing", record: true },
+    }),
+  );
+  await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+  expect(mocks.invoke).toHaveBeenCalledWith("browser_dismiss_external_app", {
+    id,
+    token: "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee",
+  });
 });

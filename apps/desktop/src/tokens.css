@@ -12,7 +12,7 @@
     Consolas, "PingFang SC", "Hiragino Sans GB", monospace;
   --weight-ui: 500;
   --weight-content: 400;
-  --weight-content-emphasis: 500;
+  --weight-content-emphasis: 600;
   --weight-code: 400;
   --tracking-mono: -0.01em;
 
@@ -21,13 +21,13 @@
   --text-sm: 12px;
   --text-md: 13px;
   --text-lg: 14px;
-  --text-body: 14px;
+  --text-body: 14.5px;
   --text-subheading: 15px;
   --text-brand: 17px;
   --text-heading: 18px;
   --text-page-title: 20px;
   --leading-ui: 1.48;
-  --leading-content: 1.72;
+  --leading-content: 1.7;
 
   /* Spacing Rhythm */
   --space-1: 4px;
@@ -52,7 +52,7 @@
 
   /* 4-Tier Control Heights & Bar Heights */
   --titlebar-height: 44px;
-  --topbar-height: calc(var(--titlebar-height) - var(--island-inset));
+  --topbar-height: var(--titlebar-height);
   --subbar-height: 38px;
   --control-height-lg: 36px;
   --control-height-md: 32px;
@@ -64,77 +64,99 @@
   --icon-hit-size: var(--control-height-sm);
   --icon-size: 15.5px;
 
-  /* Warm Obsidian / Warm Alabaster + Glacier Slate Blue Defaults (Overridden dynamically by appearance.ts) */
-  --color-shell: #100f0e;
-  --color-canvas: #161514;
-  --color-sidebar: #100f0e;
-  --color-surface: #1d1c1b;
-  --color-card: #1d1c1b;
-  --color-elevated: #22211f;
-  --color-well: #f2f0ec0b;
-  --color-control-bg: #f2f0ec0a;
-  --color-input: #131211;
-  --color-composer: #1f1e1c;
-  --color-text: #f2f0ec;
-  --color-text-secondary: #b6b4af;
-  --color-text-muted: #8a8884;
-  --color-text-faint: #63615d;
-  --color-placeholder: #8a8884;
-  --color-border-subtle: #242321;
-  --color-border: #2c2b29;
-  --color-border-strong: #353431;
-  --color-hover: #f2f0ec0c;
-  --color-row-selected: #f2f0ec14;
-  --color-selected: #f2f0ec1b;
-  --color-focus-background: #f2f0ec20;
-  --color-focus-ring: #494845;
-  --color-primary: #7ca6f2;
-  --color-primary-hover: #8bb0f4;
+  /* Neutral Carbon / Pure Daylight + Glacier Ice Blue Defaults (Overridden dynamically by appearance.ts) */
+  --color-shell: #0c0d0f;
+  --color-canvas: #121316;
+  --color-sidebar: #0d0e10;
+  --color-surface: #181a1e;
+  --color-card: #18191d;
+  --color-elevated: #1e2026;
+  --color-well: #f3f4f60b;
+  --color-control-bg: #0f1013;
+  --color-input: #0e0f12;
+  --color-composer: #191b20;
+  --color-text: #f3f4f6;
+  --color-text-strong: #ffffff;
+  --color-text-secondary: #c9cbd2;
+  --color-text-muted: #9397a1;
+  --color-text-faint: #616570;
+  --color-placeholder: #9397a1;
+  --color-border-subtle: #1e2026;
+  --color-border: #282b33;
+  --color-border-strong: #343843;
+  --color-hover: #f3f4f60c;
+  --color-row-selected: #f3f4f614;
+  --color-selected: #f3f4f61b;
+  --color-focus-background: #f3f4f620;
+  --color-focus-ring: #4e5363;
+  --color-primary: #6ea1f7;
+  --color-primary-hover: #7fadf9;
   --color-on-primary: #121212;
-  --color-brand: #7ca6f2;
-  --color-brand-soft: #7ca6f224;
-  --color-brand-text: #7ca6f2;
-  --color-action: #e7e7e7;
-  --color-action-hover: #f2f2f2;
+  --color-brand: #6ea1f7;
+  --color-brand-soft: #6ea1f724;
+  --color-brand-text: #6ea1f7;
+  --color-action: #e9eaec;
+  --color-action-hover: #ffffff;
   --color-on-action: #141414;
-  --color-btn-bg: #1b1b1b;
-  --color-btn-hover: #212121;
-  --color-btn-elevated: #202020;
-  --color-btn-elevated-hover: #272727;
+  --color-btn-bg: #1c1d21;
+  --color-btn-hover: #222427;
+  --color-btn-elevated: #202125;
+  --color-btn-elevated-hover: #27282b;
   --color-btn-rim: #ffffff12;
-  --color-disabled-bg: #1c1c1c;
-  --color-disabled-text: #878787;
-  --color-stop: #343434;
-  --color-stop-hover: #444444;
-  --color-on-stop: #f2f2f2;
-  --color-code-keyword: #cda4d7;
-  --color-code-string: #c4c998;
-  --color-code-number: #a7c6be;
-  --color-code-type: #dfbc85;
-  --color-success: #55c88a;
-  --color-warning: #e8b658;
-  --color-danger: #f08888;
-  --color-diff-add-bg: #2ea0432e;
-  --color-diff-add-gutter-bg: #2ea04352;
-  --color-diff-add-gutter-fg: #b4f1c2cc;
-  --color-diff-add-sign: #3fb950;
-  --color-diff-del-bg: #f851492b;
-  --color-diff-del-gutter-bg: #f8514952;
-  --color-diff-del-gutter-fg: #ffbebacc;
-  --color-diff-del-sign: #ff7b72;
-  --color-diff-hunk-bg: #388bfd1f;
-  --color-diff-hunk-gutter-bg: #388bfd38;
-  --color-danger-surface: #dc35453d;
-  --color-danger-surface-hover: #dc354557;
-  --color-danger-border: #f0586075;
-  --color-danger-text: #ff9497;
-  --color-unread: #6ea4ff;
+  --color-disabled-bg: #1e1f22;
+  --color-disabled-text: #9397a1;
+  --color-stop: #3b3d40;
+  --color-stop-hover: #4c4d50;
+  --color-on-stop: #f3f4f6;
+  --color-code-keyword: #c792ea;
+  --color-code-string: #a5d6a7;
+  --color-code-number: #7fdbca;
+  --color-code-type: #ffcb6b;
+  --color-code-comment: #9397a1;
+  --color-code-inline-bg: #202228;
+  --color-code-inline-fg: #e6eaf2;
+  --color-code-inline-border: #2d3039;
+  --color-success: #4ade80;
+  --color-warning: #fbbf24;
+  --color-danger: #f87171;
+  --color-diff-code-fg: #f3f4f6;
+  --color-diff-add-bg: #00903722;
+  --color-diff-add-gutter-bg: #00903738;
+  --color-diff-add-gutter-fg: #4ade80;
+  --color-diff-add-sign: #4ade80;
+  --color-diff-del-bg: #c3404522;
+  --color-diff-del-gutter-bg: #c3404538;
+  --color-diff-del-gutter-fg: #fb7474;
+  --color-diff-del-sign: #f87171;
+  --color-diff-hunk-bg: #3075c61f;
+  --color-diff-hunk-gutter-bg: #3075c634;
+  --color-danger-surface: #f8717133;
+  --color-danger-surface-hover: #f871714d;
+  --color-danger-border: #f8717170;
+  --color-danger-text: #ff9290;
+  --color-unread: #60a5fa;
   --color-backdrop: #0000008c;
-  --color-selection: #7ca6f238;
+  --color-selection: #6ea1f738;
+  --color-ansi-0: #8d94a2;
+  --color-ansi-1: #f87171;
+  --color-ansi-2: #4ade80;
+  --color-ansi-3: #fbbf24;
+  --color-ansi-4: #6ea1f7;
+  --color-ansi-5: #c792ea;
+  --color-ansi-6: #5eead4;
+  --color-ansi-7: #d6dae2;
+  --color-ansi-8: #a3aab8;
+  --color-ansi-9: #fca5a5;
+  --color-ansi-10: #86efac;
+  --color-ansi-11: #fde047;
+  --color-ansi-12: #93c5fd;
+  --color-ansi-13: #e0b8ff;
+  --color-ansi-14: #99f6e4;
+  --color-ansi-15: #f3f4f6;
 
   /* 3-Tier Optical Shadows — Bound to theme border tokens for uniform contrast */
   --shadow-island:
-    0 0 0 1px var(--color-border-subtle), 0 6px 20px -6px rgba(0, 0, 0, 0.3);
+    0 0 0 1px var(--color-border-subtle), -8px 0 24px -8px rgba(0, 0, 0, 0.34);
   --shadow-well: inset 0 0 0 1px var(--color-border);
   --shadow-card:
     0 0 0 1px var(--color-border-subtle),
@@ -146,7 +168,7 @@
     0 6px 20px -6px rgba(0, 0, 0, 0.24);
   --shadow-composer-focus:
     0 0 0 1px
-      color-mix(in srgb, var(--color-focus-ring) 66%, var(--color-primary)),
+      color-mix(in srgb, var(--color-focus-ring) 64%, var(--color-primary)),
     0 0 0 1.5px color-mix(in srgb, var(--color-primary) 7%, transparent),
     0 0 8px 0 color-mix(in srgb, var(--color-primary) 8%, transparent),
     inset 0 1px 0 rgba(255, 255, 255, 0.05),
@@ -172,6 +194,6 @@
   --surface: var(--color-surface);
   --line: var(--color-border-subtle);
   --muted: var(--color-text-muted);
-  --accent: var(--color-brand);
+  --accent: var(--color-brand-text);
   --green: var(--color-success);
 }

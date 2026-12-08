@@ -22,7 +22,7 @@ export function SessionMenuButton({ state }: { state: Workbench }) {
         ref={trigger}
         size="sm"
         active={open}
-        className={`panel-toggle${open ? " is-active" : ""}`}
+        className="panel-toggle"
         label="当前对话操作"
         title={session ? "当前对话操作" : "发送消息后可操作当前对话"}
         aria-haspopup="menu"

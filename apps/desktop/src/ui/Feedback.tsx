@@ -27,8 +27,9 @@ const SIGNAL_LABELS: Record<Exclude<SignalKind, "idle">, string> = {
 };
 
 /**
- * Simplified `>_` terminal prompt glyph used for command/subagent execution rows
- * and background-running status signals (`animated` pulses the prompt and cursor).
+ * Baseline-aligned micro `>_` terminal prompt glyph used for command/subagent
+ * execution rows and background-running status signals (`animated` runs a soft
+ * left-to-right 2-beat wave across chevron and cursor).
  */
 export function TerminalPromptIcon({
   size = 14,
@@ -43,10 +44,10 @@ export function TerminalPromptIcon({
     <svg
       width={size}
       height={size}
-      viewBox="0 0 24 24"
+      viewBox="0 0 16 16"
       fill="none"
       stroke="currentColor"
-      strokeWidth={2.25}
+      strokeWidth={1.28}
       strokeLinecap="round"
       strokeLinejoin="round"
       aria-hidden="true"
@@ -58,38 +59,46 @@ export function TerminalPromptIcon({
     >
       <polyline
         className="ui-terminal-prompt-chevron"
-        points="4 17 10 11 4 5"
+        points="3 5.1 6.3 8.15 3 11.2"
       />
       <line
         className="ui-terminal-prompt-cursor"
-        x1="12"
-        x2="20"
-        y1="19"
-        y2="19"
+        x1="8"
+        x2="12.6"
+        y1="11.2"
+        y2="11.2"
       />
     </svg>
   );
 }
 
 /**
- * Global 5-state status signal grammar (silence when idle/completed).
+ * Global status signal grammar (silence when idle/completed).
  * Strictly preserves `unknown` for disconnected/interrupted sessions without inferring completion.
  */
 export function StatusSignal({
   status,
   label,
   title,
+  animated = true,
 }: {
   status: SignalKind;
   label?: string;
   title?: string;
+  animated?: boolean;
 }) {
   if (status === "idle") return null;
   const text = label ?? SIGNAL_LABELS[status];
   const tip = title ?? text;
   if (status === "running") {
     return (
-      <span className="ui-signal-dots" role="img" aria-label={text} title={tip}>
+      <span
+        className="ui-signal-dots"
+        data-animated={animated ? "true" : "false"}
+        role="img"
+        aria-label={text}
+        title={tip}
+      >
         <i />
         <i />
         <i />
@@ -104,7 +113,7 @@ export function StatusSignal({
         aria-label={text}
         title={tip}
       >
-        <TerminalPromptIcon size={13.5} animated />
+        <TerminalPromptIcon size={14} animated={animated} />
       </span>
     );
   }

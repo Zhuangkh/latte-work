@@ -1,13 +1,15 @@
+import { forwardRef } from "react";
+
 /** Keep accessible text stable while the dots and label share one visual cycle. */
-export function WorkingStatus({
-  label,
-  animated,
-}: {
-  label: string;
-  animated: boolean;
-}) {
+export const WorkingStatus = forwardRef<
+  HTMLDivElement,
+  {
+    label: string;
+    animated: boolean;
+  }
+>(function WorkingStatus({ label, animated }, ref) {
   return (
-    <div className="working" role="status" data-animated={animated}>
+    <div ref={ref} className="working" role="status" data-animated={animated}>
       <span className="working-dots" aria-hidden="true">
         <i />
         <i />
@@ -16,4 +18,4 @@ export function WorkingStatus({
       <span className="working-label">{label.replace(/…$/, "")}</span>
     </div>
   );
-}
+});

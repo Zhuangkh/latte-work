@@ -299,6 +299,11 @@ it("collapses forwarded quotes from side chat and main chat into an annotation-s
   const mainDialog = await screen.findByRole("dialog", {
     name: "来自主对话的引用",
   });
+  expect(
+    Array.from(
+      mainDialog.querySelectorAll(".annotation-eyebrow .annotation-index"),
+    ).map((node) => node.textContent),
+  ).toEqual(["1", "2"]);
   expect(mainDialog.textContent).toContain("第一处主对话上下文");
   expect(mainDialog.textContent).toContain("第二处主对话上下文");
   cleanup();

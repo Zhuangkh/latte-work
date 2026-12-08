@@ -459,10 +459,15 @@ describe("Latte UI Kit (src/ui)", () => {
     const bgSignal = container.querySelector(".ui-signal-terminal");
     expect(bgSignal).not.toBeNull();
     expect(bgSignal?.getAttribute("aria-label")).toBe("后台执行中");
+    const promptSvg = bgSignal?.querySelector("svg.ui-terminal-prompt");
+    expect(promptSvg?.getAttribute("data-animated")).toBe("true");
+    expect(promptSvg?.getAttribute("viewBox")).toBe("0 0 16 16");
+
+    rerender(<StatusSignal status="background" animated={false} />);
     expect(
-      bgSignal
-        ?.querySelector("svg.ui-terminal-prompt")
+      container
+        .querySelector("svg.ui-terminal-prompt")
         ?.getAttribute("data-animated"),
-    ).toBe("true");
+    ).toBeNull();
   });
 });
