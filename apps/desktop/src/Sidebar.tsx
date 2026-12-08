@@ -1,5 +1,5 @@
 import { shortcutLabel } from "./shortcutLabel";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { readStorageItem } from "./storageMigration";
 import { useListReorder } from "./useListReorder";
@@ -244,6 +244,16 @@ export function Sidebar({
     sessions,
     state.pinned,
   );
+  const activeProjectSelection = useRef({ hostId, projectId, connected });
+  activeProjectSelection.current = { hostId, projectId, connected };
+  const manualFetchGen = useRef(new Map<string, number>());
+  const unmounted = useRef(false);
+  useEffect(() => {
+    unmounted.current = false;
+    return () => {
+      unmounted.current = true;
+    };
+  }, []);
   useEffect(() => {
     if (!projectId || !connected) return;
     const key = `${hostId}:${projectId}`;
@@ -398,8 +408,21 @@ export function Sidebar({
   }, [backgroundProjects, connected, state.modal]);
   async function loadProjectSessions(project: HostedProject) {
     const key = `${project.hostId}:${project.id}`;
+    const gen = (manualFetchGen.current.get(key) ?? 0) + 1;
+    manualFetchGen.current.set(key, gen);
     setLoadingProjects((old) => ({ ...old, [key]: true }));
     setProjectErrors((old) => ({ ...old, [key]: "" }));
+    const inFlightFrames: HostSessionStatesDetail["frame"][] = [];
+    const onHostStates = (event: globalThis.Event) => {
+      const detail = (event as CustomEvent<HostSessionStatesDetail>).detail;
+      if (detail?.hostId === project.hostId) {
+        inFlightFrames.push(detail.frame);
+      }
+    };
+    window.addEventListener(
+      HOST_SESSION_STATES_EVENT,
+      onHostStates as EventListener,
+    );
     try {
       const fetch = () =>
         request(project.hostId, {
@@ -415,12 +438,41 @@ export function Sidebar({
         await state.refreshHost(host);
         result = await fetch();
       }
+      if (unmounted.current || manualFetchGen.current.get(key) !== gen) return;
       if (result.kind !== "sessions") throw new Error("无法加载项目任务");
-      setSessionCache((old) => ({ ...old, [key]: result.sessions }));
+      const currentSelection = activeProjectSelection.current;
+      if (
+        currentSelection.connected &&
+        currentSelection.hostId === project.hostId &&
+        currentSelection.projectId === project.id
+      ) {
+        return;
+      }
+      let reconciled = result.sessions;
+      for (const frame of inFlightFrames) {
+        reconciled = applyStatesToProjectSessions(
+          reconciled,
+          project.id,
+          frame,
+        );
+      }
+      setSessionCache((old) =>
+        sameSessionList(old[key], reconciled)
+          ? old
+          : { ...old, [key]: reconciled },
+      );
     } catch (error) {
-      setProjectErrors((old) => ({ ...old, [key]: message(error) }));
+      if (!unmounted.current && manualFetchGen.current.get(key) === gen) {
+        setProjectErrors((old) => ({ ...old, [key]: message(error) }));
+      }
     } finally {
-      setLoadingProjects((old) => ({ ...old, [key]: false }));
+      window.removeEventListener(
+        HOST_SESSION_STATES_EVENT,
+        onHostStates as EventListener,
+      );
+      if (!unmounted.current && manualFetchGen.current.get(key) === gen) {
+        setLoadingProjects((old) => ({ ...old, [key]: false }));
+      }
     }
   }
   useStatusIssues([
@@ -893,7 +945,11 @@ export function Sidebar({
               (item) => item.kind === "waiting",
             );
             const unreadCompleted = listedSessions.some(
-              (s) => s.status === "completed" && s.unread,
+              (s) =>
+                (s.status === "completed" ||
+                  s.status === "ready" ||
+                  s.status === "stopped") &&
+                s.unread,
             );
             const toggle = () => {
               setExpandedProjects((old) => ({

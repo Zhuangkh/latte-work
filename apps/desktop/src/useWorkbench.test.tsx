@@ -15,8 +15,11 @@ import {
 } from "./connectionErrors";
 import { useWorkbench } from "./useWorkbench";
 import {
+  openSideChatTab,
+  openSubagents,
   SIDEBAR_HANDLE_WIDTH,
   STAGE_ISLAND_INSET,
+  updateWorkspace,
   WORKSPACE_HANDLE_WIDTH,
 } from "./workspaceState";
 import { HOST_STREAM_EVENT, ServerRequestError } from "./api";
@@ -27,6 +30,7 @@ import type {
   Request,
   Response as ProtocolResponse,
   Session,
+  SessionStatePatch,
 } from "./protocol";
 const mocks = vi.hoisted(() => ({
   request: vi.fn(),
@@ -7073,4 +7077,1281 @@ it("does not resurrect an archived session when a stale current-project sessions
   expect(hook.result.current.sessions.map((s) => s.id)).toEqual([
     "stale-list-b",
   ]);
+});
+
+it("clears restoring state when navigating away during process restart and returning after turn completion", async () => {
+  unread = false;
+  const liveRows = new Map<string, Session>([
+    [
+      "s",
+      { ...session(), id: "s", status: "completed", agent_session_open: false },
+    ],
+    [
+      "t",
+      { ...session(), id: "t", status: "completed", agent_session_open: true },
+    ],
+  ]);
+  const pendingOpens = new Map<string, () => void>();
+  const base = mocks.request.getMockImplementation()!;
+  mocks.request.mockImplementation(async (host: string, r: Request) => {
+    if (r.method === "sessions") {
+      return { kind: "sessions", sessions: Array.from(liveRows.values()) };
+    }
+    if (r.method === "poll" || r.method === "poll_sync") {
+      return {
+        kind: "events",
+        session: liveRows.get(r.session_id)!,
+        events: [],
+        has_more: false,
+      };
+    }
+    if (r.method === "open_agent_session") {
+      if (liveRows.get(r.session_id)?.agent_session_open) {
+        return { kind: "ok" };
+      }
+      return new Promise((resolve) => {
+        pendingOpens.set(r.session_id, () => {
+          const cur = liveRows.get(r.session_id)!;
+          liveRows.set(r.session_id, { ...cur, agent_session_open: true });
+          resolve({ kind: "ok" });
+        });
+      });
+    }
+    return base(host, r);
+  });
+
+  const { result } = renderHook(useWorkbench);
+  const stateOf = (id: string) => {
+    const row =
+      result.current.sessions.find((s) => s.id === id) ?? liveRows.get(id)!;
+    return result.current.agentSessionState({ ...row, hostId: "local" });
+  };
+  await act(async () => {});
+
+  // 1. First open of "s" records openedEvidence for the current connection.
+  await act(async () =>
+    result.current.openSession({ ...liveRows.get("s")!, hostId: "local" }),
+  );
+  expect(stateOf("s")).toBe("opening");
+  await act(async () => pendingOpens.get("s")!());
+  expect(stateOf("s")).toBe("open");
+
+  // 2. Switch to "t" while "s" restarts its native process for a reconfigured turn.
+  await act(async () =>
+    result.current.openSession({ ...liveRows.get("t")!, hostId: "local" }),
+  );
+  liveRows.set("s", {
+    ...liveRows.get("s")!,
+    status: "running",
+    agent_session_open: false,
+  });
+
+  // 3. Re-select "s" while its new native process is still initializing -> "restoring"
+  //    (even before the background project list refresh has updated cached `sessions`).
+  pendingOpens.delete("s");
+  await act(async () =>
+    result.current.openSession({ ...liveRows.get("s")!, hostId: "local" }),
+  );
+  expect(stateOf("s")).toBe("restoring");
+  expect(pendingOpens.has("s")).toBe(true);
+
+  // 4. Navigate away to "t" before open_agent_session("s") finishes:
+  //    "s" must immediately clear its foreground "restoring" transition so the
+  //    sidebar never stays stuck showing recovery dots after the turn completes.
+  await act(async () =>
+    result.current.openSession({ ...liveRows.get("t")!, hostId: "local" }),
+  );
+  expect(
+    result.current.agentSessionTransitions[JSON.stringify(["local", "s"])],
+  ).toBeUndefined();
+  expect(stateOf("s")).toBe("closed");
+
+  // 5. On the server, "s"'s native process finishes init and its turn completes.
+  liveRows.set("s", {
+    ...liveRows.get("s")!,
+    status: "completed",
+    agent_session_open: true,
+  });
+  await act(async () => pendingOpens.get("s")!());
+  expect(stateOf("s")).toBe("open");
+  expect(result.current.sessions.find((s) => s.id === "s")?.status).toBe(
+    "completed",
+  );
+
+  // 6. Returning to "s" must remain "open" (never wedged on "restoring") without
+  //    sending an extra open_agent_session RPC.
+  const openCountBeforeReturn = mocks.request.mock.calls.filter(
+    ([, r]) => r.method === "open_agent_session" && r.session_id === "s",
+  ).length;
+  await act(async () =>
+    result.current.openSession({
+      ...result.current.sessions.find((s) => s.id === "s")!,
+      hostId: "local",
+    }),
+  );
+  expect(stateOf("s")).toBe("open");
+  expect(
+    result.current.agentSessionTransitions[JSON.stringify(["local", "s"])],
+  ).toBeUndefined();
+  expect(
+    mocks.request.mock.calls.filter(
+      ([, r]) => r.method === "open_agent_session" && r.session_id === "s",
+    ),
+  ).toHaveLength(openCountBeforeReturn);
+});
+
+it("deduplicates in-flight recovery across tab switches and reconciles background host reconnects", async () => {
+  unread = false;
+  mocks.loadHosts.mockResolvedValue([
+    { id: "local", name: "Local" },
+    { id: "remote", name: "Devbox", ssh: "devbox" },
+  ]);
+  const opened = new Set<string>(["local:s", "local:t", "remote:r"]);
+  const rowsFor = (host: string): Session[] =>
+    host === "remote"
+      ? [
+          {
+            ...session(),
+            id: "r",
+            agent_session_open: opened.has("remote:r"),
+          },
+        ]
+      : ["s", "t"].map((id) => ({
+          ...session(),
+          id,
+          agent_session_open: opened.has(`local:${id}`),
+        }));
+  const finishOpen = new Map<string, () => void>();
+  const base = mocks.request.getMockImplementation()!;
+  mocks.request.mockImplementation(async (host: string, r: Request) => {
+    if (r.method === "sessions") {
+      return { kind: "sessions", sessions: rowsFor(host) };
+    }
+    if (r.method === "poll" || r.method === "poll_sync") {
+      return {
+        kind: "events",
+        session: rowsFor(host).find((s) => s.id === r.session_id)!,
+        events: [],
+        has_more: false,
+      };
+    }
+    if (r.method === "open_agent_session") {
+      const key = `${host}:${r.session_id}`;
+      return new Promise((resolve) => {
+        finishOpen.set(key, () => {
+          opened.add(key);
+          resolve({ kind: "ok" });
+        });
+      });
+    }
+    return base(host, r);
+  });
+
+  const { result } = renderHook(useWorkbench);
+  await act(async () => {});
+
+  // Open remote "r" first, then switch to local "s".
+  await act(async () =>
+    result.current.openSession({ ...rowsFor("remote")[0], hostId: "remote" }),
+  );
+  await act(async () => finishOpen.get("remote:r")!());
+  expect(
+    result.current.agentSessionState({
+      ...rowsFor("remote")[0],
+      hostId: "remote",
+    }),
+  ).toBe("open");
+
+  await act(async () =>
+    result.current.openSession({ ...rowsFor("local")[0], hostId: "local" }),
+  );
+  await act(async () => finishOpen.get("local:s")!());
+
+  // Disconnect both local and background remote, then let auto-recovery reconnect both.
+  opened.delete("local:s");
+  opened.delete("remote:r");
+  finishOpen.clear();
+  act(() => {
+    window.dispatchEvent(
+      new CustomEvent(HOST_DISCONNECTED_EVENT, {
+        detail: new HostConnectionError("local", "local lost"),
+      }),
+    );
+    window.dispatchEvent(
+      new CustomEvent(HOST_DISCONNECTED_EVENT, {
+        detail: new HostConnectionError("remote", "remote lost"),
+      }),
+    );
+  });
+  await act(async () => {
+    await vi.advanceTimersByTimeAsync(5000);
+  });
+  expect(
+    result.current.agentSessionState({
+      ...rowsFor("local")[0],
+      hostId: "local",
+    }),
+  ).toBe("restoring");
+
+  // Rapidly switch local "s" -> "t" -> "s" while "s" recovery is still in flight.
+  const sOpensDuringRecovery = () =>
+    mocks.request.mock.calls.filter(
+      ([h, r]) =>
+        h === "local" &&
+        r.method === "open_agent_session" &&
+        r.session_id === "s",
+    ).length;
+  const countBeforeSwitch = sOpensDuringRecovery();
+  await act(async () =>
+    result.current.openSession({ ...rowsFor("local")[1], hostId: "local" }),
+  );
+  expect(
+    result.current.agentSessionTransitions[JSON.stringify(["local", "s"])],
+  ).toBeUndefined();
+  await act(async () =>
+    result.current.openSession({ ...rowsFor("local")[0], hostId: "local" }),
+  );
+  expect(sOpensDuringRecovery()).toBe(countBeforeSwitch);
+  expect(
+    result.current.agentSessionState({
+      ...rowsFor("local")[0],
+      hostId: "local",
+    }),
+  ).toBe("restoring");
+  await act(async () => finishOpen.get("local:s")!());
+  expect(
+    result.current.agentSessionState({
+      ...rowsFor("local")[0],
+      hostId: "local",
+    }),
+  ).toBe("open");
+
+  // Now select remote "r" (which reconnected while non-selected): must immediately
+  // enter restoring and complete cleanly without getting blocked by lostHosts.
+  await act(async () =>
+    result.current.openSession({ ...rowsFor("remote")[0], hostId: "remote" }),
+  );
+  expect(
+    result.current.agentSessionState({
+      ...rowsFor("remote")[0],
+      hostId: "remote",
+    }),
+  ).toBe("restoring");
+  await act(async () => finishOpen.get("remote:r")!());
+  expect(
+    result.current.agentSessionState({
+      ...rowsFor("remote")[0],
+      hostId: "remote",
+    }),
+  ).toBe("open");
+});
+
+it("restores live host version fence when saveSshHost fails before replacing transport", async () => {
+  const remote = {
+    id: "remote",
+    name: "Remote",
+    ssh: "fixture-host",
+    server_path: null,
+  };
+  mocks.loadHosts.mockResolvedValue([{ id: "local", name: "Local" }, remote]);
+  const hook = renderHook(useWorkbench);
+  await act(async () => {});
+
+  const connectBase = mocks.connect.getMockImplementation()!;
+  mocks.connect.mockImplementationOnce(async () => {
+    throw new Error("SSH handshake rejected");
+  });
+  await act(async () => {
+    await expect(
+      hook.result.current.saveSshHost({ ...remote, port: 2222 }),
+    ).rejects.toThrow("SSH handshake rejected");
+  });
+  mocks.connect.mockImplementation(connectBase);
+
+  // The existing live remote connection was never replaced and must remain usable
+  // for opening and polling conversations without getting stuck in opening/restoring.
+  await act(async () =>
+    hook.result.current.openSession({ ...session(), hostId: "remote" }),
+  );
+  expect(
+    hook.result.current.agentSessionState({ ...session(), hostId: "remote" }),
+  ).toBe("open");
+  expect(
+    hook.result.current.agentSessionTransitions[
+      JSON.stringify(["remote", "s"])
+    ],
+  ).toBeUndefined();
+});
+
+it("keeps the selected conversation usable when an SSH edit rejects after an in-flight open succeeds", async () => {
+  unread = false;
+  const ssh = {
+    id: "remote",
+    name: "Remote",
+    ssh: "fixture-host",
+    server_path: null,
+  };
+  mocks.loadHosts.mockResolvedValue([{ id: "local", name: "Local" }, ssh]);
+  let nativeOpen = false;
+  let finishOpen!: () => void;
+  let rejectHandshake!: (error: Error) => void;
+  const row = (): Session => ({ ...session(), agent_session_open: nativeOpen });
+  const base = mocks.request.getMockImplementation()!;
+  mocks.request.mockImplementation(async (host: string, r: Request) => {
+    if (host === "remote") {
+      if (r.method === "sessions")
+        return { kind: "sessions", sessions: [row()] };
+      if (r.method === "poll")
+        return { kind: "events", session: row(), events: [], has_more: false };
+      if (r.method === "open_agent_session") {
+        if (nativeOpen) return { kind: "ok" };
+        return new Promise((resolve) => {
+          finishOpen = () => {
+            nativeOpen = true;
+            resolve({ kind: "ok" });
+          };
+        });
+      }
+    }
+    return base(host, r);
+  });
+  const view = renderHook(useWorkbench);
+  await act(async () => {});
+  await act(async () =>
+    view.result.current.openSession({ ...row(), hostId: "remote" }),
+  );
+  const readState = () =>
+    view.result.current.agentSessionState({
+      ...view.result.current.sessions.find((s) => s.id === "s")!,
+      hostId: "remote",
+    });
+  expect(readState()).toBe("opening");
+  mocks.connect.mockImplementationOnce(
+    () =>
+      new Promise((_, reject) => {
+        rejectHandshake = reject;
+      }),
+  );
+  let failedEdit!: Promise<unknown>;
+  await act(async () => {
+    failedEdit = view.result.current
+      .saveSshHost({ ...ssh, port: 2222 })
+      .catch((e) => e);
+  });
+  await act(async () => finishOpen());
+  await act(async () => {
+    rejectHandshake(new Error("SSH handshake rejected"));
+    await failedEdit;
+  });
+  await act(async () => {
+    await vi.advanceTimersByTimeAsync(30_000);
+  });
+  expect(view.result.current.isHostConnected("remote")).toBe(true);
+  expect(
+    view.result.current.sessions.find((s) => s.id === "s")?.agent_session_open,
+  ).toBe(true);
+  expect(readState()).toBe("open");
+});
+
+it("retains a newer background completion when the open verification poll returns late", async () => {
+  unread = false;
+  const a: Session = {
+    ...session(),
+    status: "running",
+    agent_session_busy: true,
+  };
+  const b: Session = { ...session(), id: "t" };
+  let currentA = a;
+  let finishOldPoll!: () => void;
+  const frame = (stateSeq: number, rows: Session[], reset: boolean) => ({
+    kind: "session_states" as const,
+    server_id: "srv",
+    state_seq: stateSeq,
+    runtime_seq: stateSeq,
+    reset,
+    patches: [],
+    upserts: rows.map((item) => ({
+      session: item,
+      last_event_seq: stateSeq,
+      updated_at: stateSeq,
+    })),
+  });
+  mocks.connect.mockResolvedValue({
+    kind: "hello",
+    server_id: "srv",
+    agents: [
+      {
+        id: "claude",
+        name: "Claude Code",
+        available: true,
+        detail: "fixture",
+        provider_protocols: ["anthropic_messages"],
+      },
+    ],
+    event_stream: true,
+    multiplexed_rpc: true,
+    incremental_sync: true,
+  });
+  const base = mocks.request.getMockImplementation()!;
+  mocks.request.mockImplementation(async (host: string, r: Request) => {
+    if (r.method === "sessions")
+      return { kind: "sessions", sessions: [currentA, b] };
+    if (r.method === "subscribe_host") return frame(1, [currentA, b], true);
+    if (r.method === "sync_session_states") return frame(2, [], false);
+    if (r.method === "set_focus_session") return { kind: "ok" };
+    if (r.method === "poll" || r.method === "poll_sync") {
+      const events = {
+        kind: "events" as const,
+        session: r.session_id === "s" ? currentA : b,
+        events: [],
+        has_more: false,
+      };
+      if (
+        r.method === "poll" &&
+        r.after === Number.MAX_SAFE_INTEGER &&
+        r.session_id === "s"
+      ) {
+        return new Promise((resolve) => {
+          finishOldPoll = () => resolve(events);
+        });
+      }
+      return events;
+    }
+    return base(host, r);
+  });
+  const view = renderHook(useWorkbench);
+  await act(async () => {});
+  await act(async () =>
+    view.result.current.openSession({ ...a, hostId: "local" }),
+  );
+  expect(finishOldPoll).toBeTypeOf("function");
+  await act(async () =>
+    view.result.current.openSession({ ...b, hostId: "local" }),
+  );
+  currentA = {
+    ...a,
+    status: "completed",
+    agent_session_busy: false,
+    unread: true,
+  };
+  await act(async () => {
+    window.dispatchEvent(
+      new CustomEvent(HOST_STREAM_EVENT, {
+        detail: {
+          host_id: "local",
+          server_id: "srv",
+          event: frame(2, [currentA], false),
+        },
+      }),
+    );
+  });
+  const readA = () => view.result.current.sessions.find((s) => s.id === "s");
+  expect(readA()?.status).toBe("completed");
+  await act(async () => finishOldPoll());
+  expect(view.result.current.sessionId).toBe("t");
+  expect(readA()).toMatchObject({
+    status: "completed",
+    agent_session_busy: false,
+    unread: true,
+  });
+});
+
+it("does not revert a completed foreground conversation back to running when open verification or side-chat refresh resolves late", async () => {
+  unread = false;
+  focused = true;
+  const initial: Session = {
+    ...session(),
+    status: "running",
+    agent_session_open: false,
+    agent_session_busy: true,
+    side_chat_status: "running",
+  };
+  let current = initial;
+  let finishOpenVerifyPoll!: () => void;
+  let finishSideParentRead!: () => void;
+  mocks.connect.mockResolvedValue({
+    kind: "hello",
+    server_id: "srv-fg-late",
+    agents: [
+      {
+        id: "claude",
+        name: "Claude Code",
+        available: true,
+        detail: "fixture",
+        provider_protocols: ["anthropic_messages"],
+      },
+    ],
+    event_stream: true,
+    multiplexed_rpc: true,
+    incremental_sync: true,
+    history_window: true,
+  });
+  const base = mocks.request.getMockImplementation()!;
+  mocks.request.mockImplementation(async (host: string, r: Request) => {
+    if (r.method === "sessions")
+      return { kind: "sessions", sessions: [current] };
+    if (r.method === "subscribe_host") {
+      return {
+        kind: "session_states",
+        server_id: "srv-fg-late",
+        state_seq: 1,
+        runtime_seq: 1,
+        reset: true,
+        patches: [],
+        upserts: [{ session: current, last_event_seq: 10, updated_at: 1 }],
+      };
+    }
+    if (r.method === "set_focus_session") return { kind: "ok" };
+    if (r.method === "history") {
+      return {
+        kind: "history",
+        session: current,
+        events: [
+          {
+            seq: 10,
+            at: 10,
+            session_id: "s",
+            event: { kind: "user", text: "Check status", request_id: "req-1" },
+          },
+        ],
+        has_more: false,
+        needs_earlier: false,
+        before: null,
+        composer_prediction: null,
+      };
+    }
+    if (r.method === "poll" && r.after === Number.MAX_SAFE_INTEGER) {
+      const staleOpenSnapshot = {
+        ...initial,
+        agent_session_open: true,
+      };
+      return new Promise((resolve) => {
+        finishOpenVerifyPoll = () =>
+          resolve({
+            kind: "events",
+            session: staleOpenSnapshot,
+            events: [],
+            has_more: false,
+          });
+      });
+    }
+    if (r.method === "session" && r.session_id === "s") {
+      const staleSideSnapshot = {
+        ...initial,
+        agent_session_open: true,
+        side_chat_status: "completed" as const,
+      };
+      return new Promise((resolve) => {
+        finishSideParentRead = () =>
+          resolve({ kind: "session", session: staleSideSnapshot });
+      });
+    }
+    return base(host, r);
+  });
+
+  const view = renderHook(useWorkbench);
+  await act(async () => {});
+  await act(async () =>
+    view.result.current.openSession({ ...initial, hostId: "local" }),
+  );
+  expect(finishOpenVerifyPoll).toBeTypeOf("function");
+  act(() => {
+    view.result.current.notifySideChatStatus("local", "p", "s", "completed");
+  });
+  expect(finishSideParentRead).toBeTypeOf("function");
+
+  // Foreground turn finishes via pushed SessionEvents before either slow Read RPC returns.
+  current = {
+    ...initial,
+    status: "completed",
+    agent_session_open: false,
+    agent_session_busy: false,
+    unread: false,
+  };
+  await act(async () => {
+    window.dispatchEvent(
+      new CustomEvent(HOST_STREAM_EVENT, {
+        detail: {
+          host_id: "local",
+          server_id: "srv-fg-late",
+          event: {
+            kind: "session_events",
+            session_id: "s",
+            session: current,
+            events: [
+              {
+                seq: 11,
+                at: 11,
+                session_id: "s",
+                event: { kind: "state", status: "completed", message: null },
+              },
+            ],
+            has_more: false,
+            composer_prediction: null,
+          },
+        },
+      }),
+    );
+  });
+  expect(view.result.current.session?.status).toBe("completed");
+
+  // Neither late point read may revert status/busy back to running, while still
+  // merging verified `agent_session_open` and settled `side_chat_status`.
+  await act(async () => finishOpenVerifyPoll());
+  expect(view.result.current.session).toMatchObject({
+    status: "completed",
+    agent_session_open: true,
+    agent_session_busy: false,
+  });
+  expect(
+    view.result.current.agentSessionState({
+      ...view.result.current.session!,
+      hostId: "local",
+    }),
+  ).toBe("open");
+
+  await act(async () => finishSideParentRead());
+  expect(view.result.current.session).toMatchObject({
+    status: "completed",
+    agent_session_open: true,
+    agent_session_busy: false,
+    side_chat_status: "completed",
+  });
+});
+
+it("does not revert a completed foreground conversation back to running when an in-flight compensation poll_sync resolves after SessionStates", async () => {
+  unread = false;
+  const runningRow: Session = {
+    ...session(),
+    status: "running",
+    agent_session_busy: true,
+  };
+  let current = runningRow;
+  let resolveStalePollSync!: (value: ProtocolResponse) => void;
+  let pollSyncCalls = 0;
+  mocks.connect.mockResolvedValue({
+    kind: "hello",
+    server_id: "srv-comp-poll",
+    agents: [
+      {
+        id: "claude",
+        name: "Claude Code",
+        available: true,
+        detail: "fixture",
+        provider_protocols: ["anthropic_messages"],
+      },
+    ],
+    event_stream: true,
+    multiplexed_rpc: true,
+    incremental_sync: true,
+    history_window: true,
+  });
+  const base = mocks.request.getMockImplementation()!;
+  mocks.request.mockImplementation(async (host: string, r: Request) => {
+    if (r.method === "sessions")
+      return { kind: "sessions", sessions: [current] };
+    if (r.method === "subscribe_host") {
+      return {
+        kind: "session_states",
+        server_id: "srv-comp-poll",
+        state_seq: 1,
+        runtime_seq: 1,
+        reset: true,
+        patches: [],
+        upserts: [{ session: current, last_event_seq: 10, updated_at: 1 }],
+      };
+    }
+    if (r.method === "set_focus_session") return { kind: "ok" };
+    if (r.method === "history") {
+      return {
+        kind: "history",
+        session: current,
+        events: [
+          {
+            seq: 10,
+            at: 10,
+            session_id: "s",
+            event: { kind: "user", text: "Run task", request_id: "req-comp" },
+          },
+        ],
+        has_more: false,
+        needs_earlier: false,
+        before: null,
+        composer_prediction: null,
+      };
+    }
+    if (r.method === "poll_sync") {
+      pollSyncCalls += 1;
+      if (pollSyncCalls === 1) {
+        return new Promise<ProtocolResponse>((resolve) => {
+          resolveStalePollSync = resolve;
+        });
+      }
+      return {
+        kind: "events",
+        session: current,
+        events: [
+          {
+            seq: 11,
+            at: 11,
+            session_id: "s",
+            event: { kind: "text", text: "Done." },
+          },
+          {
+            seq: 12,
+            at: 12,
+            session_id: "s",
+            event: { kind: "state", status: "completed", message: null },
+          },
+        ],
+        has_more: false,
+        composer_prediction: null,
+      };
+    }
+    return base(host, r);
+  });
+
+  const view = renderHook(useWorkbench);
+  await act(async () => {});
+  await act(async () =>
+    view.result.current.openSession({ ...runningRow, hostId: "local" }),
+  );
+
+  // Trigger the 10s active compensation `poll_sync`, which hangs in flight on the Read lane.
+  await act(async () => {
+    await vi.advanceTimersByTimeAsync(10_000);
+  });
+  expect(pollSyncCalls).toBe(1);
+  expect(resolveStalePollSync).toBeTypeOf("function");
+
+  // Turn completes on the server; SessionStates arrives first on the Sync stream.
+  current = {
+    ...runningRow,
+    status: "completed",
+    agent_session_busy: false,
+    unread: true,
+  };
+  await act(async () => {
+    window.dispatchEvent(
+      new CustomEvent(HOST_STREAM_EVENT, {
+        detail: {
+          host_id: "local",
+          server_id: "srv-comp-poll",
+          event: {
+            kind: "session_states",
+            server_id: "srv-comp-poll",
+            state_seq: 2,
+            runtime_seq: 2,
+            reset: false,
+            patches: [],
+            upserts: [{ session: current, last_event_seq: 12, updated_at: 2 }],
+          },
+        },
+      }),
+    );
+  });
+  expect(view.result.current.session?.status).toBe("completed");
+
+  // Resolve the stale pre-completion poll_sync (`status: "running"`, no new events).
+  // It must NOT revert `session.status` back to "running", and must immediately catch up to seq 12.
+  await act(async () => {
+    resolveStalePollSync({
+      kind: "events",
+      session: runningRow,
+      events: [],
+      has_more: false,
+    });
+  });
+  expect(view.result.current.session).toMatchObject({
+    status: "completed",
+    agent_session_busy: false,
+  });
+  expect(pollSyncCalls).toBe(2);
+  expect(view.result.current.events.map((e) => e.seq)).toEqual([10, 11, 12]);
+});
+
+it("preserves foreground unread dot when side chat or background work finishes with its pane hidden and clears when viewed", async () => {
+  unread = false;
+  focused = true;
+  let current: Session = {
+    ...session(),
+    id: "s-side-bg-unread",
+    status: "completed",
+    unread: false,
+    agent_session_open: true,
+    agent_session_busy: false,
+    side_chat_status: undefined,
+  };
+  let stateSeq = 1;
+  let runtimeSeq = 1;
+  mocks.connect.mockResolvedValue({
+    kind: "hello",
+    server_id: "srv-side-bg-unread",
+    agents: [
+      {
+        id: "claude",
+        name: "Claude Code",
+        available: true,
+        detail: "fixture",
+        provider_protocols: ["anthropic_messages"],
+      },
+    ],
+    event_stream: true,
+    multiplexed_rpc: true,
+    incremental_sync: true,
+    history_window: true,
+  });
+  const base = mocks.request.getMockImplementation()!;
+  mocks.request.mockImplementation(async (host: string, r: Request) => {
+    if (r.method === "sessions")
+      return { kind: "sessions", sessions: [current] };
+    if (r.method === "subscribe_host") {
+      return {
+        kind: "session_states",
+        server_id: "srv-side-bg-unread",
+        state_seq: stateSeq,
+        runtime_seq: runtimeSeq,
+        reset: true,
+        patches: [],
+        upserts: [{ session: current, last_event_seq: 1, updated_at: 1 }],
+      };
+    }
+    if (r.method === "set_focus_session") return { kind: "ok" };
+    if (r.method === "history") {
+      return {
+        kind: "history",
+        session: current,
+        events: [
+          {
+            seq: 1,
+            at: 1,
+            session_id: "s-side-bg-unread",
+            event: { kind: "user", text: "Hello", request_id: "req-1" },
+          },
+        ],
+        has_more: false,
+        needs_earlier: false,
+        before: null,
+        composer_prediction: null,
+      };
+    }
+    if (
+      r.method === "mark_session_unread" &&
+      r.session_id === "s-side-bg-unread"
+    ) {
+      current = { ...current, unread: r.unread };
+      return { kind: "session", session: current };
+    }
+    if (r.method === "session" && r.session_id === "s-side-bg-unread") {
+      return { kind: "session", session: current };
+    }
+    return base(host, r);
+  });
+
+  const view = renderHook(useWorkbench);
+  await act(async () => {});
+  await act(async () =>
+    view.result.current.openSession({ ...current, hostId: "local" }),
+  );
+  expect(view.result.current.session?.unread).toBe(false);
+  expect(view.result.current.workspace.visible).toBe(false);
+
+  const pushSessionUpdate = async (next: Session, events: Event[] = []) => {
+    current = next;
+    stateSeq += 1;
+    runtimeSeq += 1;
+    await act(async () => {
+      window.dispatchEvent(
+        new CustomEvent(HOST_STREAM_EVENT, {
+          detail: {
+            host_id: "local",
+            server_id: "srv-side-bg-unread",
+            event: {
+              kind: "session_states",
+              server_id: "srv-side-bg-unread",
+              state_seq: stateSeq,
+              runtime_seq: runtimeSeq,
+              reset: false,
+              patches: [],
+              upserts: [{ session: current, last_event_seq: 1, updated_at: 2 }],
+            },
+          },
+        }),
+      );
+      window.dispatchEvent(
+        new CustomEvent(HOST_STREAM_EVENT, {
+          detail: {
+            host_id: "local",
+            server_id: "srv-side-bg-unread",
+            event: {
+              kind: "session_events",
+              session_id: "s-side-bg-unread",
+              session: current,
+              events,
+              has_more: false,
+              composer_prediction: null,
+            },
+          },
+        }),
+      );
+    });
+  };
+
+  // 1. Side chat runs while workspace is closed, then finishes -> unread stays true until Side Chat tab is opened.
+  await pushSessionUpdate({ ...current, side_chat_status: "running" });
+  expect(view.result.current.session?.side_chat_status).toBe("running");
+
+  await pushSessionUpdate({
+    ...current,
+    side_chat_status: undefined,
+    unread: true,
+  });
+  expect(view.result.current.session?.side_chat_status).toBeUndefined();
+  expect(view.result.current.session?.unread).toBe(true);
+  expect(acknowledgements()).toHaveLength(0);
+
+  // Opening the Side Chat tab immediately acknowledges unread -> false.
+  await act(async () => {
+    openSideChatTab(view.result.current.workspaceId, "side-1", true);
+  });
+  expect(acknowledgements()).toHaveLength(1);
+  expect(view.result.current.session?.unread).toBe(false);
+
+  // When the Side Chat tab IS already open and visible, finishing another side-chat turn auto-acknowledges immediately.
+  await pushSessionUpdate({ ...current, side_chat_status: "running" });
+  await pushSessionUpdate({
+    ...current,
+    side_chat_status: undefined,
+    unread: true,
+  });
+  expect(acknowledgements()).toHaveLength(2);
+  expect(view.result.current.session?.unread).toBe(false);
+
+  // 2. Close workspace; background task runs (`agent_session_busy: true`) and finishes -> unread stays true until Subagents pane opens.
+  await act(async () => {
+    updateWorkspace(view.result.current.workspaceId, { visible: false });
+  });
+  await pushSessionUpdate({
+    ...current,
+    agent_session_busy: true,
+    unread: false,
+  });
+  expect(view.result.current.session?.agent_session_busy).toBe(true);
+
+  await pushSessionUpdate({
+    ...current,
+    agent_session_busy: false,
+    unread: true,
+  });
+  expect(view.result.current.session?.agent_session_busy).toBe(false);
+  expect(view.result.current.session?.unread).toBe(true);
+  expect(acknowledgements()).toHaveLength(2);
+
+  await act(async () => {
+    openSubagents(view.result.current.workspaceId);
+  });
+  expect(acknowledgements()).toHaveLength(3);
+  expect(view.result.current.session?.unread).toBe(false);
+});
+
+async function setupUnreadReviewFixture(
+  id: string,
+  initial: Partial<Session> = {},
+) {
+  unread = false;
+  focused = true;
+  let row: Session = {
+    ...session(),
+    id,
+    status: "completed",
+    unread: false,
+    ...initial,
+  };
+  let seq = 1;
+  let lastEventSeq = 1;
+  let hold = false;
+  let finishReceipt: (() => void) | undefined;
+  let receipts = 0;
+  const base = mocks.request.getMockImplementation()!;
+  mocks.connect.mockResolvedValue({
+    kind: "hello",
+    server_id: `fixture-srv-${id}`,
+    agents: [
+      {
+        id: "claude",
+        name: "Claude Code",
+        available: true,
+        detail: "fixture",
+        provider_protocols: ["anthropic_messages"],
+      },
+    ],
+    history_window: true,
+    event_stream: true,
+    multiplexed_rpc: true,
+    incremental_sync: true,
+  });
+  const allEvents: Event[] = [
+    {
+      seq: 1,
+      at: 1,
+      session_id: id,
+      event: { kind: "user", request_id: "old", text: "previous turn" },
+    },
+  ];
+  const buildState = (
+    reset: boolean,
+    related: SessionStatePatch[] = [],
+  ): Extract<ProtocolResponse, { kind: "session_states" }> => ({
+    kind: "session_states",
+    server_id: `fixture-srv-${id}`,
+    reset,
+    state_seq: seq,
+    runtime_seq: 1,
+    patches: reset
+      ? []
+      : [
+          ...related,
+          {
+            id: row.id,
+            project_id: row.project_id,
+            status: row.status,
+            unread: row.unread,
+            archived: row.archived,
+            updated_at: seq,
+            last_event_seq: lastEventSeq,
+            agent_session_open: row.agent_session_open,
+            agent_session_busy: row.agent_session_busy,
+            ...(row.side_chat_status
+              ? { side_chat_status: row.side_chat_status }
+              : {}),
+          },
+        ],
+    upserts: reset
+      ? [{ session: { ...row }, last_event_seq: lastEventSeq, updated_at: seq }]
+      : [],
+  });
+  mocks.request.mockImplementation(async (host: string, req: Request) => {
+    if (req.method === "sessions")
+      return { kind: "sessions", sessions: [{ ...row }] };
+    if (req.method === "subscribe_host" || req.method === "sync_session_states")
+      return buildState(req.method === "subscribe_host");
+    if (req.method === "history") {
+      return {
+        kind: "history",
+        session: { ...row },
+        events: [...allEvents],
+        has_more: false,
+        before: null,
+        needs_earlier: false,
+      };
+    }
+    if (req.method === "poll" || req.method === "poll_sync") {
+      return {
+        kind: "events",
+        session: { ...row },
+        events: allEvents.filter((e) => e.seq > req.after),
+        has_more: false,
+      };
+    }
+    if (req.method === "set_focus_session") return { kind: "ok" };
+    if (req.method === "session")
+      return { kind: "session", session: { ...row } };
+    if (req.method === "send" || req.method === "send_queued")
+      return { kind: "accepted", duplicate: false };
+    if (req.method === "mark_session_unread") {
+      receipts++;
+      row = { ...row, unread: req.unread };
+      const ack = { kind: "session" as const, session: { ...row } };
+      if (hold) {
+        hold = false;
+        return new Promise((resolve) => {
+          finishReceipt = () => resolve(ack);
+        });
+      }
+      return ack;
+    }
+    return base(host, req);
+  });
+  const hook = renderHook(useWorkbench);
+  await act(async () => {});
+  await act(async () =>
+    hook.result.current.openSession({ ...row, hostId: "local" }),
+  );
+  await act(async () =>
+    updateWorkspace(hook.result.current.workspaceId, {
+      tabs: [],
+      current: "",
+      visible: false,
+      expanded: false,
+      conversationActive: false,
+    }),
+  );
+  const emit = (event: object) =>
+    window.dispatchEvent(
+      new CustomEvent(HOST_STREAM_EVENT, {
+        detail: {
+          host_id: "local",
+          server_id: `fixture-srv-${id}`,
+          event,
+        },
+      }),
+    );
+  return {
+    hook,
+    receipts: () => receipts,
+    serverUnread: () => row.unread,
+    holdOneReceipt: () => {
+      hold = true;
+    },
+    finishReceipt: async () => {
+      expect(finishReceipt).toBeTypeOf("function");
+      await act(async () => finishReceipt!());
+    },
+    push: async (
+      changes: Partial<Session>,
+      events: Event[] = [],
+      related: SessionStatePatch[] = [],
+    ) => {
+      row = { ...row, ...changes };
+      seq++;
+      if (events.length) lastEventSeq = events.at(-1)!.seq;
+      allEvents.push(...events);
+      const focusFrame = {
+        kind: "session_events",
+        session_id: id,
+        session: { ...row },
+        events,
+        has_more: false,
+        composer_prediction: null,
+      };
+      await act(async () => {
+        emit(buildState(false, related));
+        emit(focusFrame);
+      });
+    },
+  };
+}
+
+it("acknowledges the main reply when a short foreground turn finishes in one pushed batch", async () => {
+  const f = await setupUnreadReviewFixture("s-short-fg");
+  const v = f.hook.result;
+  expect(v.current.workspace.visible).toBe(false);
+  let ok = false;
+  await act(async () => {
+    ok = await v.current.send("Short request", null, null, null);
+  });
+  expect(ok).toBe(true);
+  expect(v.current.session?.status).toBe("running");
+  await f.push(
+    { status: "completed", agent_session_busy: false, unread: true },
+    [
+      {
+        seq: 2,
+        at: 2,
+        session_id: "s-short-fg",
+        event: { kind: "user", request_id: "fast", text: "Short request" },
+      },
+      {
+        seq: 3,
+        at: 3,
+        session_id: "s-short-fg",
+        event: { kind: "state", status: "running", message: null },
+      },
+      {
+        seq: 4,
+        at: 4,
+        session_id: "s-short-fg",
+        event: { kind: "text", text: "Done." },
+      },
+      {
+        seq: 5,
+        at: 5,
+        session_id: "s-short-fg",
+        event: { kind: "state", status: "completed", message: null },
+      },
+    ],
+  );
+  await act(async () => {
+    await vi.advanceTimersByTimeAsync(650);
+  });
+  expect(v.current.events.map((e) => e.seq)).toContain(5);
+  expect(v.current.session?.status).toBe("completed");
+  expect(v.current.session?.unread).toBe(false);
+  expect(f.receipts()).toBe(1);
+});
+
+it("does not acknowledge side B while the user is reading side A", async () => {
+  const f = await setupUnreadReviewFixture("s-multi-side");
+  const v = f.hook.result;
+  await act(async () => {
+    openSideChatTab(v.current.workspaceId, "side-B", false);
+  });
+  await act(async () => {
+    openSideChatTab(v.current.workspaceId, "side-A", false);
+  });
+  expect(v.current.workspace.current).toBe("sideChat:side-A");
+  const sideB: SessionStatePatch = {
+    id: "side-B",
+    parent_session_id: "s-multi-side",
+    project_id: "p",
+    archived: false,
+    updated_at: 2,
+    last_event_seq: 2,
+    unread: false,
+    status: "running",
+  };
+  await f.push({ side_chat_status: "running", unread: false }, [], [sideB]);
+  await f.push(
+    { side_chat_status: undefined, unread: true },
+    [],
+    [
+      {
+        ...sideB,
+        updated_at: 3,
+        last_event_seq: 3,
+        unread: true,
+        status: "completed",
+      },
+    ],
+  );
+  expect(v.current.workspace.current).toBe("sideChat:side-A");
+  expect(f.receipts()).toBe(0);
+  expect(f.serverUnread()).toBe(true);
+  expect(v.current.session?.unread).toBe(true);
+  await act(async () => {
+    openSideChatTab(v.current.workspaceId, "side-B", false);
+  });
+  expect(f.receipts()).toBe(1);
+  expect(f.serverUnread()).toBe(false);
+  expect(v.current.session?.unread).toBe(false);
+});
+
+it("keeps the new side-chat unread when an older read receipt returns at the same main transcript sequence", async () => {
+  const f = await setupUnreadReviewFixture("s-late-ack", {
+    status: "running",
+    agent_session_busy: true,
+  });
+  const v = f.hook.result;
+  expect(v.current.workspace.visible).toBe(false);
+  f.holdOneReceipt();
+  await f.push(
+    { status: "completed", agent_session_busy: false, unread: true },
+    [
+      {
+        seq: 2,
+        at: 2,
+        session_id: "s-late-ack",
+        event: { kind: "state", status: "completed", message: null },
+      },
+    ],
+  );
+  expect(f.receipts()).toBe(1);
+  expect(f.serverUnread()).toBe(false);
+  await f.push({ unread: false, side_chat_status: "running" });
+  await f.push({ side_chat_status: undefined, unread: true });
+  expect(v.current.session?.unread).toBe(true);
+  await f.finishReceipt();
+  expect(f.receipts()).toBe(1);
+  expect(f.serverUnread()).toBe(true);
+  expect(v.current.session?.unread).toBe(true);
 });
