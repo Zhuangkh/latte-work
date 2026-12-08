@@ -62,18 +62,7 @@ enum Event {
     Error { message: String },
 }
 fn launch_path(path: &Path) -> PathBuf {
-    use std::path::{Component, Prefix};
-    if let Some(Component::Prefix(prefix)) = path.components().next()
-        && let Prefix::VerbatimDisk(drive) = prefix.kind()
-    {
-        // PowerShell treats a verbatim cwd/argv[0] as an UNC provider path.
-        // Preserve native components, changing only the local-drive spelling.
-        let mut result = PathBuf::from(format!("{}:", drive as char));
-        result.extend(path.components().skip(1).map(|c| c.as_os_str()));
-        result
-    } else {
-        path.to_owned()
-    }
+    crate::agent_environment::cli_path(path)
 }
 fn shell(project: &Path) -> Result<PathBuf> {
     let path = std::env::var_os("PATH").unwrap_or_default();
@@ -149,7 +138,7 @@ fn resolve_shell(
         return eligible(&path)?.context("LATTE_WORK_SHELL 必须是有效的 .exe 绝对路径");
     }
     for candidate in candidates {
-        if let Some(path) = eligible(&candidate)? {
+        if let Ok(Some(path)) = eligible(&candidate) {
             return Ok(path);
         }
     }
@@ -229,8 +218,9 @@ fn record(
         if data.is_empty() || data.len() > 8192 {
             bail!("终端输出帧超出限制");
         }
-        if let Some(dir) =
-            extract_osc7_cwd(osc7_tail, data).or_else(|| extract_osc9_9_cwd(osc9_tail, data))
+        let osc7 = extract_osc7_cwd(osc7_tail, data);
+        let osc9 = extract_osc9_9_cwd(osc9_tail, data);
+        if let Some(dir) = osc7.or(osc9)
             && let Ok(mut guard) = live_cwd.lock()
         {
             *guard = Some(dir);
@@ -348,10 +338,7 @@ async fn supervise(
     .await;
     let mut final_state = state.borrow().clone();
     match result {
-        Ok(code) => {
-            final_state.exited = true;
-            final_state.exit_code = code;
-        }
+        Ok(code) => final_state.exit_code = code,
         Err(error) => final_state.error = Some(format!("终端失败：{error:#}")),
     }
     // Retain the child/Job and ownership on cleanup failure. A later explicit close
@@ -362,6 +349,7 @@ async fn supervise(
                 if let Ok(mut out) = output.lock() {
                     out.eof = true;
                 }
+                final_state.exited = true;
                 final_state.cleaned = true;
                 state.send_replace(final_state);
                 return;
@@ -379,6 +367,68 @@ async fn supervise(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn failed_helper_protocol_reports_exit_after_job_close() {
+        let mut cmd = ProcessCommand::new(std::env::current_exe().unwrap());
+        cmd.arg("--list")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        let child = ManagedChild::spawn(&mut cmd).unwrap();
+        let (_commands, receive) = mpsc::channel(1);
+        let (_closing, close) = watch::channel(false);
+        let (state, current) = watch::channel(State::default());
+        let output = Arc::default();
+        supervise(
+            child,
+            Message::Start {
+                shell: "unused".into(),
+                cwd: "unused".into(),
+                cols: 80,
+                rows: 24,
+                no_profile: true,
+            },
+            receive,
+            close,
+            state,
+            Arc::clone(&output),
+            Arc::default(),
+        )
+        .await;
+        let state = current.borrow();
+        assert!(state.error.is_some() && state.exited && state.cleaned);
+        assert!(output.lock().unwrap().eof);
+    }
+
+    #[test]
+    fn osc7_and_partial_osc9_share_an_output_chunk() {
+        let cwd = Mutex::new(None);
+        let output = Arc::default();
+        let (mut osc7, mut osc9) = (Vec::new(), Vec::new());
+        for (data, expected) in [
+            (
+                &b"\x1b]7;file:///C:/first\x07\x1b]9;9;D:\\sec"[..],
+                r"C:\first",
+            ),
+            (&b"ond\x07"[..], r"D:\second"),
+        ] {
+            record(
+                &Event::Output {
+                    data: data.to_vec(),
+                },
+                &output,
+                &cwd,
+                &mut osc7,
+                &mut osc9,
+            )
+            .unwrap();
+            assert_eq!(cwd.lock().unwrap().as_deref(), Some(expected));
+        }
+        assert_eq!(
+            launch_path(Path::new(r"\\?\UNC\server\share\dir")),
+            Path::new(r"\\server\share\dir")
+        );
+    }
     #[test]
     fn discovery_selects_powershell_7_then_system_powershell_then_cmd() {
         let cwd = tempfile::tempdir().unwrap();

@@ -118,6 +118,7 @@ pub fn display_path(path: &Path) -> String {
     backend::display_path(path)
 }
 
+#[cfg(windows)]
 fn is_windows_drive_path(path: &str) -> bool {
     let bytes = path.as_bytes();
     bytes.len() >= 3
@@ -128,10 +129,14 @@ fn is_windows_drive_path(path: &str) -> bool {
 
 fn normalize_cwd(raw: &str) -> Option<String> {
     let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed.contains('\0') {
+    if trimmed.is_empty() || raw.chars().any(char::is_control) {
         return None;
     }
+    #[cfg(windows)]
     let stripped = trimmed.strip_prefix(r"\\?\").unwrap_or(trimmed);
+    #[cfg(not(windows))]
+    let stripped = trimmed;
+    #[cfg(windows)]
     if is_windows_drive_path(stripped) {
         let normalized = stripped.replace('/', "\\");
         let clean = if normalized.len() > 3 {
@@ -289,6 +294,9 @@ fn extract_osc7_cwd(tail: &mut Vec<u8>, chunk: &[u8]) -> Option<String> {
             if let Some(slash_idx) = uri_rest.iter().position(|&b| b == b'/')
                 && let Some(decoded) = percent_decode_path(&uri_rest[slash_idx..])
             {
+                #[cfg(not(windows))]
+                let candidate = &decoded;
+                #[cfg(windows)]
                 let candidate = decoded
                     .strip_prefix('/')
                     .filter(|rest| is_windows_drive_path(rest))
@@ -569,16 +577,6 @@ impl Terminals {
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
     }
-    pub fn list(&self, project_id: &str) -> Result<Response> {
-        let mut terminals = self
-            .entries
-            .values()
-            .filter(|t| t.info.project_id == project_id)
-            .map(|t| t.snapshot(true))
-            .collect::<Result<Vec<_>>>()?;
-        terminals.sort_by(|a, b| a.id.cmp(&b.id));
-        Ok(Response::Terminals { terminals })
-    }
     fn get(&self, id: &str) -> Result<Arc<Terminal>> {
         self.entries
             .get(id)
@@ -587,15 +585,17 @@ impl Terminals {
     }
     pub fn read(&self, id: &str, after: f64) -> Result<Response> {
         let t = self.get(id)?;
-        if let Some(error) = &t.backend.state.borrow().error {
-            bail!("{error}");
-        }
         let info = t.snapshot(false)?;
         let output = t
             .output
             .lock()
             .map_err(|_| anyhow::anyhow!("终端输出锁异常"))?;
         let (data, next, has_more, truncated) = output.read(after)?;
+        if data.is_empty()
+            && let Some(error) = &t.backend.state.borrow().error
+        {
+            bail!("{error}");
+        }
         Ok(Response::TerminalOutput {
             terminal: info,
             data,
@@ -605,6 +605,26 @@ impl Terminals {
             truncated,
         })
     }
+}
+
+pub async fn list(registry: &SharedTerminals, project_id: &str) -> Result<Response> {
+    let entries: Vec<_> = registry
+        .lock()
+        .map_err(|_| anyhow::anyhow!("终端锁异常"))?
+        .entries
+        .values()
+        .filter(|t| t.info.project_id == project_id)
+        .cloned()
+        .collect();
+    tokio::task::spawn_blocking(move || {
+        let mut terminals = entries
+            .iter()
+            .map(|t| t.snapshot(true))
+            .collect::<Result<Vec<_>>>()?;
+        terminals.sort_by(|a, b| a.id.cmp(&b.id));
+        Ok(Response::Terminals { terminals })
+    })
+    .await?
 }
 
 pub async fn create(
@@ -859,6 +879,51 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn terminal_reads_final_output_before_reporting_failure() {
+        let (terminals, _commands, _close) = input_fixture();
+        let mut terminals = terminals.lock().unwrap();
+        let terminal = Arc::get_mut(terminals.entries.get_mut("input").unwrap()).unwrap();
+        let (_tx, rx) = watch::channel(State {
+            exited: true,
+            cleaned: true,
+            error: Some("helper failed".into()),
+            ..State::default()
+        });
+        terminal.backend.state = rx;
+        {
+            let mut out = terminal.output.lock().unwrap();
+            out.append(b"last bytes");
+            out.eof = true;
+        }
+        let Response::TerminalOutput {
+            data,
+            next,
+            terminal,
+            ..
+        } = terminals.read("input", 0.0).unwrap()
+        else {
+            panic!("expected terminal output")
+        };
+        assert_eq!(data, b"last bytes");
+        assert!(terminal.exited);
+        assert_eq!(
+            terminals.read("input", next).unwrap_err().to_string(),
+            "helper failed"
+        );
+    }
+
+    #[test]
+    fn cwd_rejects_controls_and_uses_host_drive_syntax() {
+        for raw in ["/a\nb", "/a\t", "\r/a", "/a\u{85}b"] {
+            assert!(normalize_cwd(raw).is_none());
+        }
+        assert_eq!(
+            normalize_cwd("C:/Work/"),
+            cfg!(windows).then(|| r"C:\Work".to_owned())
+        );
+    }
+
+    #[tokio::test]
     async fn full_input_queue_rejects_without_requesting_close_or_sending_more_input() {
         let (terminals, mut receive, close) = input_fixture();
         let terminal = terminals.lock().unwrap().get("input").unwrap();
@@ -1007,7 +1072,14 @@ mod tests {
         );
         assert_eq!(
             extract_osc7_cwd(&mut tail, b"\x1b]7;file://HOST/C:/Users/my%20app/\x07"),
-            Some(r"C:\Users\my app".to_owned())
+            Some(
+                if cfg!(windows) {
+                    r"C:\Users\my app"
+                } else {
+                    "/C:/Users/my app"
+                }
+                .to_owned()
+            )
         );
         let mut osc9_tail = Vec::new();
         assert_eq!(
@@ -1016,11 +1088,11 @@ mod tests {
         );
         assert_eq!(
             extract_osc9_9_cwd(&mut osc9_tail, b"\\Dir\\\x07PS> "),
-            Some(r"C:\Work\Sub\Dir".to_owned())
+            cfg!(windows).then(|| r"C:\Work\Sub\Dir".to_owned())
         );
         assert_eq!(
             extract_osc9_9_cwd(&mut osc9_tail, b"\x1b]9;9;C:\\\x1b\\"),
-            Some(r"C:\".to_owned())
+            cfg!(windows).then(|| r"C:\".to_owned())
         );
         assert_eq!(
             parse_lsof_cwd("p1234\nfcwd\nn/Users/demo/project/\n"),

@@ -41,6 +41,13 @@ impl IdleProbe {
     pub(super) fn disabled() -> Self {
         Self { inner: None }
     }
+    async fn confirm_live_idle(&self) -> Option<bool> {
+        let probe = self.clone();
+        tokio::task::spawn_blocking(move || probe.confirm_idle(true))
+            .await
+            .ok()
+            .flatten()
+    }
     pub(super) fn confirm_idle(&self, live_verify: bool) -> Option<bool> {
         let inner = self.inner.as_ref()?;
         if inner.closed.load(Ordering::Acquire) {
@@ -989,7 +996,7 @@ async fn supervise(
                                     {
                                         output_ended = true;
                                     }
-                                    if idle.confirm_idle(true) != Some(true) {
+                                    if idle.confirm_live_idle().await != Some(true) {
                                         if let Some(tx) = reply.take() {
                                             let _ = tx.send(Err(CommandError::ForegroundBusy));
                                         }
@@ -1013,7 +1020,7 @@ async fn supervise(
                             {
                                 output_ended = true;
                             }
-                            if idle.confirm_idle(true) != Some(true) {
+                            if idle.confirm_live_idle().await != Some(true) {
                                 if let Some(tx) = reply.take() {
                                     let _ = tx.send(Err(CommandError::ForegroundBusy));
                                 }

@@ -177,6 +177,34 @@ enum CliWireResponse {
     },
 }
 
+#[cfg(windows)]
+fn shim_matches(exe: &Path, shim: &Path) -> std::io::Result<bool> {
+    let meta = match shim.symlink_metadata() {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(e),
+    };
+    if !meta.is_file()
+        || latte_work_platform::fs::is_link(&meta)
+        || meta.len() != exe.metadata()?.len()
+    {
+        return Ok(false);
+    }
+    let shim = latte_work_platform::fs::open_regular_file(shim)?;
+    let exe = std::fs::File::open(exe)?;
+    if latte_work_windows_security::file_identity(&shim)?
+        == latte_work_windows_security::file_identity(&exe)?
+    {
+        return Ok(true);
+    }
+    fn digest(mut file: std::fs::File) -> std::io::Result<sha2::digest::Output<Sha256>> {
+        let mut hash = Sha256::new();
+        std::io::copy(&mut file, &mut hash)?;
+        Ok(hash.finalize())
+    }
+    Ok(digest(shim)? == digest(exe)?)
+}
+
 /// Provision the agent CLI and bind its private endpoint before issuing session tokens.
 pub async fn provision_and_bind(state_dir: &Path) -> Result<latte_work_platform::ipc::Listener> {
     use latte_work_platform::{fs::PrivateDir, ipc::Endpoint};
@@ -192,7 +220,7 @@ pub async fn provision_and_bind(state_dir: &Path) -> Result<latte_work_platform:
         std::fs::rename(link, &shim)?;
     }
     #[cfg(windows)]
-    {
+    if !shim_matches(&exe, &shim)? {
         // Prefer a link to the current image. A private staged copy also supports
         // installs on a different volume. Rename publishes only a complete image.
         let staging = tempfile::tempdir_in(private_bin.path())?;
@@ -289,6 +317,8 @@ pub fn configure_agent_command(
     if !bin_dir.join(CLI_BINARY_NAME).exists() {
         return;
     }
+    #[cfg(windows)]
+    let bin_dir = crate::agent_environment::cli_path(&bin_dir);
     let existing_path = command
         .as_std()
         .get_envs()
@@ -1580,6 +1610,15 @@ mod tests {
         let shim = root.join(BIN_DIR_NAME).join("latte-continue.exe");
         assert!(shim.is_file());
         drop(listener);
+        // Deny delete sharing so an unnecessary replacement would fail.
+        use std::os::windows::fs::OpenOptionsExt;
+        let pinned = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(1)
+            .open(&shim)
+            .unwrap();
+        drop(provision_and_bind(&root).await.unwrap());
+        drop(pinned);
         std::fs::remove_file(&shim).unwrap();
         std::fs::write(&shim, b"old shim").unwrap();
         let listener = provision_and_bind(&root).await.unwrap();
@@ -1598,7 +1637,11 @@ mod tests {
         let paths: Vec<_> = std::env::split_paths(vars["PATH"]).collect();
         assert_eq!(
             paths,
-            [root.join("bin"), r"C:\Tools".into(), r"D:\bin".into()]
+            [
+                crate::agent_environment::cli_path(&root.join("bin")),
+                r"C:\Tools".into(),
+                r"D:\bin".into()
+            ]
         );
         assert_eq!(
             verify_caller_token(
@@ -1607,6 +1650,16 @@ mod tests {
             ),
             Some(Some("session-test".into()))
         );
+        // The staged executable is the test harness. cmd must resolve its bare name through PATH.
+        let child = tokio::process::Command::new("cmd.exe")
+            .args(["/D", "/C", "latte-continue --list"])
+            .env("PATH", vars["PATH"])
+            .current_dir(state.path())
+            .output()
+            .await
+            .unwrap();
+        assert!(child.status.success());
+        assert!(String::from_utf8_lossy(&child.stdout).contains("windows_cli_reprovisions_shim"));
         let endpoint = Endpoint::open(Path::new(vars[ENV_SOCKET])).unwrap();
         let (peer, server) =
             tokio::join!(endpoint.connect(Duration::from_secs(2)), listener.accept());

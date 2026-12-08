@@ -297,15 +297,21 @@ fn main() -> std::process::ExitCode {
         std::process::ExitCode::SUCCESS
     }
 }
+fn is_cli_shim(path: &Path) -> bool {
+    path.file_stem().is_some_and(|stem| {
+        if cfg!(windows) {
+            stem.eq_ignore_ascii_case("latte-continue")
+        } else {
+            stem == "latte-continue"
+        }
+    })
+}
 async fn entry() -> Result<()> {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     let cli = std::env::args_os()
         .next()
         .map(PathBuf::from)
-        .is_some_and(|path| {
-            path.file_stem()
-                .is_some_and(|stem| stem == "latte-continue")
-        });
+        .is_some_and(|path| is_cli_shim(&path));
     let explicit = args.first().is_some_and(|arg| arg == "internal-cli");
     if cli || explicit {
         let args = args
@@ -593,6 +599,8 @@ async fn serve(endpoint: &Endpoint) -> Result<()> {
         });
     }
     let mut clients = tokio::task::JoinSet::new();
+    let mut controls = tokio::task::JoinSet::new();
+    let (cancel, _) = tokio::sync::watch::channel(());
     let active_connections = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let active_connections_done = Arc::new(tokio::sync::Notify::new());
     let control_connections = Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -614,10 +622,10 @@ async fn serve(endpoint: &Endpoint) -> Result<()> {
         tokio::time::interval_at(tokio::time::Instant::now() + check_period, check_period);
     orphan_check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut upgrade_shutdown = false;
-    loop {
+    let accept_result: Result<()> = loop {
         tokio::select! {
             result=listener.accept()=>{
-                let stream = match result { Ok(stream) => stream, Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => continue, Err(e) => return Err(e.into()) };
+                let stream = match result { Ok(stream) => stream, Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => continue, Err(e) => break Err(e.into()) };
                 let service=service.clone();
                 active_connections.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 control_connections.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -630,10 +638,11 @@ async fn serve(endpoint: &Endpoint) -> Result<()> {
                     done: control_connections_done.clone(),
                 };
                 let frames = in_flight_frames.clone();
-                clients.spawn(async move {
+                let mut cancelled = cancel.subscribe();
+                controls.spawn(async move {
                     let _guard = guard;
                     let _control_guard = control_guard;
-                    if let Err(e) = connection_tracked(stream, service, frames).await {
+                    if let Err(e) = connection_until(stream, service, frames, cancelled.changed()).await {
                         tracing::warn!(
                             target: "latte_work_server::connection",
                             "client connection ended with error: {e:#}"
@@ -642,7 +651,7 @@ async fn serve(endpoint: &Endpoint) -> Result<()> {
                 });
             },
             cli_res=cli_listener.accept()=>{
-                let stream = match cli_res { Ok(stream) => stream, Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => continue, Err(e) => return Err(e.into()) };
+                let stream = match cli_res { Ok(stream) => stream, Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => continue, Err(e) => break Err(e.into()) };
                 let dir_clone = canonical_dir.clone();
                 let srv_clone = service.clone();
                 active_connections.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -670,17 +679,18 @@ async fn serve(endpoint: &Endpoint) -> Result<()> {
                         server_id = %service.server_id,
                         "control socket removed while idle; exiting"
                     );
-                    break;
+                    break Ok(());
                 }
             },
+            _=controls.join_next(), if !controls.is_empty()=>{},
             _=clients.join_next(), if !clients.is_empty()=>{},
-            _=shutdown.recv()=>break,
+            _=shutdown.recv()=>break Ok(()),
             _=service.lifecycle.shutdown.notified()=>{
                 upgrade_shutdown = true;
-                break;
+                break Ok(());
             },
         }
-    }
+    };
     // Fence requests on existing connections as well as new accepts. If an
     // in-flight dispatch will not yield, cancel its connection before fencing.
     if let Ok(mut admission) =
@@ -688,11 +698,14 @@ async fn serve(endpoint: &Endpoint) -> Result<()> {
     {
         *admission = true;
     } else {
+        cancel.send_replace(());
         clients.shutdown().await;
+        while controls.join_next().await.is_some() {}
         *service.lifecycle.draining.write().await = true;
     }
     watcher_task.abort();
-    drain_service(&service, &active_connections, &active_connections_done).await?;
+    let _ = watcher_task.await;
+    let drained = drain_service(&service, &active_connections, &active_connections_done).await;
     if upgrade_shutdown {
         // Give already-connected local bridges (`connect-local`) a bounded window
         // to forward concurrent requests in transit and flush structured
@@ -713,9 +726,12 @@ async fn serve(endpoint: &Endpoint) -> Result<()> {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
     }
+    cancel.send_replace(());
     clients.shutdown().await;
+    while controls.join_next().await.is_some() {}
     cli_tools::cleanup_token(dir);
-    Ok(())
+    drained?;
+    accept_result
 }
 async fn drain_service(
     service: &Service,
@@ -976,12 +992,13 @@ async fn send_pushed_event(
 }
 
 fn spawn_connection_push_task(
+    workers: &mut tokio::task::JoinSet<()>,
     service: Service,
     subs: Arc<Mutex<ConnectionSubscriptions>>,
     sub_wake: Arc<tokio::sync::Notify>,
     out_tx: OutFrameSender,
-) -> tokio::task::JoinHandle<()> {
-    tokio::spawn(async move {
+) -> tokio::task::AbortHandle {
+    workers.spawn(async move {
         let mut immediate_focus_poll = false;
         let mut retry_backoff = false;
         loop {
@@ -1306,22 +1323,21 @@ fn resolve_request_provider_cache(
 type HelloAnchorSlot = Mutex<Option<(tokio::time::Instant, std::time::SystemTime)>>;
 
 fn bridge_writer_adapter(
+    workers: &mut tokio::task::JoinSet<()>,
     out_tx: OutFrameSender,
-) -> (peer_sessions::BridgeWriter, tokio::task::JoinHandle<()>) {
+) -> (peer_sessions::BridgeWriter, tokio::task::AbortHandle) {
     let (peer_tx, mut peer_rx) =
         tokio::sync::mpsc::channel::<(Vec<u8>, Option<oneshot::Sender<()>>)>(64);
-    let task = tokio::spawn(async move {
+    let task = workers.spawn(async move {
         while let Some((bytes, ack)) = peer_rx.recv().await {
             let (out_ack_tx, out_ack_rx) = oneshot::channel();
             if out_tx.send((bytes, Some(out_ack_tx))).is_err() {
                 break;
             }
-            if let Some(done) = ack {
-                tokio::spawn(async move {
-                    if matches!(out_ack_rx.await, Ok(Ok(()))) {
-                        let _ = done.send(());
-                    }
-                });
+            if let Some(done) = ack
+                && matches!(out_ack_rx.await, Ok(Ok(())))
+            {
+                let _ = done.send(());
             }
         }
     });
@@ -1603,13 +1619,60 @@ async fn connection(stream: Stream, service: Service) -> Result<()> {
     )
     .await
 }
+#[cfg(test)]
 async fn connection_tracked(
     stream: Stream,
     service: Service,
     in_flight_frames: Arc<std::sync::atomic::AtomicUsize>,
 ) -> Result<()> {
+    connection_until(
+        stream,
+        service,
+        in_flight_frames,
+        std::future::pending::<()>(),
+    )
+    .await
+}
+async fn connection_until(
+    stream: Stream,
+    service: Service,
+    in_flight_frames: Arc<std::sync::atomic::AtomicUsize>,
+    cancelled: impl Future,
+) -> Result<()> {
     let caller_liveness = peer_sessions::CallerLiveness::from_stream(&stream)?;
-    let _release_liveness = peer_sessions::ReleaseCallerLiveness(caller_liveness.clone());
+    let release = peer_sessions::ReleaseCallerLiveness(caller_liveness.clone());
+    let mut workers = tokio::task::JoinSet::new();
+    let mut mux_tasks = tokio::task::JoinSet::new();
+    let result = tokio::select! {
+        result = connection_io(stream, service, in_flight_frames, caller_liveness, &mut workers, &mut mux_tasks) => result,
+        _ = cancelled => Ok(()),
+    };
+    drop(release);
+    workers.abort_all();
+    mux_tasks.shutdown().await;
+    workers.shutdown().await;
+    result
+}
+
+fn spawn_connection_worker(
+    workers: &mut tokio::task::JoinSet<()>,
+    future: impl Future<Output = Result<()>> + Send + 'static,
+) -> oneshot::Receiver<Result<()>> {
+    let (send, recv) = oneshot::channel();
+    workers.spawn(async move {
+        let _ = send.send(future.await);
+    });
+    recv
+}
+
+async fn connection_io(
+    stream: Stream,
+    service: Service,
+    in_flight_frames: Arc<std::sync::atomic::AtomicUsize>,
+    caller_liveness: peer_sessions::CallerLiveness,
+    workers: &mut tokio::task::JoinSet<()>,
+    mux_tasks: &mut tokio::task::JoinSet<()>,
+) -> Result<()> {
     let (reader, mut writer) = stream.into_split();
     let mut lines = FramedRead::new(reader, LinesCodec::new_with_max_length(MAX_FRAME));
     let ready = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -1621,7 +1684,7 @@ async fn connection_tracked(
         tokio::sync::mpsc::unbounded_channel::<(Vec<u8>, Option<oneshot::Sender<Result<()>>>)>();
     let (seq_tx, mut seq_rx) = tokio::sync::mpsc::channel::<PrebufferedFrame>(32);
     let writer_server_id = service.server_id.clone();
-    let writer_task = tokio::spawn(async move {
+    let writer_task = spawn_connection_worker(workers, async move {
         while let Some((bytes, ack)) = out_rx.recv().await {
             let outcome = match tokio::time::timeout(Duration::from_secs(15), async {
                 writer.write_all(&bytes).await?;
@@ -1671,7 +1734,7 @@ async fn connection_tracked(
     let seq_providers = Arc::clone(&conn_providers);
     let seq_out = out_tx.clone();
     let seq_liveness = caller_liveness.clone();
-    let seq_dispatch_task = tokio::spawn(async move {
+    let seq_dispatch_task = spawn_connection_worker(workers, async move {
         while let Some(PrebufferedFrame {
             line,
             received_at,
@@ -1749,11 +1812,11 @@ async fn connection_tracked(
         Ok::<_, anyhow::Error>(())
     });
 
-    let mut mux_tasks = tokio::task::JoinSet::new();
     let subs: Arc<Mutex<ConnectionSubscriptions>> = Arc::default();
     let sub_wake = Arc::new(tokio::sync::Notify::new());
     let sub_handle: ConnectionSubHandle = (Arc::clone(&subs), Arc::clone(&sub_wake));
     let push_task = spawn_connection_push_task(
+        workers,
         service.clone(),
         Arc::clone(&subs),
         Arc::clone(&sub_wake),
@@ -1763,12 +1826,13 @@ async fn connection_tracked(
     const MAX_PREBUFFERED_FRAMES: usize = 256;
     const MAX_PREBUFFERED_BYTES: usize = 4 * MAX_FRAME;
     let mut _peer_registration: Option<peer_sessions::BridgeRegistration> = None;
-    let mut _peer_adapter_task: Option<tokio::task::JoinHandle<()>> = None;
+    let mut _peer_adapter_task: Option<tokio::task::AbortHandle> = None;
     let mut read_error: Option<anyhow::Error> = None;
     let mut pending_seq = std::collections::VecDeque::<PrebufferedFrame>::new();
     let mut pending_bytes = 0usize;
     let mut reader_eof = false;
     loop {
+        while workers.try_join_next().is_some() {}
         while mux_tasks.try_join_next().is_some() {}
         if reader_eof && pending_seq.is_empty() {
             break;
@@ -1836,7 +1900,7 @@ async fn connection_tracked(
                                 host_name,
                             } => {
                                 let (peer_writer, adapter_task) =
-                                    bridge_writer_adapter(out_tx.clone());
+                                    bridge_writer_adapter(workers, out_tx.clone());
                                 match service.peer_hub.register_bridge(
                                     host_id,
                                     host_name,
@@ -2002,7 +2066,8 @@ async fn connection_tracked(
                             host_id,
                             host_name,
                         } => {
-                            let (peer_writer, adapter_task) = bridge_writer_adapter(out_tx.clone());
+                            let (peer_writer, adapter_task) =
+                                bridge_writer_adapter(workers, out_tx.clone());
                             match service
                                 .peer_hub
                                 .register_bridge(host_id, host_name, peer_writer)
@@ -2054,7 +2119,6 @@ async fn connection_tracked(
         task.abort();
     }
     push_task.abort();
-    let _ = push_task.await;
     let seq_res = seq_dispatch_task.await?;
     while mux_tasks.join_next().await.is_some() {}
     drop(out_tx);
@@ -3131,10 +3195,7 @@ async fn dispatch_admitted(
         }
         Request::Terminals { project_id } => {
             db(&s.database, |d| d.project(&project_id))?;
-            s.terminals
-                .lock()
-                .map_err(|_| anyhow::anyhow!("终端锁异常"))?
-                .list(&project_id)?
+            terminal::list(&s.terminals, &project_id).await?
         }
         Request::ReadTerminal { terminal_id, after } => s
             .terminals
@@ -5061,6 +5122,12 @@ async fn dispatch_admitted(
                             baseline.image_chunk(&path, offset).await
                         } else {
                             task_changes::validate_path(&path)?;
+                            managed_recovery::ManagedRecoveryExclusions::load_for_path(
+                                &s.database,
+                                root,
+                            )
+                            .await?
+                            .require_visible(root, &path)?;
                             let mut target = root.to_path_buf();
                             for component in Path::new(&path).components() {
                                 target.push(component);
@@ -5102,7 +5169,7 @@ async fn dispatch_admitted(
                             None
                         } else {
                             Some(
-                                managed_recovery::ManagedRecoveryExclusions::load_live(
+                                managed_recovery::ManagedRecoveryExclusions::load_for_path(
                                     &s.database,
                                     &repo_root,
                                 )
@@ -5183,7 +5250,14 @@ async fn dispatch_admitted(
             if !allowed {
                 bail!("请先将项目外文件或目录添加为此项目的来源");
             }
-            sources::preview(&target, offset).await?
+            let root = canonical_project
+                .as_deref()
+                .filter(|root| target.starts_with(root))
+                .unwrap_or_else(|| target.parent().unwrap_or(&target));
+            let exclusions =
+                managed_recovery::ManagedRecoveryExclusions::load_for_path(&s.database, root)
+                    .await?;
+            sources::preview_excluding(root, &target, offset, &exclusions).await?
         }
         Request::PreviewMessageImage {
             project_id,
@@ -5209,6 +5283,16 @@ async fn dispatch_admitted(
             // so a reply can neither gain nor resurrect persisted access by
             // rendering an image. The image-only gate plus the bounded
             // preview pipeline keeps the exposure to decodable raster data.
+            let root = target.parent().context("消息图片需要指向具体文件")?;
+            let exclusions =
+                managed_recovery::ManagedRecoveryExclusions::load_for_path(&s.database, root)
+                    .await?;
+            let relative = latte_work_platform::paths::relative_text(target.strip_prefix(root)?)?;
+            exclusions.require_visible(root, &relative)?;
+            anyhow::ensure!(
+                tokio::fs::metadata(&target).await?.is_file(),
+                "消息图片需要指向具体文件"
+            );
             let data = sources::preview(&target, offset).await?;
             let Response::SourcePreview { mime_type, .. } = &data else {
                 bail!("消息图片需要指向具体文件");
@@ -5220,7 +5304,7 @@ async fn dispatch_admitted(
         }
         Request::ReadFile { project_id, path } => {
             let p = s.read_pool.read(move |d| d.project(&project_id)).await?;
-            let exclusions = managed_recovery::ManagedRecoveryExclusions::load_live(
+            let exclusions = managed_recovery::ManagedRecoveryExclusions::load_for_path(
                 &s.database,
                 Path::new(&p.path),
             )
@@ -5492,6 +5576,110 @@ mod send_admission_tests {
             server_id: "fixture".into(),
             providers: Arc::new(Mutex::new(providers::ProviderStore::open(dir).unwrap())),
             peer_hub: peer_sessions::PeerHub::default(),
+        }
+    }
+
+    #[test]
+    fn cli_shim_uses_host_filename_case_rules() {
+        assert!(is_cli_shim(Path::new("latte-continue")));
+        assert_eq!(is_cli_shim(Path::new("LATTE-CONTINUE.EXE")), cfg!(windows));
+        assert!(!is_cli_shim(Path::new("latte-continue-server.exe")));
+    }
+
+    #[tokio::test]
+    async fn cancelled_connection_joins_workers_and_releases_server_lock() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = prepare_dir(root.path()).unwrap();
+        let service = service(&dir);
+        let owners = Arc::strong_count(&service.lifecycle);
+        let ep = Endpoint::prepare(&dir).unwrap();
+        let listener = ep.bind().await.unwrap();
+        let (server, client) = tokio::join!(listener.accept(), ep.connect(Duration::from_secs(3)));
+        let (stop, stopped) = oneshot::channel();
+        let task = tokio::spawn(connection_until(
+            server.unwrap(),
+            service.clone(),
+            Arc::default(),
+            stopped,
+        ));
+        let (reader, mut writer) = client.unwrap().into_split();
+        let mut hello = serde_json::to_vec(&Request::Hello { version: VERSION }).unwrap();
+        hello.push(b'\n');
+        writer.write_all(&hello).await.unwrap();
+        let mut lines = FramedRead::new(reader, LinesCodec::new());
+        let reply = lines.next().await.unwrap().unwrap();
+        assert!(matches!(
+            serde_json::from_str(&reply).unwrap(),
+            Response::Hello { .. }
+        ));
+        // Keep the sequential RPC suspended inside the daemon's admission fence until cancellation.
+        let _file_gate = service.file_admission.write().await;
+        let mut frame = serde_json::to_vec(&Request::ClearMessageQueue {
+            session_id: "unused".into(),
+        })
+        .unwrap();
+        frame.push(b'\n');
+        writer.write_all(&frame).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while service.lifecycle.draining.try_write().is_ok() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        drop(listener);
+        assert!(matches!(
+            ep.try_lock_server(),
+            Err(std::fs::TryLockError::WouldBlock)
+        ));
+        stop.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(2), task)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert!(service.lifecycle.draining.try_write().is_ok());
+        assert_eq!(Arc::strong_count(&service.lifecycle), owners);
+        let _lock = ep.try_lock_server().unwrap();
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn source_and_message_previews_exclude_managed_recovery() {
+        let state = tempfile::tempdir().unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let service = service(state.path());
+        let project = db(&service.database, |d| d.add_project(root.path())).unwrap();
+        let (volume, file_id) = latte_work_platform::fs::directory_identity(root.path()).unwrap();
+        let (_guard, record) = managed_recovery::prepare_store(
+            &service.database,
+            root.path(),
+            latte_work_platform::fs::project::FileIdentity { volume, file_id },
+        )
+        .unwrap();
+        let file = record.namespace_path.join("owner.json");
+        assert!(file.is_file());
+        let path = file.to_str().unwrap().to_owned();
+        for request in [
+            Request::PreviewSource {
+                project_id: project.id.clone(),
+                session_id: None,
+                path: path.clone(),
+                offset: 0,
+            },
+            Request::PreviewMessageImage {
+                project_id: project.id,
+                path,
+                offset: 0,
+            },
+        ] {
+            let err = dispatch(&service, request, &mut Default::default())
+                .await
+                .unwrap_err();
+            assert!(
+                err.to_string().to_lowercase().contains("managed undo"),
+                "{err:#}"
+            );
         }
     }
 

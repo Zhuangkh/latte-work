@@ -126,7 +126,7 @@ below launch owned processes and restore only explicitly requested project files
   Assignment failure leaves the child suspended; the caller kills/reaps it. Resume
   failure closes the Job and kills the root. Platform has kill-on-drop enabled
   before spawn, including failures after CreateProcess succeeds.
-- Thread snapshots are limited to 65,536 entries. Matching threads are opened with
+- Thread snapshots are limited to 1,048,576 entries and 64 matched child threads. Matching threads are opened with
   suspend/resume and limited-query rights, rechecked for owner PID, and held before
   resumption. CREATE_SUSPENDED must produce a prior suspension count of one;
   unexpected counts fail instead of pretending launch succeeded. This is for owned

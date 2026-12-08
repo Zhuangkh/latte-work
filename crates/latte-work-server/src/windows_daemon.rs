@@ -68,7 +68,13 @@ fn definition(exe: &Path, state: &Path, host: &Path, sid: &str) -> Result<String
             .is_some_and(|n| n.eq_ignore_ascii_case("latte-continue-server.exe")),
         "Install the standalone binary under its distribution name latte-continue-server.exe"
     );
-    let args = format!("{} {}", quoted(exe)?, quoted(state)?);
+    latte_work_platform::paths::absolute(exe)?;
+    let host = crate::agent_environment::cli_path(host);
+    let args = format!(
+        "{} {}",
+        quoted(&crate::agent_environment::cli_path(exe))?,
+        quoted(&crate::agent_environment::cli_path(state))?
+    );
     Ok(format!(
         r#"<?xml version="1.0" encoding="UTF-16"?>
 <Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
@@ -147,64 +153,128 @@ async fn install(endpoint: &Endpoint, name: &str) -> Result<()> {
     );
     Ok(())
 }
-async fn status(endpoint: &Endpoint) -> Result<Option<String>> {
-    let stream = match endpoint.connect(Duration::from_secs(2)).await {
+struct DaemonStatus {
+    stream: Stream,
+    server_id: String,
+    draining: bool,
+}
+fn transient_status_io(error: &std::io::Error) -> bool {
+    use std::io::ErrorKind::*;
+    ipc::daemon_absent(error)
+        || matches!(
+            error.kind(),
+            TimedOut
+                | UnexpectedEof
+                | BrokenPipe
+                | ConnectionReset
+                | ConnectionAborted
+                | NotConnected
+        )
+}
+async fn status(endpoint: &Endpoint) -> Result<Option<DaemonStatus>> {
+    let mut stream = match endpoint.connect(Duration::from_secs(2)).await {
         Ok(s) => s,
-        Err(e) if ipc::daemon_absent(&e) => return Ok(None),
+        Err(e) if transient_status_io(&e) => return Ok(None),
         Err(e) => return Err(e.into()),
     };
-    ensure!(
-        matches!(
-            endpoint.try_lock_server(),
-            Err(std::fs::TryLockError::WouldBlock)
-        ),
-        "Server does not own its state lock"
-    );
-    match super::upgrade::exchange(stream, &Request::ServerStatus).await? {
+    // A retiring responder may have closed between connect and the lock check.
+    // Keep a free lock through the probe so a replacement cannot answer for it.
+    let free_lock = match endpoint.try_lock_server() {
+        Err(std::fs::TryLockError::WouldBlock) => None,
+        Ok(lock) => Some(lock),
+        Err(e) => return Err(e.into()),
+    };
+    use futures_util::{SinkExt, StreamExt};
+    use tokio_util::codec::{Framed, LinesCodec, LinesCodecError};
+    let request = serde_json::to_string(&Request::ServerStatus)?;
+    let probe = async {
+        let mut frames = Framed::new(&mut stream, LinesCodec::new_with_max_length(4096));
+        frames.send(request).await?;
+        frames.next().await.transpose()
+    };
+    let line = match tokio::time::timeout(Duration::from_secs(3), probe).await {
+        Ok(Ok(Some(line))) => line,
+        Err(_) | Ok(Ok(None)) => return Ok(None),
+        Ok(Err(LinesCodecError::Io(e))) if transient_status_io(&e) => return Ok(None),
+        Ok(Err(e)) => return Err(e.into()),
+    };
+    ensure!(free_lock.is_none(), "Server does not own its state lock");
+    match serde_json::from_str(&line)? {
         Response::ServerStatus {
             server_id,
-            draining: false,
+            draining,
             ..
-        } => Ok(Some(server_id)),
-        _ => bail!("Server is draining or returned an incompatible status"),
+        } => Ok(Some(DaemonStatus {
+            stream,
+            server_id,
+            draining,
+        })),
+        _ => bail!("Incompatible server status"),
     }
 }
-async fn start(endpoint: &Endpoint) -> Result<()> {
-    if status(endpoint).await?.is_some() {
-        return Ok(());
-    }
-    match endpoint.try_lock_server() {
-        Ok(lock) => {
-            drop(lock);
-            let name = task_name(endpoint)?;
-            ensure!(
-                task_action("/Query", &name).await? && task_action("/Run", &name).await?,
-                "{SETUP}"
-            );
-        }
-        Err(std::fs::TryLockError::WouldBlock) => {}
-        Err(e) => return Err(e.into()),
-    }
+async fn start_with(
+    endpoint: &Endpoint,
+    run_task: impl AsyncFnOnce() -> Result<()>,
+) -> Result<Stream> {
     tokio::time::timeout(Duration::from_secs(12), async {
+        let mut launch = Some(run_task);
         loop {
-            if status(endpoint).await?.is_some() {
-                return Ok::<(), anyhow::Error>(());
+            if let Some(DaemonStatus {
+                stream,
+                draining: false,
+                ..
+            }) = status(endpoint).await?
+            {
+                return Ok::<_, anyhow::Error>(stream);
+            }
+            if launch.is_some() {
+                match endpoint.try_lock_server() {
+                    Ok(lock) => {
+                        drop(lock);
+                        if let Some(run) = launch.take() {
+                            run().await?;
+                        }
+                    }
+                    Err(std::fs::TryLockError::WouldBlock) => (),
+                    Err(e) => return Err(e.into()),
+                }
             }
             tokio::time::sleep(Duration::from_millis(150)).await;
         }
     })
     .await
-    .context(SETUP)??;
-    Ok(())
+    .context(SETUP)?
 }
 pub(super) async fn connect_remote(endpoint: &Endpoint) -> Result<Stream> {
-    match endpoint.connect(Duration::from_secs(2)).await {
-        Ok(s) => Ok(s),
-        Err(e) if ipc::daemon_absent(&e) => {
-            start(endpoint).await?;
-            Ok(endpoint.connect(Duration::from_secs(2)).await?)
+    start_with(endpoint, async || {
+        let name = task_name(endpoint)?;
+        ensure!(
+            task_action("/Query", &name).await? && task_action("/Run", &name).await?,
+            "{SETUP}"
+        );
+        Ok(())
+    })
+    .await
+}
+fn status_json(name: &str, registered: bool, status: Option<&DaemonStatus>) -> serde_json::Value {
+    serde_json::json!({
+        "task": name,
+        "registration": if registered { "registered" } else { "absent_or_unavailable" },
+        "reachable": status.is_some(),
+        "server_id": status.map(|s| &s.server_id),
+        "draining": status.map(|s| s.draining),
+    })
+}
+async fn wait_stopped(endpoint: &Endpoint) -> Result<()> {
+    let until = Instant::now() + Duration::from_secs(10);
+    loop {
+        match endpoint.try_lock_server() {
+            Ok(_) => return Ok(()),
+            Err(std::fs::TryLockError::WouldBlock) if Instant::now() < until => {
+                tokio::time::sleep(Duration::from_millis(100)).await
+            }
+            Err(e) => return Err(e.into()),
         }
-        Err(e) => Err(e.into()),
     }
 }
 pub(super) async fn run(args: &[OsString]) -> Result<()> {
@@ -223,40 +293,28 @@ pub(super) async fn run(args: &[OsString]) -> Result<()> {
             .await?,
             "Cannot unregister current-user task {name}"
         ),
-        "start" => start(&endpoint).await?,
+        "start" => drop(connect_remote(&endpoint).await?),
         "status" => {
             let registered = task_action("/Query", &name).await?;
-            let server_id = status(&endpoint).await?;
-            println!(
-                "{}",
-                serde_json::json!({"task":name,"registration":if registered{"registered"}else{"absent_or_unavailable"},"reachable":server_id.is_some(),"server_id":server_id})
-            );
+            let state = status(&endpoint).await?;
+            println!("{}", status_json(&name, registered, state.as_ref()));
         }
         "stop" => {
-            let Some(server_id) = status(&endpoint).await? else {
-                let _lock=endpoint.try_lock_server().context("Server lock is held but its control pipe is unavailable; retry stop after startup")?;
-                return Ok(());
-            };
+            if let Some(DaemonStatus {
+                stream,
+                server_id,
+                draining: false,
+            }) = status(&endpoint).await?
             {
-                let stream = endpoint.connect(Duration::from_secs(2)).await?;
                 match super::upgrade::exchange(stream, &Request::PrepareUpgrade { server_id })
                     .await?
                 {
-                    Response::UpgradeReady => {}
+                    Response::UpgradeReady => (),
                     Response::Error { message, .. } => bail!("{message}"),
                     _ => bail!("Unexpected shutdown response"),
-                };
-                let until = Instant::now() + Duration::from_secs(10);
-                loop {
-                    match endpoint.try_lock_server() {
-                        Ok(_) => break,
-                        Err(std::fs::TryLockError::WouldBlock) if Instant::now() < until => {
-                            tokio::time::sleep(Duration::from_millis(100)).await
-                        }
-                        Err(e) => return Err(e.into()),
-                    }
                 }
             }
+            wait_stopped(&endpoint).await?;
         }
         _ => unreachable!(),
     }
@@ -284,9 +342,95 @@ mod tests {
         assert!(desc.contains(
             r#""C:\Program Files\latte-continue-server.exe" "C:\space &amp; unicode 工具\state""#
         ));
+        let verbatim = definition(
+            Path::new(r"\\?\C:\Program Files\latte-continue-server.exe"),
+            Path::new(r"\\?\C:\space & unicode 工具\state"),
+            Path::new(r"\\?\C:\state\daemon\continue-task-host.exe"),
+            "S-1-5-21-100",
+        )
+        .unwrap();
+        assert_eq!(verbatim, desc);
+        for unc in [
+            r"\\host\share\latte-continue-server.exe",
+            r"\\?\UNC\host\share\latte-continue-server.exe",
+        ] {
+            assert!(definition(Path::new(unc), path, path, "sid").is_err());
+        }
         assert!(desc.contains("<RunLevel>LeastPrivilege</RunLevel>"));
         assert_eq!(quoted(Path::new("C:\\")).unwrap(), "\"C:\\\\\"");
     }
+    async fn answer_status(listener: &ipc::Listener, draining: bool) {
+        use futures_util::StreamExt;
+        use tokio::io::AsyncWriteExt;
+        use tokio_util::codec::{FramedRead, LinesCodec};
+        let (reader, mut writer) = listener.accept().await.unwrap().into_split();
+        let line = FramedRead::new(reader, LinesCodec::new_with_max_length(4096))
+            .next()
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            serde_json::from_str(&line).unwrap(),
+            Request::ServerStatus
+        ));
+        let mut response = serde_json::to_vec(&Response::ServerStatus {
+            server_id: "fixture".into(),
+            build_id: "build".into(),
+            draining,
+        })
+        .unwrap();
+        response.push(b'\n');
+        writer.write_all(&response).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn start_retries_closed_and_draining_probes_then_runs_one_replacement() {
+        let dir = tempfile::tempdir().unwrap();
+        let ep = Endpoint::prepare(&super::super::prepare_dir(dir.path()).unwrap()).unwrap();
+        let old = ep.bind().await.unwrap();
+        let drain = async {
+            drop(old.accept().await.unwrap());
+            answer_status(&old, true).await;
+            drop(old);
+        };
+        let (launch, launched) = tokio::sync::oneshot::channel();
+        let replace = async {
+            launched.await.unwrap();
+            let new = ep.bind().await.unwrap();
+            answer_status(&new, false).await;
+        };
+        let start = start_with(&ep, async move || {
+            launch.send(()).unwrap();
+            Ok(())
+        });
+        let ((), (), result) = tokio::join!(drain, replace, start);
+        result.unwrap();
+    }
+
+    #[tokio::test]
+    async fn draining_status_is_reported_and_stop_waits_for_the_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let ep = Endpoint::prepare(&super::super::prepare_dir(dir.path()).unwrap()).unwrap();
+        let listener = ep.bind().await.unwrap();
+        let (state, ()) = tokio::join!(status(&ep), answer_status(&listener, true));
+        let value = status_json("test", true, state.unwrap().as_ref());
+        assert_eq!(value["draining"], true);
+        assert_eq!(value["reachable"], true);
+        assert_eq!(value["server_id"], "fixture");
+        let stopped = wait_stopped(&ep);
+        tokio::pin!(stopped);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), &mut stopped)
+                .await
+                .is_err()
+        );
+        drop(listener);
+        tokio::time::timeout(Duration::from_secs(2), stopped)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+
     #[tokio::test]
     async fn status_of_isolated_empty_endpoint_is_absent() {
         let dir = tempfile::tempdir().unwrap();

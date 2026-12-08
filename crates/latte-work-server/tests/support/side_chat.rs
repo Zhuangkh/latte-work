@@ -2904,7 +2904,11 @@ async fn claude_side_chat_disables_cron_on_fork_and_resume_while_main_keeps_cron
     );
     let process =
         Host::spawn_with_removed_environment(directory.path(), &[], &["CLAUDE_CODE_DISABLE_CRON"]);
-    let host = Host { directory, process };
+    let host = Host {
+        directory,
+        process,
+        environment: Vec::new(),
+    };
     host.wait_ready().await;
     let root = tempfile::tempdir().unwrap();
     let mut client = host.client().await;
