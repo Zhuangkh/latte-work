@@ -3056,7 +3056,7 @@ impl FrozenTurn {
         }
         if self.changes.undo_unavailable.as_deref() == Some(WINDOWS_NON_GIT_UNDO) {
             self.changes.undo_unavailable = Some(LEGACY_WINDOWS_UNDO_REASON.into());
-        } else if self.changes.undo_unavailable.is_none() && !self.undo_assessed_v1 {
+        } else if self.changes.undo_unavailable.is_none() {
             let reason = || -> Result<Option<String>> {
                 let before = self.before.materialized()?;
                 let after = self.after.materialized()?;

@@ -137,7 +137,10 @@ async fn finished(client: &mut Client, session: &str, status: &str) -> Value {
                 json!({"method":"poll", "session_id":session,"after":0}),
             )
             .await;
-            if result["session"]["status"] == status {
+            if result["session"]["status"] == status
+                && (!matches!(status, "completed" | "stopped" | "interrupted")
+                    || result["session"]["agent_session_busy"] != true)
+            {
                 return result;
             }
             assert_ne!(result["session"]["status"], "failed", "{result}");

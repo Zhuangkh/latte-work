@@ -4350,9 +4350,10 @@ impl Store {
                 && changes.undo == latte_work_protocol::TurnUndoStatus::Ready
             {
                 // Newly frozen turns record the assessment made against materialized
-                // snapshots. Older turns may need their immutable manifest inspected.
+                // snapshots. Inline legacy rows and unassessed object-backed rows still
+                // project missing Windows metadata without mutating stored events.
                 let projection = self.db.query_row(
-                    "SELECT COALESCE(json_extract(data,'$.undo_assessed_v1'),0), json_extract(data,'$.changes.undo_unavailable') FROM turn_changes WHERE session_id=?1 AND request_id=?2 AND data IS NOT NULL",
+                    "SELECT COALESCE(json_extract(data,'$.undo_assessed_v1'),0), CASE WHEN json_type(data,'$.before.root_identity.windows_v1') IS NOT NULL AND json_type(data,'$.before.windows_files_v1') IS NULL AND json_type(data,'$.after.windows_files_v1') IS NULL THEN '此历史快照缺少 Windows 文件权限元数据，不能撤销' ELSE json_extract(data,'$.changes.undo_unavailable') END FROM turn_changes WHERE session_id=?1 AND request_id=?2 AND data IS NOT NULL",
                     params![session, changes.request_id], |row| Ok((row.get::<_, bool>(0)?, row.get::<_, Option<String>>(1)?)),
                 ).optional()?;
                 if let Some((assessed, reason)) = projection {
