@@ -158,36 +158,28 @@ fn if_present<T>(result: Result<T>) -> Result<Option<T>> {
         Err(error) => Err(error),
     }
 }
-async fn inventory_directory(root: &Path, path: &Path) -> Result<Option<tokio::fs::ReadDir>> {
+fn inventory_directory(root: &Path, path: &Path) -> Result<Option<std::fs::ReadDir>> {
     if_present(
-        async {
-            no_symlink_ancestors(root, path.strip_prefix(root)?)?;
-            Ok(tokio::fs::read_dir(path).await?)
-        }
-        .await,
+        no_symlink_ancestors(root, path.strip_prefix(root)?).and_then(|()| Ok(path.read_dir()?)),
     )
 }
-async fn inventory_entry_type(
+fn inventory_entry_metadata(
     root: &Path,
-    entry: &tokio::fs::DirEntry,
-) -> Result<Option<std::fs::FileType>> {
-    if_present(
-        async {
-            let kind = entry.file_type().await?;
-            if !kind.is_symlink() {
-                let path = entry.path();
-                no_symlink_ancestors(root, path.strip_prefix(root)?)?;
-                files::resolve(
-                    root,
-                    path.strip_prefix(root)?
-                        .to_str()
-                        .context("文件路径不是 UTF-8")?,
-                )?;
-            }
-            Ok(kind)
+    canonical_root: &Path,
+    entry: &std::fs::DirEntry,
+) -> Result<Option<std::fs::Metadata>> {
+    let path = entry.path();
+    if_present((|| {
+        let metadata = path.symlink_metadata()?;
+        if !latte_work_platform::fs::is_link(&metadata) {
+            no_symlink_ancestors(root, path.strip_prefix(root)?)?;
+            anyhow::ensure!(
+                path.canonicalize()?.starts_with(canonical_root),
+                "拒绝访问指向项目外部的路径"
+            );
         }
-        .await,
-    )
+        Ok(metadata)
+    })())
 }
 fn decode_git_paths(
     bytes: &[u8],
@@ -247,6 +239,21 @@ async fn inventory_with(
         }
         return Ok((visible, a || partial));
     }
+    let root = root.to_owned();
+    let excluded = excluded.map(Path::to_owned);
+    let exclusions = exclusions.clone();
+    tokio::task::spawn_blocking(move || {
+        ordinary_inventory(&root, &canonical, excluded.as_deref(), &exclusions)
+    })
+    .await?
+}
+fn ordinary_inventory(
+    root: &Path,
+    canonical_root: &Path,
+    excluded: Option<&Path>,
+    exclusions: &ManagedRecoveryExclusions,
+) -> Result<(Vec<String>, bool)> {
+    let deadline = std::time::Instant::now() + Duration::from_secs(12);
     let mut directories = vec![root.to_path_buf()];
     let mut paths = Vec::new();
     let mut truncated = false;
@@ -258,12 +265,15 @@ async fn inventory_with(
         } else {
             continue;
         }
-        let Some(mut entries) = inventory_directory(root, &directory).await? else {
+        anyhow::ensure!(std::time::Instant::now() < deadline, "读取任务变更基线超时");
+        let Some(entries) = inventory_directory(root, &directory)? else {
             continue;
         };
-        while let Some(entry) =
-            if_present(entries.next_entry().await.map_err(Into::into))?.flatten()
-        {
+        for entry in entries {
+            anyhow::ensure!(std::time::Instant::now() < deadline, "读取任务变更基线超时");
+            let Some(entry) = if_present(entry.map_err(Into::into))? else {
+                continue;
+            };
             let name = entry.file_name();
             let Some(name) = name.to_str() else {
                 truncated = true;
@@ -284,23 +294,14 @@ async fn inventory_with(
             }
             let relative =
                 latte_work_platform::paths::relative_text(entry.path().strip_prefix(root)?)?;
-            if let Some(metadata) = if_present(entry.path().symlink_metadata().map_err(Into::into))?
-            {
-                if latte_work_platform::fs::is_link(&metadata) {
-                    truncated = true;
-                    continue;
-                }
-            } else {
+            let Some(kind) = inventory_entry_metadata(root, canonical_root, &entry)? else {
+                continue;
+            };
+            if latte_work_platform::fs::is_link(&kind) {
+                truncated = true;
                 continue;
             }
             if exclusions.contains(root, &relative)? {
-                continue;
-            }
-            let Some(kind) = inventory_entry_type(root, &entry).await? else {
-                continue;
-            };
-            if kind.is_symlink() {
-                truncated = true;
                 continue;
             }
             let path = entry.path();
@@ -1532,7 +1533,7 @@ fn verify_contained_regular_parent(
                 }
                 Err(err) => return Err(err.into()),
             };
-            if meta.file_type().is_symlink() || !meta.is_dir() {
+            if latte_work_platform::fs::is_link(&meta) || !meta.is_dir() {
                 checked_dirs.insert(cur, false);
                 bail!("拒绝访问指向项目外部的路径");
             }
@@ -1578,9 +1579,10 @@ struct SnapshotDelta {
     unavailable: Option<String>,
 }
 
-#[cfg(windows)]
-const WINDOWS_NON_GIT_UNDO: &str =
+pub(crate) const WINDOWS_NON_GIT_UNDO: &str =
     "Windows 普通目录支持变更快照和差异；撤销需要同卷 NTFS Git 恢复目录";
+pub(crate) const LEGACY_WINDOWS_UNDO_REASON: &str =
+    "此旧版普通目录快照未完整评估 Windows 撤销条件，无法验证；请手动核对";
 
 #[cfg(windows)]
 pub(crate) async fn windows_undo_git_dir(root: &Path) -> Result<Option<std::path::PathBuf>> {
@@ -1928,6 +1930,11 @@ impl Snapshot {
             let mut new_objects = 0usize;
             let mut any_dir_sync_needed = false;
 
+            #[cfg(windows)]
+            let directory = storage
+                .map(latte_work_platform::fs::PrivateDir::prepare)
+                .transpose()?
+                .map(std::sync::Arc::new);
             for path in &paths {
                 let path = path.as_str();
                 if snapshot.files.contains_key(path) {
@@ -1987,7 +1994,7 @@ impl Snapshot {
                     let _ = (&mut cache_hits, &mut new_objects, &mut any_dir_sync_needed);
                     let capture_root = root.to_owned();
                     let capture_path = path.to_owned();
-                    let capture_storage = storage.map(Path::to_owned);
+                    let capture_storage = directory.clone();
                     let Some(captured) = if_present(
                         tokio::task::spawn_blocking(move || {
                             backend::capture_file(
@@ -2602,6 +2609,8 @@ pub(crate) fn validate_path(path: &str) -> Result<()> {
 /// Retain only changed bytes after completion; historical previews never read live files.
 #[derive(Clone, Serialize, Deserialize)]
 pub struct FrozenTurn {
+    #[serde(default)]
+    undo_assessed_v1: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     full_summary: Option<SummaryData>,
     pub changes: latte_work_protocol::TurnChanges,
@@ -2806,6 +2815,7 @@ impl FrozenTurn {
             None
         };
         Ok(Self {
+            undo_assessed_v1: true,
             full_summary,
             changes: latte_work_protocol::TurnChanges {
                 request_id,
@@ -2952,6 +2962,7 @@ impl FrozenTurn {
             }
         };
         Ok(Self {
+            undo_assessed_v1: self.undo_assessed_v1,
             full_summary: self.full_summary.clone(),
             changes: {
                 let mut changes = self.changes.clone();
@@ -3043,13 +3054,27 @@ impl FrozenTurn {
                 Some("Conflicting Windows Undo recovery intents".into());
             return;
         }
-        #[cfg(windows)]
         if self.changes.undo_unavailable.as_deref() == Some(WINDOWS_NON_GIT_UNDO) {
+            self.changes.undo_unavailable = Some(LEGACY_WINDOWS_UNDO_REASON.into());
+        } else if self.changes.undo_unavailable.is_none() && !self.undo_assessed_v1 {
+            let reason = || -> Result<Option<String>> {
+                let before = self.before.materialized()?;
+                let after = self.after.materialized()?;
+                for snapshot in [&before, &after] {
+                    if matches!(snapshot.root_identity, Some(Identity::Windows { .. }))
+                        && snapshot.files.iter().any(|(p, bytes)| {
+                            bytes.is_some() && !snapshot.windows_files_v1.contains_key(p)
+                        })
+                    {
+                        return Ok(Some(
+                            "此历史快照缺少 Windows 文件权限元数据，不能撤销".into(),
+                        ));
+                    }
+                }
+                Ok(backend::undo_reason(&before, &after))
+            };
             self.changes.undo_unavailable =
-                Some("此旧版普通目录快照未完整评估 Windows 撤销条件，无法验证；请手动核对".into());
-        }
-        if self.changes.undo_unavailable.is_none() {
-            self.changes.undo_unavailable = backend::undo_reason(&self.before, &self.after);
+                reason().unwrap_or_else(|_| Some("无法验证历史快照，不能撤销".into()));
         }
     }
     /// The caller transfers admission to its blocking worker before invoking this.
@@ -3348,65 +3373,59 @@ pub async fn workspace_summary(
     };
     // Count the net HEAD-to-worktree diff once, including both staged and unstaged
     // edits. An unborn repository has no HEAD, so compare against its empty index.
-    let stats = match files::git(
-        root,
-        &[
-            "diff",
-            "HEAD",
-            "--numstat",
-            "--no-ext-diff",
-            "--no-textconv",
-            "--",
-            ".",
-        ],
-    )
-    .await
-    {
+    let veto = files::private_rename_paths(root, exclusions).await?;
+    let options = [
+        "--relative",
+        "--numstat",
+        "-z",
+        "--no-ext-diff",
+        "--no-textconv",
+        "--",
+        ".",
+    ];
+    let diff = |revision: Option<&'static str>| {
+        let mut args = vec!["diff"];
+        args.extend(revision);
+        args.extend(options);
+        async move { files::git(root, &args).await }
+    };
+    let stats = match diff(Some("HEAD")).await {
         Ok(stats) => vec![stats],
         Err(_) => {
             files::git(root, &["rev-parse", "--is-inside-work-tree"]).await?;
-            vec![
-                files::git(
-                    root,
-                    &[
-                        "diff",
-                        "--cached",
-                        "--numstat",
-                        "--no-ext-diff",
-                        "--no-textconv",
-                        "--",
-                        ".",
-                    ],
-                )
-                .await?,
-                files::git(
-                    root,
-                    &[
-                        "diff",
-                        "--numstat",
-                        "--no-ext-diff",
-                        "--no-textconv",
-                        "--",
-                        ".",
-                    ],
-                )
-                .await?,
-            ]
+            vec![diff(Some("--cached")).await?, diff(None).await?]
         }
     };
     for (stats, partial) in stats {
         result.truncated |= partial;
-        for line in stats.lines() {
-            let mut columns = line.splitn(3, '\t');
-            match (
-                columns.next().and_then(|v| v.parse::<u32>().ok()),
-                columns.next().and_then(|v| v.parse::<u32>().ok()),
-            ) {
-                (Some(a), Some(r)) => {
-                    result.added += a;
-                    result.removed += r;
-                }
-                _ => result.binary_files += 1,
+        let complete = stats.rfind('\0').map_or("", |end| &stats[..=end]);
+        let mut records = complete.split_terminator('\0');
+        while let Some(record) = records.next() {
+            let mut columns = record.splitn(3, '\t');
+            let added = columns.next().context("Invalid Git numstat record")?;
+            let removed = columns.next().context("Invalid Git numstat record")?;
+            let path = columns.next().context("Missing Git numstat path")?;
+            // A renamed or copied file has an empty path followed by its two NUL-delimited endpoints.
+            let (path, previous) = if path.is_empty() {
+                let (Some(old), Some(new)) = (records.next(), records.next()) else {
+                    result.truncated = true;
+                    break;
+                };
+                (new, Some(old))
+            } else {
+                (path, None)
+            };
+            let hidden = |path: &str| -> Result<bool> {
+                Ok(veto.contains(path) || exclusions.contains(root, path)?)
+            };
+            if hidden(path)? || previous.map(hidden).transpose()?.unwrap_or(false) {
+                continue;
+            }
+            if (added, removed) == ("-", "-") {
+                result.binary_files += 1;
+            } else {
+                result.added += added.parse::<u32>()?;
+                result.removed += removed.parse::<u32>()?;
             }
         }
     }
@@ -3750,6 +3769,7 @@ mod tests {
         assert!(serde_json::to_vec(&full).unwrap().len() > latte_work_protocol::MAX_FRAME);
         let object = snapshot_storage::save_json(&root, &full).unwrap();
         let turn = FrozenTurn {
+            undo_assessed_v1: false,
             full_summary: Some(SummaryData::Object(object)),
             changes: latte_work_protocol::TurnChanges {
                 request_id: "many".into(),
@@ -4028,24 +4048,17 @@ mod tests {
     async fn ordinary_inventory_skips_entries_and_queued_directories_deleted_after_enumeration() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("gone.txt"), "gone").unwrap();
-        let mut entries = tokio::fs::read_dir(dir.path()).await.unwrap();
-        let entry = entries.next_entry().await.unwrap().unwrap();
+        let entry = dir.path().read_dir().unwrap().next().unwrap().unwrap();
         std::fs::remove_file(entry.path()).unwrap();
         assert!(
-            inventory_entry_type(dir.path(), &entry)
-                .await
+            inventory_entry_metadata(dir.path(), &dir.path().canonicalize().unwrap(), &entry)
                 .unwrap()
                 .is_none()
         );
         let queued = dir.path().join("queued");
         std::fs::create_dir(&queued).unwrap();
         std::fs::remove_dir(&queued).unwrap();
-        assert!(
-            inventory_directory(dir.path(), &queued)
-                .await
-                .unwrap()
-                .is_none()
-        );
+        assert!(inventory_directory(dir.path(), &queued).unwrap().is_none());
         std::fs::write(dir.path().join("kept.txt"), "kept").unwrap();
         assert_eq!(
             inventory(dir.path()).await.unwrap(),

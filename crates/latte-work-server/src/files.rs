@@ -104,10 +104,12 @@ pub fn browse_directories(path: Option<&str>) -> Result<latte_work_protocol::Res
             break;
         }
         let entry = entry?;
-        let is_dir = match entry.file_type() {
-            Ok(ft) if ft.is_dir() => true,
-            Ok(ft) if ft.is_symlink() => entry.path().metadata().is_ok_and(|m| m.is_dir()),
-            _ => false,
+        let is_dir = match entry.path().symlink_metadata() {
+            Ok(meta) if latte_work_platform::fs::is_link(&meta) => {
+                entry.path().metadata().is_ok_and(|target| target.is_dir())
+            }
+            Ok(meta) => meta.is_dir(),
+            Err(_) => false,
         };
         if !is_dir {
             continue;
@@ -175,26 +177,32 @@ pub fn list_excluding(
             continue;
         }
         let relative = latte_work_platform::paths::relative_text(&Path::new(path).join(&name))?;
-        if exclusions.contains(root, &relative)? {
-            continue;
-        }
-        if entries.len() >= 1000 {
-            break;
-        }
-        let Ok(ft) = entry.file_type() else {
+        let Ok(metadata) = entry.path().symlink_metadata() else {
             continue;
         };
-        let is_directory = if ft.is_symlink() {
+        let is_directory = if latte_work_platform::fs::is_link(&metadata) {
             let Ok(target) = entry.path().canonicalize() else {
                 continue;
             };
-            if !target.starts_with(&canonical_root) {
+            let Ok(relative_target) = target.strip_prefix(&canonical_root) else {
+                continue;
+            };
+            if exclusions.contains(
+                &canonical_root,
+                &latte_work_platform::paths::relative_text(relative_target)?,
+            )? {
                 continue;
             }
             target.is_dir()
         } else {
-            ft.is_dir()
+            if exclusions.contains(root, &relative)? {
+                continue;
+            }
+            metadata.is_dir()
         };
+        if entries.len() >= 1000 {
+            break;
+        }
         entries.push(FileEntry {
             name,
             path: relative,

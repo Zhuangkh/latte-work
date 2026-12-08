@@ -1,4 +1,5 @@
 //! Source inventories come only from explicit reference manifests and observed tools.
+use crate::managed_recovery::ManagedRecoveryExclusions;
 use anyhow::{Context, Result, bail};
 use latte_work_protocol::{EventKind, FileEntry, SourceKind, TaskSource};
 use std::{path::Path, time::Duration};
@@ -95,7 +96,19 @@ pub fn event_sources(event: &EventKind) -> Vec<TaskSource> {
     }
 }
 pub async fn preview(target: &Path, offset: u64) -> Result<latte_work_protocol::Response> {
+    let root = target.parent().unwrap_or(target);
+    preview_excluding(root, target, offset, &ManagedRecoveryExclusions::empty()).await
+}
+/// The caller supplies the authorized preview root and its verified exclusions.
+pub async fn preview_excluding(
+    root: &Path,
+    target: &Path,
+    offset: u64,
+    exclusions: &ManagedRecoveryExclusions,
+) -> Result<latte_work_protocol::Response> {
     tokio::time::timeout(Duration::from_secs(5), async {
+        let relative = latte_work_platform::paths::relative_text(target.strip_prefix(root)?)?;
+        exclusions.require_visible(root, &relative)?;
         let metadata = tokio::fs::metadata(target).await?;
         if metadata.is_dir() {
             if offset != 0 {
@@ -123,6 +136,12 @@ pub async fn preview(target: &Path, offset: u64) -> Result<latte_work_protocol::
                 let path = entry.path();
                 // Never follow a directory symlink into a different preview scope.
                 if latte_work_platform::fs::is_link(&path.symlink_metadata()?) {
+                    continue;
+                }
+                if exclusions.contains(
+                    root,
+                    &latte_work_platform::paths::relative_text(path.strip_prefix(root)?)?,
+                )? {
                     continue;
                 }
                 let metadata = entry.metadata().await?;

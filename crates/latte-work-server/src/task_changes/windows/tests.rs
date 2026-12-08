@@ -25,6 +25,21 @@ async fn powershell(root: &Path, script: &str) -> String {
     );
     String::from_utf8(output).unwrap().trim().to_owned()
 }
+#[tokio::test]
+async fn case_only_rename_is_unavailable_before_restore() {
+    let project = tempfile::tempdir().unwrap();
+    let root = project.path();
+    std::fs::write(root.join("file.txt"), b"contents").unwrap();
+    let before = Snapshot::capture(root).await.unwrap();
+    std::fs::rename(root.join("file.txt"), root.join("FILE.txt")).unwrap();
+    let turn = frozen(root, before).await;
+    assert!(
+        turn.changes
+            .undo_unavailable
+            .as_deref()
+            .is_some_and(|reason| reason.contains("大小写"))
+    );
+}
 async fn metadata(root: &Path) -> String {
     powershell(root, "$ErrorActionPreference='Stop'; $p=Join-Path $env:LATTE_UNDO_TEST_ROOT 'dirty.txt'; (Get-Acl -LiteralPath $p).GetSecurityDescriptorSddlForm([Security.AccessControl.AccessControlSections]'Owner,Group,Access'); [int][IO.File]::GetAttributes($p)").await
 }

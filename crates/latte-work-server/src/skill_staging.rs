@@ -97,6 +97,8 @@ fn remove(path: &Path, depth: usize, count: &mut usize, budget: Option<&Budget>)
     if depth > 10 {
         bail!("技能暂存目录层数异常，请手动核对：{}", path.display());
     }
+    #[cfg(windows)]
+    clear_readonly(path, &path.symlink_metadata()?)?;
     for entry in std::fs::read_dir(path)? {
         check(budget)?;
         let entry = entry?;
@@ -117,6 +119,8 @@ fn remove(path: &Path, depth: usize, count: &mut usize, budget: Option<&Budget>)
         } else if metadata.is_dir() {
             remove(&entry.path(), depth + 1, count, budget)?;
         } else {
+            #[cfg(windows)]
+            clear_readonly(&entry.path(), &metadata)?;
             std::fs::remove_file(entry.path())?;
         }
     }
@@ -129,9 +133,47 @@ fn remove(path: &Path, depth: usize, count: &mut usize, budget: Option<&Budget>)
     Ok(())
 }
 
+#[cfg(windows)]
+fn clear_readonly(path: &Path, metadata: &std::fs::Metadata) -> Result<()> {
+    let mut permissions = metadata.permissions();
+    if permissions.readonly() {
+        #[expect(
+            clippy::permissions_set_readonly_false,
+            reason = "Windows FILE_ATTRIBUTE_READONLY"
+        )]
+        permissions.set_readonly(false);
+        use std::os::windows::fs::OpenOptionsExt;
+        // Open the entry itself, including directories, without following a replacement link.
+        std::fs::OpenOptions::new()
+            .access_mode(0x0100) // FILE_WRITE_ATTRIBUTES
+            .custom_flags(0x0200_0000 | 0x0020_0000) // BACKUP_SEMANTICS | OPEN_REPARSE_POINT
+            .open(path)?
+            .set_permissions(permissions)?;
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(windows)]
+    #[test]
+    fn removes_readonly_staged_files_and_directories() {
+        let parent = tempfile::tempdir().unwrap();
+        let stage = parent.path().join("stage");
+        let folder = stage.join("skill");
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(stage.join(LEASE), []).unwrap();
+        let file = folder.join("SKILL.md");
+        std::fs::write(&file, "skill").unwrap();
+        for path in [&file, &folder] {
+            let mut permissions = path.metadata().unwrap().permissions();
+            permissions.set_readonly(true);
+            std::fs::set_permissions(path, permissions).unwrap();
+        }
+        remove(&stage, 0, &mut 0, None).unwrap();
+        assert!(!stage.exists());
+    }
     #[cfg(unix)]
     #[test]
     fn recovers_abandoned_stages_but_preserves_active_unmarked_and_linked_paths() {

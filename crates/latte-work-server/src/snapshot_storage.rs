@@ -261,10 +261,20 @@ pub fn prepare(root: &Path) -> Result<PathBuf> {
 }
 /// Stream source files into immutable storage without retaining their contents in memory.
 #[cfg(windows)]
-pub fn capture_reader(storage: Option<&Path>, mut source: impl Read) -> Result<Contents> {
+pub fn capture_reader(
+    storage: Option<&latte_work_platform::fs::PrivateDir>,
+    mut source: impl Read + std::io::Seek,
+) -> Result<Contents> {
     let mut chunk = [0; 64 * 1024];
-    if let Some(root) = storage {
-        let directory = latte_work_platform::fs::PrivateDir::prepare(root)?;
+    if let Some(directory) = storage {
+        let root = directory.path();
+        let mut digest = Sha256::new();
+        let size = std::io::copy(&mut source, &mut digest)?;
+        let key = format!("{:x}", digest.finalize());
+        if let Some(object) = existing_object(root, &key, size) {
+            return Ok(Contents::Object(object));
+        }
+        source.rewind()?;
         let mut temp = directory.tempfile(".snapshot-", "")?;
         let mut writer = HashedWriter {
             output: BufWriter::new(temp.as_file_mut()),
@@ -279,8 +289,10 @@ pub fn capture_reader(storage: Option<&Path>, mut source: impl Read) -> Result<C
             writer.write_all(&chunk[..count])?;
         }
         writer.flush()?;
-        let key = format!("{:x}", writer.digest.clone().finalize());
-        let size = writer.size;
+        ensure!(
+            writer.size == size && format!("{:x}", writer.digest.clone().finalize()) == key,
+            "文件在快照采集时发生变化"
+        );
         drop(writer);
         Ok(Contents::Object(publish(temp, root, key, size)?))
     } else {
@@ -693,6 +705,48 @@ mod tests {
         let mut file = std::fs::OpenOptions::new().write(true).open(path).unwrap();
         file.write_all(b"x").unwrap();
         assert!(object.copy_to(&root.join("copy")).is_err());
+    }
+    #[cfg(windows)]
+    #[test]
+    fn windows_capture_reuses_the_object_without_a_tempfile() {
+        struct ExistingFile<'a> {
+            file: std::fs::File,
+            root: &'a Path,
+        }
+        impl Read for ExistingFile<'_> {
+            fn read(&mut self, bytes: &mut [u8]) -> std::io::Result<usize> {
+                assert!(self.root.read_dir()?.all(|entry| {
+                    !entry
+                        .unwrap()
+                        .file_name()
+                        .to_string_lossy()
+                        .starts_with(".snapshot-")
+                }));
+                self.file.read(bytes)
+            }
+        }
+        impl std::io::Seek for ExistingFile<'_> {
+            fn seek(&mut self, _: std::io::SeekFrom) -> std::io::Result<u64> {
+                panic!("a cache hit must not rewind to copy the file")
+            }
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let directory =
+            latte_work_platform::fs::PrivateDir::prepare(&temp.path().join("objects")).unwrap();
+        let path = temp.path().join("source");
+        std::fs::write(&path, vec![42; 512 * 1024]).unwrap();
+        let first = capture_reader(Some(&directory), std::fs::File::open(&path).unwrap()).unwrap();
+        let second = capture_reader(
+            Some(&directory),
+            ExistingFile {
+                file: std::fs::File::open(path).unwrap(),
+                root: directory.path(),
+            },
+        )
+        .unwrap();
+        assert!(
+            matches!((first, second), (Contents::Object(a), Contents::Object(b)) if a.key() == b.key())
+        );
     }
     #[tokio::test]
     async fn unmodified_large_file_deduplicates_without_creating_tempfiles() {

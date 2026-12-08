@@ -50,7 +50,8 @@ pub async fn file(
     version: Option<String>,
     sha256: Option<String>,
 ) -> Result<ImagePreviewChunk> {
-    let metadata = tokio::fs::symlink_metadata(path).await?;
+    let native = latte_work_platform::fs::open_regular_file(path)?;
+    let metadata = native.metadata()?;
     ensure!(
         metadata.is_file() && !latte_work_platform::fs::is_link(&metadata),
         "图片预览仅支持普通文件"
@@ -59,19 +60,15 @@ pub async fn file(
         metadata.len() <= LIMIT && offset <= metadata.len(),
         "图片过大或预览偏移无效"
     );
-    let native = latte_work_platform::fs::open_regular_file(path)?;
+    let initial_identity = identity(&metadata, &native)?;
     let mut file = tokio::fs::File::from_std(native.try_clone()?);
-    ensure!(
-        identity(&metadata, &native)? == identity(&file.metadata().await?, &native)?,
-        "图片在读取期间发生变化，请刷新"
-    );
     let mut header = [0; 512];
     let count = file.read(&mut header).await?;
     file.seek(std::io::SeekFrom::Start(offset)).await?;
     let mut data = Vec::new();
     (&mut file).take(65536).read_to_end(&mut data).await?;
     ensure!(
-        identity(&metadata, &native)? == identity(&file.metadata().await?, &native)?,
+        initial_identity == identity(&native.metadata()?, &native)?,
         "图片在读取期间发生变化，请刷新"
     );
     chunk(
@@ -79,7 +76,7 @@ pub async fn file(
         &header[..count],
         metadata.len(),
         offset,
-        version.unwrap_or(identity(&metadata, &native)?),
+        version.unwrap_or(initial_identity),
         sha256,
     )
 }

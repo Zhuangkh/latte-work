@@ -1490,14 +1490,14 @@ impl Store {
         }
         let project = Project {
             id: Uuid::new_v4().to_string(),
-            name: name.map(str::to_owned).unwrap_or_else(|| {
-                canonical
-                    .file_name()
-                    .unwrap_or_default()
-                    .to_str()
-                    .expect("canonical path checked as UTF-8")
-                    .to_owned()
-            }),
+            name: name
+                .unwrap_or_else(|| {
+                    canonical
+                        .file_name()
+                        .and_then(|name| name.to_str())
+                        .unwrap_or(path.trim())
+                })
+                .to_owned(),
             path,
         };
         self.db.execute(
@@ -4342,16 +4342,31 @@ impl Store {
     }
     fn event_for_display(&self, session: &str, data: &str) -> Result<EventKind> {
         let mut event: EventKind = serde_json::from_str(data)?;
-        if let EventKind::TurnChanges { changes } = &mut event
-            && changes.undo_unavailable.is_none()
-            && changes.undo == latte_work_protocol::TurnUndoStatus::Ready
-        {
-            // Project old Windows events without loading their byte snapshots into
-            // the history response. Durable events themselves remain unchanged.
-            changes.undo_unavailable = self.db.query_row(
-                "SELECT CASE WHEN json_type(data,'$.before.root_identity.windows_v1') IS NOT NULL AND json_type(data,'$.before.windows_files_v1') IS NULL AND json_type(data,'$.after.windows_files_v1') IS NULL THEN '此历史快照缺少 Windows 文件权限元数据，不能撤销' ELSE json_extract(data,'$.changes.undo_unavailable') END FROM turn_changes WHERE session_id=?1 AND request_id=?2 AND data IS NOT NULL",
-                params![session, changes.request_id], |row| row.get::<_, Option<String>>(0),
-            ).optional()?.flatten();
+        if let EventKind::TurnChanges { changes } = &mut event {
+            use crate::task_changes::{LEGACY_WINDOWS_UNDO_REASON, WINDOWS_NON_GIT_UNDO};
+            if changes.undo_unavailable.as_deref() == Some(WINDOWS_NON_GIT_UNDO) {
+                changes.undo_unavailable = Some(LEGACY_WINDOWS_UNDO_REASON.into());
+            } else if changes.undo_unavailable.is_none()
+                && changes.undo == latte_work_protocol::TurnUndoStatus::Ready
+            {
+                // Newly frozen turns record the assessment made against materialized
+                // snapshots. Older turns may need their immutable manifest inspected.
+                let projection = self.db.query_row(
+                    "SELECT COALESCE(json_extract(data,'$.undo_assessed_v1'),0), json_extract(data,'$.changes.undo_unavailable') FROM turn_changes WHERE session_id=?1 AND request_id=?2 AND data IS NOT NULL",
+                    params![session, changes.request_id], |row| Ok((row.get::<_, bool>(0)?, row.get::<_, Option<String>>(1)?)),
+                ).optional()?;
+                if let Some((assessed, reason)) = projection {
+                    changes.undo_unavailable = match reason.as_deref() {
+                        Some(WINDOWS_NON_GIT_UNDO) => Some(LEGACY_WINDOWS_UNDO_REASON.into()),
+                        None if !assessed => {
+                            self.turn_changes(session, &changes.request_id)?
+                                .changes
+                                .undo_unavailable
+                        }
+                        _ => reason,
+                    };
+                }
+            }
         }
         Ok(event)
     }
@@ -4641,6 +4656,67 @@ fn index_source(
 }
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn history_and_turn_project_object_backed_legacy_windows_undo() {
+        use super::*;
+        use crate::task_changes::{LEGACY_WINDOWS_UNDO_REASON, WINDOWS_NON_GIT_UNDO};
+        use serde_json::json;
+        let temp = tempfile::tempdir().unwrap();
+        let mut store = Store::open(&temp.path().join("state.sqlite")).unwrap();
+        let project = store.add_project(temp.path()).unwrap();
+        let session = store
+            .create_session(project.id, "claude".into())
+            .unwrap()
+            .id;
+        store
+            .begin(&session, "r", "edit", None, None, None, None)
+            .unwrap();
+        let snapshot = json!({"at":0.0, "root_identity":{"windows_v1":{"volume":1,"file_id":[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1]}}, "files":{"file.txt":[1]}, "truncated":false});
+        let object = crate::snapshot_storage::save_json(&store.snapshot_dir, &snapshot).unwrap();
+        let reference = json!({"at":0.0,"manifest":object,"files":{},"truncated":false});
+        let changes: latte_work_protocol::TurnChanges = serde_json::from_value(json!({"request_id":"r", "summary":{"entries":[],"added":0,"removed":0,"binary_files":0,"truncated":false}, "interrupted":false,"background_pending":false,"undo":"ready"})).unwrap();
+        let data = json!({"changes":changes,"before":reference,"after":reference}).to_string();
+        store
+            .db
+            .execute(
+                "INSERT INTO turn_changes(session_id,request_id,data) VALUES (?1,'r',?2)",
+                params![session, data],
+            )
+            .unwrap();
+        let reason = store
+            .turn_changes(&session, "r")
+            .unwrap()
+            .changes
+            .undo_unavailable
+            .unwrap();
+        assert!(reason.contains("Windows 文件权限"));
+        for (stored, expected) in [
+            (None, reason.as_str()),
+            (
+                Some(WINDOWS_NON_GIT_UNDO.to_owned()),
+                LEGACY_WINDOWS_UNDO_REASON,
+            ),
+        ] {
+            let mut changes = changes.clone();
+            changes.undo_unavailable = stored;
+            let event = serde_json::to_string(&EventKind::TurnChanges { changes }).unwrap();
+            let EventKind::TurnChanges { changes } =
+                store.event_for_display(&session, &event).unwrap()
+            else {
+                panic!("expected turn changes")
+            };
+            assert_eq!(changes.undo_unavailable.as_deref(), Some(expected));
+        }
+    }
+    #[test]
+    fn filesystem_root_project_uses_its_canonical_path_as_name() {
+        let temporary = tempfile::tempdir().unwrap();
+        let root = temporary.path().ancestors().last().unwrap();
+        let store = super::Store::open(&temporary.path().join("state.sqlite")).unwrap();
+        let project = store.add_named_project(root, None).unwrap();
+        assert!(!project.name.is_empty());
+        assert_eq!(project.name, project.path);
+    }
     #[test]
     fn update_project_validates_paths_conflicts_and_session_guards() {
         use super::*;

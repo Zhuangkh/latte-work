@@ -300,7 +300,7 @@ async fn verify_dot_git_access(canonical_root: &Path, canonical_repo: &Path) -> 
     let head_meta = tokio::fs::symlink_metadata(&head_path)
         .await
         .map_err(|err| git_meta_io_error(err, "Git 仓库路径元数据不完整"))?;
-    if head_meta.file_type().is_symlink() {
+    if latte_work_platform::fs::is_link(&head_meta) {
         tokio::fs::read_link(&head_path)
             .await
             .map_err(|err| git_meta_io_error(err, "Git 仓库路径元数据不完整"))?;
@@ -432,7 +432,10 @@ pub async fn resolve_repository(project_root: &Path, repo_path: Option<&str>) ->
     for component in Path::new(subpath).components() {
         cursor.push(component);
         let meta = repo_entry_metadata(&cursor).await?;
-        anyhow::ensure!(!meta.file_type().is_symlink(), "拒绝访问符号链接仓库路径");
+        anyhow::ensure!(
+            !latte_work_platform::fs::is_link(&meta),
+            "拒绝访问符号链接仓库路径"
+        );
     }
     let meta = repo_entry_metadata(&cursor).await?;
     anyhow::ensure!(meta.file_type().is_dir(), "子仓库路径不是目录");

@@ -49,7 +49,7 @@ fn native(metadata: &WindowsFile) -> ProjectMetadata {
 pub(super) fn capture_file(
     root: &Path,
     path: &str,
-    storage: Option<&Path>,
+    storage: Option<&latte_work_platform::fs::PrivateDir>,
 ) -> Result<CapturedFile> {
     let guard = ProjectPath::open(root, Path::new(path));
     let (file, mut reason) = match &guard {
@@ -94,16 +94,28 @@ pub(super) fn undo_reason(before: &Snapshot, after: &Snapshot) -> Option<String>
         .or(after.undo_unavailable.as_ref())
     {
         return Some(if reason == super::WINDOWS_NON_GIT_UNDO {
-            "此旧版普通目录快照未完整评估 Windows 撤销条件，无法验证；请手动核对".into()
+            super::LEGACY_WINDOWS_UNDO_REASON.into()
         } else {
             reason.clone()
         });
     }
+    let mut spellings = std::collections::HashMap::new();
     for snapshot in [before, after] {
         let mut identities = HashSet::new();
         for (path, bytes) in &snapshot.files {
             if bytes.is_none() {
                 continue;
+            }
+            // NTFS resolves path components case-insensitively by default. Include
+            // directory prefixes so a case-only directory rename is also refused.
+            for prefix in Path::new(path).ancestors().filter_map(Path::to_str) {
+                if let Some(previous) = spellings.insert(prefix.to_uppercase(), prefix)
+                    && previous != prefix
+                {
+                    return Some(format!(
+                        "快照包含仅大小写不同的路径，不能撤销：{previous} / {prefix}"
+                    ));
+                }
             }
             let Some(meta) = snapshot.windows_files_v1.get(path) else {
                 return Some("此历史快照缺少 Windows 文件权限元数据，不能撤销".into());

@@ -3,9 +3,15 @@
 use anyhow::Result;
 use std::path::Path;
 
+#[derive(Clone)]
 pub struct ManagedRecoveryExclusions {
     #[cfg(windows)]
-    stores: Vec<latte_work_platform::fs::project::ManagedRecoveryRoot>,
+    stores: std::sync::Arc<
+        [(
+            latte_work_platform::fs::project::FileIdentity,
+            latte_work_platform::fs::project::ManagedRecoveryRoot,
+        )],
+    >,
 }
 impl ManagedRecoveryExclusions {
     pub fn load(database: &crate::runtime::Database, root: &Path) -> Result<Self> {
@@ -22,56 +28,61 @@ impl ManagedRecoveryExclusions {
     /// Git may force-track paths below directories omitted by ordinary inventory.
     /// Discover their namespace ancestors before any live content/scoped diff read.
     pub async fn load_live(database: &crate::runtime::Database, root: &Path) -> Result<Self> {
-        let context = Self::load(database, root)?;
+        let context = Self::load_for_path(database, root).await?;
         #[cfg(windows)]
         {
-            use anyhow::{Context, bail};
-            let (inside, partial) =
-                match crate::files::git(root, &["rev-parse", "--is-inside-work-tree"]).await {
-                    Ok(result) => result,
-                    Err(error) if error.is::<crate::files::NotGitRepository>() => {
-                        return Ok(context);
+            let path = root.to_owned();
+            let context =
+                tokio::task::spawn_blocking(move || windows::scan(&path, context)).await??;
+            let (inside, _) = match crate::files::git(root, &["rev-parse", "--is-inside-work-tree"])
+                .await
+            {
+                Ok(result) => result,
+                Err(error) if error.is::<crate::files::NotGitRepository>() => return Ok(context),
+                Err(error) => return Err(error),
+            };
+            if inside.trim() != "true" {
+                return Ok(context);
+            }
+            let paths = windows::git_candidates(root).await?;
+            let root = root.to_owned();
+            tokio::task::spawn_blocking(move || {
+                for path in paths {
+                    latte_work_platform::paths::relative(Path::new(&path))?;
+                    match root.join(&path).symlink_metadata() {
+                        Ok(meta) if latte_work_platform::fs::is_link(&meta) => continue,
+                        Ok(_) => (),
+                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => (),
+                        Err(error) => return Err(error.into()),
                     }
-                    Err(error) => return Err(error),
-                };
-            if partial {
-                bail!("Git recovery exclusion discovery exceeds the read limit");
-            }
-            if inside.trim() == "true" {
-                let (prefix, prefix_partial) =
-                    crate::files::git(root, &["rev-parse", "--show-prefix"]).await?;
-                let (paths, paths_partial) = crate::files::git(
-                    root,
-                    &[
-                        "ls-files",
-                        "--cached",
-                        "--others",
-                        "--exclude-standard",
-                        "--full-name",
-                        "-z",
-                        "--",
-                        ".",
-                    ],
-                )
-                .await?;
-                if prefix_partial || paths_partial {
-                    bail!("Git recovery exclusion discovery exceeds the read limit");
+                    context.contains(&root, &path)?;
                 }
-                for path in paths.split('\0').filter(|path| !path.is_empty()) {
-                    let relative = path
-                        .strip_prefix(prefix.trim_end_matches('\n'))
-                        .context("Git path escaped the project prefix")?;
-                    context.contains(root, relative)?;
-                }
-            }
+                Ok(context)
+            })
+            .await?
         }
-        Ok(context)
+        #[cfg(unix)]
+        {
+            Ok(context)
+        }
     }
-    #[cfg(test)]
+    /// A scoped reader checks each requested path with this context before reading.
+    pub async fn load_for_path(database: &crate::runtime::Database, root: &Path) -> Result<Self> {
+        #[cfg(windows)]
+        {
+            let db = database.clone();
+            let root = root.to_owned();
+            tokio::task::spawn_blocking(move || windows::registered(&db, &root)).await?
+        }
+        #[cfg(unix)]
+        {
+            Self::load(database, root)
+        }
+    }
     pub fn empty() -> Self {
         Self {
             #[cfg(windows)]
-            stores: Vec::new(),
+            stores: Default::default(),
         }
     }
     /// Check existing ancestors by full file identity, including case aliases and
@@ -184,31 +195,123 @@ mod windows {
         crate::runtime::db(database, |store| store.register_windows_undo_store(&record))?;
         Ok((guard, record))
     }
-    pub fn load(
+    fn candidate(name: &str) -> bool {
+        name.eq_ignore_ascii_case(".latte-work-undo") || name.contains('~')
+    }
+    pub async fn git_candidates(root: &Path) -> Result<std::collections::HashSet<String>> {
+        use std::{process::Stdio, time::Duration};
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
+        let mut child = crate::agent_environment::command("git")
+            .args([
+                "--literal-pathspecs",
+                "-c",
+                "core.fsmonitor=false",
+                "ls-files",
+                "--cached",
+                "--others",
+                "--exclude-standard",
+                "-z",
+                "--",
+                ".",
+            ])
+            .current_dir(root)
+            .env("GIT_OPTIONAL_LOCKS", "0")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()?;
+        let stdout = child.stdout.take().context("Git stdout missing")?;
+        tokio::time::timeout(Duration::from_secs(12), async {
+            let mut records = BufReader::new(stdout);
+            let mut record = Vec::new();
+            let mut candidates = std::collections::HashSet::new();
+            loop {
+                record.clear();
+                // Bound one native path, independently of the total size of the index.
+                if (&mut records)
+                    .take(128 * 1024)
+                    .read_until(0, &mut record)
+                    .await?
+                    == 0
+                {
+                    break;
+                }
+                let path = std::str::from_utf8(
+                    record
+                        .strip_suffix(&[0])
+                        .context("Invalid or oversized Git path")?,
+                )?;
+                for ancestor in Path::new(path).ancestors() {
+                    if ancestor
+                        .file_name()
+                        .and_then(|name| name.to_str())
+                        .is_some_and(candidate)
+                    {
+                        candidates
+                            .insert(ancestor.to_str().context("Invalid Git path")?.to_owned());
+                    }
+                }
+            }
+            anyhow::ensure!(
+                child.wait().await?.success(),
+                "Cannot enumerate Git paths for managed Undo review"
+            );
+            Ok(candidates)
+        })
+        .await?
+    }
+    pub fn registered(
         database: &crate::runtime::Database,
         root: &Path,
     ) -> Result<ManagedRecoveryExclusions> {
         let root = root.canonicalize()?;
         let records = crate::runtime::db(database, |store| store.windows_undo_stores())?;
-        let mut result = ManagedRecoveryExclusions { stores: Vec::new() };
+        let mut stores = Vec::new();
         for record in records {
-            // Compare ancestors by identity; do not mistake case aliases for other projects.
-            let lexical_overlap = root.ancestors().any(|path| path == record.project_path)
-                || record.project_path.ancestors().any(|path| path == root);
-            let overlaps = if record.project_path.exists() {
-                latte_work_platform::paths::overlap(&root, &record.project_path)?
-            } else {
-                lexical_overlap
+            // Canonical paths use the filesystem's actual spelling. Verification pins
+            // the native identities and owner manifest of every overlapping store.
+            let project = match record.project_path.canonicalize() {
+                Ok(path) => path,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    record.project_path.clone()
+                }
+                Err(error) => return Err(error.into()),
             };
-            if overlaps {
-                result.stores.push(verify(&record)?);
+            if root.starts_with(&project) || project.starts_with(&root) {
+                let store = verify(&record)?;
+                stores.push((store.identity()?, store));
             }
         }
-        if contains(&result, &root, "")? {
-            bail!("Project is inside managed Undo recovery data");
+        let result = ManagedRecoveryExclusions {
+            stores: stores.into(),
+        };
+        // The canonical root has expanded short names. Check only actual namespace
+        // ancestors above it, leaving ordinary cloud/reparse ancestors untouched.
+        for ancestor in root.ancestors() {
+            if ancestor
+                .file_name()
+                .is_some_and(|name| name.eq_ignore_ascii_case(".latte-work-undo"))
+                && directory_is_private(&result, ancestor)?
+            {
+                bail!("Project is inside managed Undo recovery data");
+            }
         }
+        Ok(result)
+    }
+    pub fn load(
+        database: &crate::runtime::Database,
+        root: &Path,
+    ) -> Result<ManagedRecoveryExclusions> {
+        scan(root, registered(database, root)?)
+    }
+    pub fn scan(
+        root: &Path,
+        result: ManagedRecoveryExclusions,
+    ) -> Result<ManagedRecoveryExclusions> {
+        let root = root.canonicalize()?;
         // Detect recognizable orphans before any traversal or Git content read.
-        let mut directories = vec![root.clone()];
+        let mut directories = vec![root];
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(12);
         while let Some(directory) = directories.pop() {
             for entry in directory.read_dir()? {
@@ -230,19 +333,16 @@ mod windows {
                     continue;
                 }
                 let path = entry.path();
-                let metadata = path.symlink_metadata()?;
+                let metadata = entry.metadata()?;
                 if latte_work_platform::fs::is_link(&metadata) {
-                    continue;
-                }
-                let relative =
-                    latte_work_platform::paths::relative_text(path.strip_prefix(&root)?)?;
-                if contains(&result, &root, &relative)? {
                     continue;
                 }
                 if std::time::Instant::now() >= deadline {
                     bail!("Managed Undo exclusion scan timed out");
                 }
-                if metadata.is_dir() {
+                // Each directory is inspected once before descent. Descendants of a
+                // verified namespace never enter the scan.
+                if metadata.is_dir() && !directory_is_private(&result, &path)? {
                     directories.push(path);
                 }
             }
@@ -277,58 +377,58 @@ mod windows {
         }
         Ok(())
     }
+    fn directory_is_private(context: &ManagedRecoveryExclusions, directory: &Path) -> Result<bool> {
+        if directory
+            .file_name()
+            .is_some_and(|name| name.to_string_lossy().contains('~'))
+        {
+            let canonical = directory.canonicalize()?;
+            if let (Some(actual), Some(requested)) = (canonical.file_name(), directory.file_name())
+                && !actual.eq_ignore_ascii_case(requested)
+            {
+                bail!("Short-name aliases are unsupported in managed Undo review");
+            }
+        }
+        if !context.stores.is_empty() {
+            let (volume, file_id) = latte_work_platform::fs::directory_identity(directory)?;
+            if context
+                .stores
+                .iter()
+                .any(|(id, _)| id.volume == volume && id.file_id == file_id)
+            {
+                return Ok(true);
+            }
+        }
+        require_unregistered_ordinary(directory)?;
+        Ok(false)
+    }
     pub fn contains(
         context: &ManagedRecoveryExclusions,
         root: &Path,
         relative: &str,
     ) -> Result<bool> {
-        latte_work_platform::paths::relative(Path::new(relative))?;
-        let target = root.join(relative);
-        for ancestor in target.ancestors() {
-            match ancestor.symlink_metadata() {
+        let relative = Path::new(relative);
+        latte_work_platform::paths::relative(relative)?;
+        let mut path = root.to_path_buf();
+        for component in std::iter::once(None).chain(relative.components().map(Some)) {
+            if let Some(component) = component {
+                path.push(component);
+            }
+            match path.symlink_metadata() {
                 Ok(metadata) if latte_work_platform::fs::is_link(&metadata) => {
-                    bail!("Reparse paths cannot be reviewed safely")
+                    anyhow::ensure!(
+                        component.is_some(),
+                        "Reparse paths cannot be reviewed safely"
+                    );
+                    return Ok(true);
                 }
                 Ok(metadata) if metadata.is_dir() => {
-                    // With no registered stores there are no identities to compare.
-                    // Still reject recognizable orphan manifests and expand possible
-                    // short-name aliases before trusting their namespace spelling.
-                    if context.stores.is_empty() {
-                        if ancestor
-                            .file_name()
-                            .is_some_and(|name| name.to_string_lossy().contains('~'))
-                        {
-                            let canonical = ancestor.canonicalize()?;
-                            if let (Some(actual), Some(requested)) =
-                                (canonical.file_name(), ancestor.file_name())
-                                && !actual.eq_ignore_ascii_case(requested)
-                            {
-                                bail!("Short-name aliases are unsupported in managed Undo review");
-                            }
-                            require_unregistered_ordinary(&canonical)?;
-                        } else {
-                            require_unregistered_ordinary(ancestor)?;
-                        }
-                        continue;
+                    if directory_is_private(context, &path)? {
+                        return Ok(true);
                     }
-                    let canonical = ancestor.canonicalize()?;
-                    if let (Some(actual), Some(requested)) =
-                        (canonical.file_name(), ancestor.file_name())
-                        && !actual.eq_ignore_ascii_case(requested)
-                    {
-                        bail!("Short-name aliases are unsupported in managed Undo review");
-                    }
-                    let (volume, file_id) = latte_work_platform::fs::directory_identity(ancestor)?;
-                    let identity = FileIdentity { volume, file_id };
-                    for store in &context.stores {
-                        if store.identity()? == identity {
-                            return Ok(true);
-                        }
-                    }
-                    require_unregistered_ordinary(ancestor)?;
                 }
                 Ok(_) => (),
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => (),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => break,
                 Err(error) => {
                     return Err(error).context("Cannot verify managed Undo path ancestry");
                 }
@@ -382,6 +482,71 @@ mod tests {
             "{args:?}: {}",
             String::from_utf8_lossy(&output.stderr)
         );
+    }
+    #[tokio::test]
+    async fn large_git_index_and_junction_allow_ordinary_file_listing() {
+        use std::io::Write;
+        use std::process::{Command, Stdio};
+        let project = tempfile::tempdir().unwrap();
+        let state = tempfile::tempdir().unwrap();
+        let root = project.path();
+        let db = database(state.path());
+        git(root, &["init", "-q"]);
+        std::fs::write(root.join("visible.txt"), b"text").unwrap();
+        git(root, &["add", "visible.txt"]);
+        let index = Command::new("git")
+            .args(["rev-parse", ":visible.txt"])
+            .current_dir(root)
+            .output()
+            .unwrap();
+        assert!(index.status.success());
+        let hash = std::str::from_utf8(&index.stdout).unwrap().trim();
+        let mut update = Command::new("git")
+            .args(["update-index", "--index-info"])
+            .current_dir(root)
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut input = std::io::BufWriter::new(update.stdin.take().unwrap());
+        let prefix = "a".repeat(100);
+        for i in 0..5500 {
+            writeln!(input, "100644 {hash}\t{prefix}{i}.txt").unwrap();
+        }
+        input.flush().unwrap();
+        drop(input);
+        assert!(update.wait().unwrap().success());
+        let (_guard, _) = prepare_store(&db, root, expected(root)).unwrap();
+        let status = Command::new("pwsh").args(["-NoProfile", "-Command", "$ErrorActionPreference='Stop'; New-Item -ItemType Junction -Path $env:LATTE_JUNCTION -Target $env:LATTE_OUTSIDE | Out-Null"])
+            .env("LATTE_JUNCTION", root.join("junction")).env("LATTE_OUTSIDE", state.path()).status().unwrap();
+        assert!(status.success());
+        let context = ManagedRecoveryExclusions::load_live(&db, root)
+            .await
+            .unwrap();
+        let entries = crate::files::list_excluding(root, ".", &context).unwrap();
+        assert_eq!(
+            entries
+                .iter()
+                .map(|entry| entry.name.as_str())
+                .collect::<Vec<_>>(),
+            ["visible.txt"]
+        );
+        let preview = crate::sources::preview_excluding(root, root, 0, &context)
+            .await
+            .unwrap();
+        assert!(
+            matches!(preview, latte_work_protocol::Response::SourceDirectory { entries, .. } if entries.len() == 1 && entries[0].name == "visible.txt")
+        );
+        assert!(
+            crate::sources::preview_excluding(
+                root,
+                &root.join(".latte-work-undo/owner.json"),
+                0,
+                &context
+            )
+            .await
+            .is_err()
+        );
+        std::fs::remove_dir(root.join("junction")).unwrap();
     }
     #[tokio::test]
     async fn ordinary_collision_is_visible_but_never_adopted_or_overwritten() {
@@ -635,6 +800,10 @@ mod tests {
             .await
             .unwrap();
         assert!(!legacy.0.contains("private"));
+        let stats = crate::task_changes::workspace_summary(root.path(), &context)
+            .await
+            .unwrap();
+        assert_eq!((stats.added, stats.removed, stats.binary_files), (1, 1, 0));
         for scope in [
             GitReviewScope::Worktree,
             GitReviewScope::Staged,
@@ -738,6 +907,10 @@ mod tests {
             b"after\r\nextra line\r\n",
         )
         .unwrap();
+        let stats = crate::task_changes::workspace_summary(root.path(), &context)
+            .await
+            .unwrap();
+        assert_eq!((stats.added, stats.removed, stats.binary_files), (0, 0, 0));
         let unstaged = crate::git_review::review_excluding(
             root.path(),
             GitReviewScope::Unstaged,
