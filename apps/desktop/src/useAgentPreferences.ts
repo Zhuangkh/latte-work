@@ -1,5 +1,6 @@
 import { useState } from "react";
 import type { Effort, Session } from "./protocol";
+import { readStorageItem } from "./storageMigration";
 
 type Selection = {
   model: string | null;
@@ -25,11 +26,11 @@ const empty: Selection = { model: null, effort: null, permissionMode: null };
 const levels = new Set(["low", "medium", "high", "xhigh", "max"]);
 const MAX_TRANSIENT_SCOPES = 64;
 const key = (host: string, agent: string) =>
-  `latte-work.agent-selection.v1:${JSON.stringify([host, agent])}`;
+  `continue.agent-selection.v1:${JSON.stringify([host, agent])}`;
 
 function read(host: string, agent: string): Selection {
   try {
-    const raw = localStorage.getItem(key(host, agent));
+    const raw = readStorageItem(key(host, agent));
     if (!raw || raw.length > 4096) return empty;
     const value: unknown = JSON.parse(raw);
     if (!value || typeof value !== "object" || Array.isArray(value))

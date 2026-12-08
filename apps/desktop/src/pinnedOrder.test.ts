@@ -15,7 +15,7 @@ const pins = [
 beforeEach(() => localStorage.clear());
 it("persists mixed-host pins independently of project ordering and refreshed timestamps or titles", () => {
   localStorage.setItem(
-    "latte-work.project-order.v1",
+    "continue.project-order.v1",
     JSON.stringify(["project-order"]),
   );
   writePinnedOrder(
@@ -29,7 +29,7 @@ it("persists mixed-host pins independently of project ordering and refreshed tim
     key(pins[0]),
     key(pins[2]),
   ]);
-  expect(localStorage.getItem("latte-work.project-order.v1")).toBe(
+  expect(localStorage.getItem("continue.project-order.v1")).toBe(
     JSON.stringify(["project-order"]),
   );
 });
@@ -55,10 +55,10 @@ it("retains absent pin slots, appends new pins, and ignores a stale move", () =>
   ).toBe(next);
 });
 it("ignores malformed or duplicate saved pin order", () => {
-  localStorage.setItem("latte-work.pinned-order.v1", "broken");
+  localStorage.setItem("continue.pinned-order.v1", "broken");
   expect(readPinnedOrder()).toEqual([]);
   localStorage.setItem(
-    "latte-work.pinned-order.v1",
+    "continue.pinned-order.v1",
     JSON.stringify([key(pins[0]), true, key(pins[0])]),
   );
   expect(readPinnedOrder()).toEqual([key(pins[0])]);

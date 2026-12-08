@@ -1,6 +1,7 @@
 import { webLink } from "./browserLinks";
 import { useSyncExternalStore } from "react";
 import type { FileEntry, Project, TerminalInfo, Subagent } from "./protocol";
+import { readStorageItem, removeLegacyStorageItem } from "./storageMigration";
 
 export type WorkspaceTab = {
   hostId?: string;
@@ -101,7 +102,8 @@ export function clampWorkspaceWidth(
     stageAvailableWidth(windowWidth, sidebarWidth),
   );
 }
-const prefix = "latte-work.conversation-workspace.v1:";
+const prefix = "continue.conversation-workspace.v1:";
+const legacyPrefix = "latte-work.conversation-workspace.v1:";
 const DRAFT_KEY_PREFIX = "draft:";
 const DEFAULT_WORKSPACE_WIDTH = 350;
 const MAX_CACHED_WORKSPACES = 128;
@@ -134,9 +136,14 @@ function hasLegacyWorkspaceKey(key: string): boolean {
   try {
     for (let i = 0; i < localStorage.length; i++) {
       const oldKey = localStorage.key(i);
-      if (!oldKey?.startsWith(prefix + "[")) continue;
+      const matchedPrefix = oldKey?.startsWith(prefix + "[")
+        ? prefix
+        : oldKey?.startsWith(legacyPrefix + "[")
+          ? legacyPrefix
+          : null;
+      if (!oldKey || !matchedPrefix) continue;
       try {
-        const scope = JSON.parse(oldKey.slice(prefix.length));
+        const scope = JSON.parse(oldKey.slice(matchedPrefix.length));
         if (Array.isArray(scope) && scope.length === 3 && scope[2] === key) {
           return true;
         }
@@ -198,15 +205,20 @@ export function readWorkspace(key: string): WorkspaceState {
   }
   let state: WorkspaceState = DEFAULT_WORKSPACE_STATE;
   try {
-    let serialized = localStorage.getItem(prefix + key);
+    let serialized = readStorageItem(prefix + key);
     // Preserve preview state written by the earlier host/project-scoped build.
     // Ephemeral draft workspaces never exist under legacy keys, so skip the scan.
     if (serialized === null && !key.startsWith(DRAFT_KEY_PREFIX)) {
       for (let i = 0; i < localStorage.length; i++) {
         const oldKey = localStorage.key(i);
-        if (!oldKey?.startsWith(prefix + "[")) continue;
+        const matchedPrefix = oldKey?.startsWith(prefix + "[")
+          ? prefix
+          : oldKey?.startsWith(legacyPrefix + "[")
+            ? legacyPrefix
+            : null;
+        if (!oldKey || !matchedPrefix) continue;
         try {
-          const scope = JSON.parse(oldKey.slice(prefix.length));
+          const scope = JSON.parse(oldKey.slice(matchedPrefix.length));
           if (Array.isArray(scope) && scope.length === 3 && scope[2] === key) {
             serialized = localStorage.getItem(oldKey);
             if (serialized !== null)
@@ -431,8 +443,11 @@ export function removeWorkspace(key: string) {
   const existedInCache = cache.delete(key);
   let existedInStorage = false;
   try {
-    existedInStorage = localStorage.getItem(prefix + key) !== null;
-    if (existedInStorage) localStorage.removeItem(prefix + key);
+    existedInStorage = readStorageItem(prefix + key) !== null;
+    if (existedInStorage) {
+      localStorage.removeItem(prefix + key);
+      removeLegacyStorageItem(prefix + key);
+    }
   } catch {
     /* Ignore unavailable storage. */
   }

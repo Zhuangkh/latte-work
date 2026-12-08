@@ -285,4 +285,20 @@ it("extracts multi-paragraph and multi-item cross-conversation quotes while real
     quotes: [],
     references: inlineInsideQuote,
   });
+
+  // Historical messages persisted before the rename still parse as forwarded quotes
+  const legacySerialized =
+    '> 历史侧聊引用\n\n请基于旧版本记录继续\n\n<!-- latte-work-quotes:v1 {"count":1,"placement":"leading"} -->';
+  const parsedLegacy = userMessageContent(legacySerialized);
+  expect(
+    extractForwardedQuotes(
+      parsedLegacy.text,
+      parsedLegacy.references,
+      parsedLegacy.forwardedQuoteManifest,
+    ),
+  ).toEqual({
+    text: "请基于旧版本记录继续",
+    quotes: ["历史侧聊引用"],
+    references: [],
+  });
 });

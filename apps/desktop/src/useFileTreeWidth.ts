@@ -1,12 +1,13 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import type { KeyboardEvent, PointerEvent } from "react";
+import { readStorageItem, removeLegacyStorageItem } from "./storageMigration";
 
-const STORAGE_KEY = "latte-work.file-tree-width.v1";
+const STORAGE_KEY = "continue.file-tree-width.v1";
 const DEFAULT_WIDTH = 240;
 
 function savedWidth() {
   try {
-    const value = Number(localStorage.getItem(STORAGE_KEY));
+    const value = Number(readStorageItem(STORAGE_KEY));
     if (Number.isFinite(value) && value > 0 && value <= 4096) return value;
   } catch {
     // Resizing remains available when local storage is unavailable.
@@ -51,6 +52,7 @@ export function useFileTreeWidth(enabled: boolean) {
   useEffect(() => {
     try {
       localStorage.setItem(STORAGE_KEY, String(preferred));
+      removeLegacyStorageItem(STORAGE_KEY);
     } catch {
       // A storage failure must not interrupt the current resize gesture.
     }

@@ -25,7 +25,7 @@ Overrides are isolated per host and per Agent without requiring a bound Provider
 
 Saving `ENV` never interrupts running turns. New processes pick up the updated snapshot immediately; existing idle persistent processes rebuild safely on the next turn when configuration changes, or fail explicitly before admission if background work is still active. Model-catalog discovery also uses the latest `ENV`. Custom `ENV` is applied before App Provider credentials, explicit reasoning effort, and adapter-required control variables, which always take precedence.
 
-`ENV` overrides live alongside Providers in the App's private configuration file rather than remote files or native CLI settings. Values are visible while editing, excluded from WebView `localStorage`, and stored unencrypted on disk (`64` entries max, `8 KiB` per value, `32 KiB` total, ASCII `[A-Za-z_][A-Za-z0-9_]*` names; host identity, working directory, and `LATTE_WORK_*` variables cannot be overridden). The target host server must advertise `custom_agent_environment`; older servers prompt for an upgrade.
+`ENV` overrides live alongside Providers in the App's private configuration file rather than remote files or native CLI settings. Values are visible while editing, excluded from WebView `localStorage`, and stored unencrypted on disk (`64` entries max, `8 KiB` per value, `32 KiB` total, ASCII `[A-Za-z_][A-Za-z0-9_]*` names; host identity, working directory, and `CONTINUE_*` variables cannot be overridden). The target host server must advertise `custom_agent_environment`; older servers prompt for an upgrade.
 
 ## Setup Flow
 
@@ -47,9 +47,9 @@ Deleting a Provider requires confirmation and atomically unbinds all local and r
 
 ## Module Ownership
 
-- `latte-work-config`: App Provider definitions, per-host bindings, read-only legacy migration, bounded file locking, and atomic replacement (no Agent registry or server dependencies).
+- `continue-config`: App Provider definitions, per-host bindings, read-only legacy migration, bounded file locking, and atomic replacement (no Agent registry or server dependencies).
 - Desktop `providers.rs`: Tauri config commands and host capability checks; secret values never return to the WebView.
-- `latte-work-client::request_with_app_agent_config`: Queries sessions/models and dispatches turns solely over the target host connection, reading Provider and `ENV` snapshots atomically.
+- `continue-client::request_with_app_agent_config`: Queries sessions/models and dispatches turns solely over the target host connection, reading Provider and `ENV` snapshots atomically.
 - Server `providers.rs`: Turn snapshot validation, temporary launch settings, and backward-compatible handlers for standalone clients.
 - `agents/mod.rs` & `agents/*`: Per-agent capabilities, native catalog discovery, and CLI launch mapping.
 - `ProviderSettings` & `AgentSettings`: React configuration and per-host binding views.

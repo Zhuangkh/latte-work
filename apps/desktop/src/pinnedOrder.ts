@@ -4,7 +4,7 @@ export {
   orderItems as orderPinnedSessions,
   moveItemOrder as movePinnedOrder,
 } from "./listOrder";
-const storageKey = "latte-work.pinned-order.v1";
+const storageKey = "continue.pinned-order.v1";
 export const readPinnedOrder = () => readOrder(storageKey);
 export const writePinnedOrder = (order: string[]) =>
   writeOrder(storageKey, order);

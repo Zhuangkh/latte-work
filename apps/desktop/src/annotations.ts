@@ -8,7 +8,8 @@ export interface ForwardedQuoteManifest {
   placement: "leading" | "trailing";
 }
 
-export const forwardedQuoteMarker = "\n\n<!-- latte-work-quotes:v1 ";
+export const forwardedQuoteMarker = "\n\n<!-- continue-quotes:v1 ";
+const legacyForwardedQuoteMarker = "\n\n<!-- latte-work-quotes:v1 ";
 const forwardedQuoteSuffix = " -->";
 
 export interface Annotation {
@@ -146,10 +147,16 @@ export function forwardedQuoteMessage(text: string): {
   text: string;
   manifest?: ForwardedQuoteManifest;
 } {
-  const index = text.lastIndexOf(forwardedQuoteMarker);
-  if (index < 0 || !text.endsWith(forwardedQuoteSuffix)) return { text };
+  if (!text.endsWith(forwardedQuoteSuffix)) return { text };
+  const currentIndex = text.lastIndexOf(forwardedQuoteMarker);
+  const legacyIndex = text.lastIndexOf(legacyForwardedQuoteMarker);
+  const [index, markerLength] =
+    currentIndex >= legacyIndex
+      ? [currentIndex, forwardedQuoteMarker.length]
+      : [legacyIndex, legacyForwardedQuoteMarker.length];
+  if (index < 0) return { text };
   const rawJson = text.slice(
-    index + forwardedQuoteMarker.length,
+    index + markerLength,
     text.length - forwardedQuoteSuffix.length,
   );
   if (rawJson.length > 256) return { text };

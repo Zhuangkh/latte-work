@@ -1,13 +1,14 @@
 import type { Project } from "./protocol";
+import { readStorageItem, removeLegacyStorageItem } from "./storageMigration";
 
 export type ProjectCatalog = Record<string, Project[]>;
 export type HostedProject = Project & { hostId: string };
-const key = "latte-work.projects.v1";
+const key = "continue.projects.v1";
 
 // A display cache keeps offline projects reachable. The server remains authoritative.
 export function readCatalog(): ProjectCatalog {
   try {
-    const value: unknown = JSON.parse(localStorage.getItem(key) ?? "{}");
+    const value: unknown = JSON.parse(readStorageItem(key) ?? "{}");
     if (!value || typeof value !== "object" || Array.isArray(value)) return {};
     return Object.fromEntries(
       Object.entries(value).filter(
@@ -29,6 +30,7 @@ export function readCatalog(): ProjectCatalog {
 export function writeCatalog(value: ProjectCatalog) {
   try {
     localStorage.setItem(key, JSON.stringify(value));
+    removeLegacyStorageItem(key);
   } catch {
     /* Nonessential cache. */
   }

@@ -35,12 +35,13 @@ export function parseEnvironment(
         "SHLVL",
         "_",
       ].includes(key) ||
+      key.startsWith("CONTINUE_") ||
       key.startsWith("LATTE_WORK_") ||
       (windows &&
         ["USERPROFILE", "HOMEDRIVE", "HOMEPATH", "USERNAME"].includes(key))
     )
       throw new Error(
-        `第 ${index + 1} 行不能覆盖主机身份、工作目录或 LATTE_WORK_ 变量。`,
+        `第 ${index + 1} 行不能覆盖主机身份、工作目录或 CONTINUE_ 变量。`,
       );
     names.add(key);
     const value = line.slice(equal + 1);

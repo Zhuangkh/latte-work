@@ -27,7 +27,7 @@ export function sameSessionList(
   return true;
 }
 
-export const SESSION_POLL_WAKE_EVENT = "latte-work:wake-session-poll";
+export const SESSION_POLL_WAKE_EVENT = "continue:wake-session-poll";
 
 export function wakeSessionPoll(hostId: string, sessionId: string) {
   if (!sessionId || typeof window === "undefined") return;

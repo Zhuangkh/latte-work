@@ -15,7 +15,7 @@ try {
     Write-Host "Elevated same-user acceptance: $($identity.User.Value)"
     & cargo test -p latte-work-windows-security -p latte-work-platform --lib --locked -- --test-threads=1
     if ($LASTEXITCODE -ne 0) { throw 'Elevated security/platform tests failed' }
-    & cargo test -p latte-work-server --features test-fixture --test native ssh:: --locked -- --test-threads=1
+    & cargo test -p continue-server --features test-fixture --test native ssh:: --locked -- --test-threads=1
     if ($LASTEXITCODE -ne 0) { throw 'Elevated Server/SSH launcher tests failed' }
 } finally {
     Pop-Location

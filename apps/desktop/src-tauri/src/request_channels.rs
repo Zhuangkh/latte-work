@@ -1,6 +1,6 @@
 //! Persistent, independent lanes for UI reads, Agent control and slow CLI metadata.
 //! Identical routing for local and SSH hosts. No requests are retried here.
-use latte_work_protocol::Request;
+use continue_protocol::Request;
 use std::{future::Future, sync::Arc};
 use tokio::sync::Mutex;
 
@@ -102,7 +102,6 @@ impl<C> Default for LaneSlot<C> {
     }
 }
 impl<C> LaneSlot<C> {
-    #[cfg(test)]
     async fn get_or_try_init<F, Fut, E>(&self, connect: F) -> Result<Arc<Mutex<C>>, E>
     where
         F: FnOnce() -> Fut,
@@ -165,7 +164,6 @@ pub struct Channels<C> {
     sync: LaneSlot<C>,
 }
 impl<C> Channels<C> {
-    #[cfg_attr(not(test), allow(dead_code))]
     pub fn new(primary: Arc<Mutex<C>>) -> Self {
         Self::new_with_mux(primary, None)
     }
@@ -182,7 +180,6 @@ impl<C> Channels<C> {
     pub fn multiplexed_template(&self) -> Option<&C> {
         self.mux_template.as_ref()
     }
-    #[cfg(test)]
     pub async fn client<F, Fut, E>(&self, lane: Lane, connect: F) -> Result<Arc<Mutex<C>>, E>
     where
         F: FnOnce() -> Fut,

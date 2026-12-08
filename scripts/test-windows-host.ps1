@@ -9,10 +9,10 @@ $ErrorActionPreference = 'Stop'
 # Enumerate every integration target, including runtime_native_agents, for the host gate.
 $cargoArgs = @('test', '--no-run', '--lib', '--bins', '--tests', '--locked', '--message-format=json')
 if ($Suite -eq 'Host') {
-    $packages = @('latte-work-windows-security', 'latte-work-platform', 'latte-work-config', 'latte-work-protocol', 'latte-work-client', 'latte-work-server')
-    $cargoArgs += @('--features', 'latte-work-server/test-fixture')
+    $packages = @('latte-work-windows-security', 'latte-work-platform', 'continue-config', 'continue-protocol', 'continue-client', 'continue-server')
+    $cargoArgs += @('--features', 'continue-server/test-fixture')
 } else {
-    $packages = @('latte-work-desktop', 'latte-work-windows-webview')
+    $packages = @('continue-desktop', 'latte-work-windows-webview')
 }
 foreach ($package in $packages) { $cargoArgs += @('-p', $package) }
 $artifacts = & cargo @cargoArgs

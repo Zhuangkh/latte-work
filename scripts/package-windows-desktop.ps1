@@ -32,7 +32,7 @@ try {
     $server = Join-Path $releaseDir 'latte-continue-server.exe'
     $serverLog = Join-Path $runDir 'server-build.jsonl'
     Write-Host "Building production Server ($triple); evidence: $runDir"
-    & cargo build --release -p latte-work-server --target $triple --locked --message-format=json-render-diagnostics 2>&1 |
+    & cargo build --release -p continue-server --target $triple --locked --message-format=json-render-diagnostics 2>&1 |
         ForEach-Object { $line = $_.ToString(); if (-not $line.StartsWith('{')) { Write-Host $line }; $line } |
         Set-Content -LiteralPath $serverLog -Encoding utf8
     if ($LASTEXITCODE -ne 0) { throw "Server release build failed; see $serverLog" }

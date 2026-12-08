@@ -14,7 +14,7 @@ mod askpass;
 #[tokio::test]
 #[ignore = "requires the localhost SSH password fixture"]
 async fn openssh_password_uses_the_real_askpass_helper() {
-    use latte_work_client::{SshAuthentication, SshPlatform, ssh_command_for_platform};
+    use continue_client::{SshAuthentication, SshPlatform, ssh_command_for_platform};
     let port = std::env::var("LATTE_TEST_SSH_PORT")
         .unwrap()
         .parse()

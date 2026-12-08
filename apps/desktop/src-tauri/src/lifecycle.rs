@@ -1,8 +1,8 @@
 //! Graceful App exit: close every owned Agent session/terminal, then drain an idle local daemon.
 use crate::Connections;
-use latte_work_client::CloseReceipt;
-use latte_work_protocol::lifecycle::Resource;
-use latte_work_protocol::{Request, Response};
+use continue_client::CloseReceipt;
+use continue_protocol::lifecycle::Resource;
+use continue_protocol::{Request, Response};
 use std::{
     collections::{BTreeMap, HashSet},
     future::Future,
@@ -15,7 +15,7 @@ pub(crate) type CloseAck = (String, tokio::sync::oneshot::Sender<Result<(), Stri
 
 // Close is idempotent: a transport failure may lose its acknowledgement, so only
 // this close request can be retried on a fresh bridge. Never replay a Send/Open.
-pub(crate) async fn close_resource<F, Fut>(
+pub async fn close_resource<F, Fut>(
     state: &Connections,
     host: &str,
     request: Request,
@@ -23,7 +23,7 @@ pub(crate) async fn close_resource<F, Fut>(
 ) -> Result<(), String>
 where
     F: Fn(String) -> Fut,
-    Fut: Future<Output = Result<latte_work_client::Client, String>>,
+    Fut: Future<Output = Result<continue_client::Client, String>>,
 {
     if !matches!(
         request,
@@ -51,12 +51,12 @@ where
     close_response(response)
 }
 async fn guarded_close(
-    client: &mut latte_work_client::Client,
+    client: &mut continue_client::Client,
     state: &Connections,
     host: &str,
     request: Request,
 ) -> Result<Response, String> {
-    use latte_work_protocol::lifecycle::Resource;
+    use continue_protocol::lifecycle::Resource;
     let resource = match &request {
         Request::CloseAgentSession { session_id, .. } => Resource::AgentSession(session_id.clone()),
         Request::CloseTerminal { terminal_id } => Resource::Terminal(terminal_id.clone()),
@@ -88,7 +88,7 @@ fn close_response(response: Response) -> Result<(), String> {
 async fn stop_owned<F, Fut>(state: &Connections, reconnect: &F) -> Result<(), String>
 where
     F: Fn(String) -> Fut,
-    Fut: Future<Output = Result<latte_work_client::Client, String>>,
+    Fut: Future<Output = Result<continue_client::Client, String>>,
 {
     // Wait for in-flight sends to reconcile before inspecting their sessions.
     let _admission = tokio::time::timeout(Duration::from_secs(1), state.admission.write())
@@ -273,7 +273,7 @@ pub fn quit(app: tauri::AppHandle) {
         let journal = crate::pending_close::QuitJournal::begin(&app, &state).await;
         if let Err(error) = &journal {
             tracing::error!(
-                target: "latte_work_desktop::quit",
+                target: "continue_desktop::quit",
                 "failed to write initial quit journal: {error}"
             );
         }
@@ -293,11 +293,11 @@ pub fn quit(app: tauri::AppHandle) {
         match &result {
             Ok(Ok(())) => {}
             Ok(Err(error)) => tracing::warn!(
-                target: "latte_work_desktop::quit",
+                target: "continue_desktop::quit",
                 "quit cleanup left unconfirmed resources: {error}"
             ),
             Err(_) => tracing::error!(
-                target: "latte_work_desktop::quit",
+                target: "continue_desktop::quit",
                 "quit cleanup exceeded 8s overall deadline"
             ),
         }
@@ -311,7 +311,7 @@ pub fn quit(app: tauri::AppHandle) {
         };
         if let Err(error) = saved {
             tracing::error!(
-                target: "latte_work_desktop::quit",
+                target: "continue_desktop::quit",
                 "failed to update quit journal on exit: {error}"
             );
         }
@@ -324,7 +324,7 @@ pub fn quit(app: tauri::AppHandle) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    async fn unavailable(_: String) -> Result<latte_work_client::Client, String> {
+    async fn unavailable(_: String) -> Result<continue_client::Client, String> {
         Err("未连接，无法确认会话或终端已关闭".into())
     }
     fn bridge(break_ack: bool) -> (std::path::PathBuf, std::path::PathBuf) {
@@ -366,7 +366,7 @@ for line in sys.stdin:
     async fn lost_close_ack_reconnects_once_without_replaying_tasks_and_settles_terminals() {
         let (directory, binary) = bridge(true);
         let state = Connections::default();
-        let client = latte_work_client::Client::local(&binary, Some(&directory))
+        let client = continue_client::Client::local(&binary, Some(&directory))
             .await
             .unwrap();
         state
@@ -390,7 +390,7 @@ for line in sys.stdin:
             reconnects.fetch_add(1, Ordering::SeqCst);
             let (binary, directory) = (binary.clone(), directory.clone());
             async move {
-                latte_work_client::Client::local(&binary, Some(&directory))
+                continue_client::Client::local(&binary, Some(&directory))
                     .await
                     .map_err(|e| e.to_string())
             }
@@ -413,7 +413,7 @@ for line in sys.stdin:
             let (directory, binary) = bridge(false);
             let state = Connections::default();
             if cached {
-                let mut client = latte_work_client::Client::local(&binary, Some(&directory))
+                let mut client = continue_client::Client::local(&binary, Some(&directory))
                     .await
                     .unwrap();
                 assert!(client.request(Request::Projects).await.is_err());
@@ -432,7 +432,7 @@ for line in sys.stdin:
             stop_owned(&state, &|_| {
                 let (binary, directory) = (binary.clone(), directory.clone());
                 async move {
-                    latte_work_client::Client::local(&binary, Some(&directory))
+                    continue_client::Client::local(&binary, Some(&directory))
                         .await
                         .map_err(|e| e.to_string())
                 }
@@ -461,7 +461,7 @@ for line in sys.stdin:
                 if host == "offline" {
                     return Err("无法连接".into());
                 }
-                latte_work_client::Client::local(&binary, Some(&directory))
+                continue_client::Client::local(&binary, Some(&directory))
                     .await
                     .map_err(|e| e.to_string())
             }
@@ -514,7 +514,7 @@ for line in sys.stdin:
     print(json.dumps(response),flush=True)
 "#).unwrap();
         let binary = crate::pending_close::tests::fixture_binary(&binary);
-        let client = latte_work_client::Client::local(&binary, Some(&directory))
+        let client = continue_client::Client::local(&binary, Some(&directory))
             .await
             .unwrap();
         let state = Connections::default();
@@ -540,10 +540,10 @@ for line in sys.stdin:
     }
     #[tokio::test]
     async fn quit_batches_large_inventories_and_retains_only_unacknowledged_resources() {
-        use latte_work_protocol::lifecycle::Resource;
+        use continue_protocol::lifecycle::Resource;
         for failure in ["none", "last", "mixed"] {
             let directory =
-                std::env::temp_dir().join(format!("lw-quit-batches-{}", uuid::Uuid::new_v4()));
+                std::env::temp_dir().join(format!("ct-quit-batches-{}", uuid::Uuid::new_v4()));
             std::fs::create_dir(&directory).unwrap();
             let binary = directory.join("bridge");
             std::fs::write(
@@ -590,7 +590,7 @@ for line in sys.stdin:
                 let binary = binary.clone();
                 let directory = directory.clone();
                 async move {
-                    latte_work_client::Client::local(&binary, Some(&directory))
+                    continue_client::Client::local(&binary, Some(&directory))
                         .await
                         .map_err(|e| e.to_string())
                 }

@@ -34,10 +34,10 @@ Connector (out-of-tree ingestion & domain denoising)
 
 Responsibilities across workspace members:
 
-- `latte-work-config`: Parses and validates `connector.toml` plugin manifests, `connectors.toml` user settings, in-repo declarative `.latte/context.toml` watched-doc rules, `Linked Peers` edges, and path containment.
-- `latte-work-protocol`: Defines `ContextUri`, `ContextUnit` summaries, project watched-directory configs, mount manifests, `Hello` `duplex_context` negotiation, and read-only `ReverseRequest / ReverseResponse` frames.
-- `latte-work-client`: Splits reader/writer loops for frame-multiplexed full-duplex RPC over a single SSH or local pipe while preserving forward-request timeout invalidation and no-auto-replay guarantees.
-- `latte-work-server`: Owns host-local `context.db` (FTS5), TCB state, scoped project-doc watching and indexing, sandboxed connector subprocess scheduling, non-blocking `hook` ingestion, `latte-context` CLI handlers, and adapter launch `ENV`/allowlist injection.
+- `continue-config`: Parses and validates `connector.toml` plugin manifests, `connectors.toml` user settings, in-repo declarative `.latte/context.toml` watched-doc rules, `Linked Peers` edges, and path containment.
+- `continue-protocol`: Defines `ContextUri`, `ContextUnit` summaries, project watched-directory configs, mount manifests, `Hello` `duplex_context` negotiation, and read-only `ReverseRequest / ReverseResponse` frames.
+- `continue-client`: Splits reader/writer loops for frame-multiplexed full-duplex RPC over a single SSH or local pipe while preserving forward-request timeout invalidation and no-auto-replay guarantees.
+- `continue-server`: Owns host-local `context.db` (FTS5), TCB state, scoped project-doc watching and indexing, sandboxed connector subprocess scheduling, non-blocking `hook` ingestion, `latte-context` CLI handlers, and adapter launch `ENV`/allowlist injection.
 - `apps/desktop`: Presentation and user intent only — watched-directory settings, Composer `@` cross-project/global picker, pasted-URL unfurl chips, right-pane context drawer, and Split-Flow connector auth prompts.
 
 ---
@@ -203,7 +203,7 @@ Projects can designate internal subdirectories (such as `docs/`, `specs/`, `adr/
 
 While the local machine can initiate SSH connections to Devboxes, Devboxes cannot dial back into a developer's laptop behind NAT/firewalls (and Continue opens zero public TCP listeners). The local Desktop Hub is the sole node holding simultaneous connections to `local` and all active SSH hosts.
 
-Currently, `latte-work-client` runs a half-duplex lockstep loop over `ssh -T <host> latte-continue-server connect`, even though the underlying OS `ChildStdin` and `ChildStdout` pipes are already full-duplex. Rather than relying on `ssh -R` socket forwarding (frequently blocked by bastion `sshd_config` rules and prone to stale `.sock` files) or spawning a second SSH process (triggering duplicate TouchID / YubiKey prompts), Continue upgrades the existing single `connect` stream to **frame-multiplexed full-duplex RPC**:
+Currently, `continue-client` runs a half-duplex lockstep loop over `ssh -T <host> latte-continue-server connect`, even though the underlying OS `ChildStdin` and `ChildStdout` pipes are already full-duplex. Rather than relying on `ssh -R` socket forwarding (frequently blocked by bastion `sshd_config` rules and prone to stale `.sock` files) or spawning a second SSH process (triggering duplicate TouchID / YubiKey prompts), Continue upgrades the existing single `connect` stream to **frame-multiplexed full-duplex RPC**:
 
 1. **Capability Handshake**: `Hello` adds `duplex_context: bool`. Legacy servers retain lockstep behavior; peers advertising `duplex_context` enter split async reader/writer mode keyed by request IDs.
 2. **Bidirectional Envelopes**:
@@ -263,7 +263,7 @@ latte-context resolve "<url>"
 ### 7.2 Zero-Popup Execution & Minimal Admission Pointers
 
 1. **Read-Only Subcommand Allowlist & Capability Separation**: When spawning supervised Agents, `latte-continue-server` injects `LATTE_CONTEXT_SOCKET` plus a short-lived `(session_id, project_id, path_fingerprint, perm="read")` capability token and pre-authorizes **only the five explicit read-only subcommands** (`latte-context task`, `latte-context peers`, `latte-context search`, `latte-context read`, `latte-context resolve`) in private launch settings (e.g., Claude temporary `_settings` allowlists) — **never** a broad `latte-context *` prefix that would cover write-capable `latte-context hook`. In addition, the server's socket handler enforces `perm == "read"` on session tokens and rejects any `hook` or mutation frame sent using an agent's read token (`hook` ingestion uses a separate hook-scoped socket endpoint/token injected only into host-configured lifecycle hooks).
-2. **Built-in Platform Skill**: Extends `skills/latte-work-context/SKILL.md` with concise guidance on when to invoke `latte-context` and how to drill down progressively.
+2. **Built-in Platform Skill**: Extends `skills/continue-context/SKILL.md` with concise guidance on when to invoke `latte-context` and how to drill down progressively.
 3. **Admission-Time URI Pointer Manifest**: Following `sources.rs`, prompts never inline full documents; only newly attached `@` mounts/URLs or post-interruption resumes append a ~100-byte `[Mounted Context URI + Title]` trailer fixed atomically inside the `Send` admission transaction (bound to `request_id`, respecting Cursor's `< 128 KiB` limit, and collapsed into clean UI pills).
 
 ### 7.3 Prompt-Injection Isolation & Cross-Host Provenance Envelopes
@@ -295,7 +295,7 @@ latte-context resolve "<url>"
    - Implement `connector.toml` validation, `command / stdio / mcp` sandboxed runtimes, transactional cursors, and `connector list/doctor/test` subcommands.
    - Ship `global_context.db` (FTS5 + optional vector RRF) and external reference connectors (`merlin`, `lark-doc`, `lark-group`, `lark-mail`) with denoising and Split-Flow auth handoff.
 3. **Phase 3: Single-Pipe Full-Duplex SSH Federation**
-   - Upgrade `latte-work-protocol` and `latte-work-client` with `Hello` `duplex_context` negotiation and `rev_req / rev_res` multiplexing (`ListAuthorizedPeers`, `ContextSearch`, `ContextRead`, `ContextResolve`).
+   - Upgrade `continue-protocol` and `continue-client` with `Hello` `duplex_context` negotiation and `rev_req / rev_res` multiplexing (`ListAuthorizedPeers`, `ContextSearch`, `ContextRead`, `ContextResolve`).
    - Implement path-fingerprint-bound `project_links` Hub/target ACLs, staged mount snapshots, peer catalog mirroring, and provenance envelopes; verify over loopback `sshd` E2E tests including remote `latte-context resolve`, disconnect degradation, and mandatory grant invalidation + re-authorization after editing a source or target project's directory.
 4. **Phase 4: Desktop Workbench Integration**
    - Compose `DESIGN.md` `ui/` primitives for Composer `@` cross-project/global mounting, pasted-URL unfurl chips, watched-directory settings, right-pane TCB/mount inspection, and connector Split-Flow authorization modals.

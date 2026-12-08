@@ -115,7 +115,7 @@ it("rejects active and credential URLs and restores only valid browser tabs", as
   openBrowser(key, "https://example.com/");
   expect(readWorkspace(key).tabs).toHaveLength(1);
   localStorage.setItem(
-    "latte-work.conversation-workspace.v1:" + id,
+    "continue.conversation-workspace.v1:" + id,
     JSON.stringify({
       tabs: [
         {

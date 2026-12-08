@@ -22,7 +22,7 @@ New-Item -ItemType Directory -Path $temporary | Out-Null
 try {
     $binary = Join-Path $temporary 'latte-continue-server.exe'
     [IO.File]::WriteAllBytes($binary, [byte[]]@(77, 90, 1))
-    $packageId = 'path+file:///server#latte-work-server@0.1.0'
+    $packageId = 'path+file:///server#continue-server@0.1.0'
     $message = @{
         reason = 'compiler-artifact'; package_id = $packageId; features = @()
         executable = $binary; target = @{ name = 'latte-continue-server'; kind = @('bin') }

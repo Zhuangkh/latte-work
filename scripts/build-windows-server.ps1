@@ -129,7 +129,7 @@ function Build-ServerRelease([string]$Directory) {
         $triple = ([regex]::Match($rustc, '(?m)^host: (.+)$')).Groups[1].Value.Trim()
         if ($triple -ne 'x86_64-pc-windows-msvc') { throw "Unsupported Windows release target: $triple" }
         $metadata = ((Invoke-ServerTool cargo @('metadata', '--no-deps', '--format-version=1', '--locked')) -join "`n") | ConvertFrom-Json
-        $package = @($metadata.packages | Where-Object name -eq 'latte-work-server')
+        $package = @($metadata.packages | Where-Object name -eq 'continue-server')
         if ($package.Count -ne 1) { throw 'Cannot identify Server package' }
         $buildTarget = Join-Path $metadata.target_directory 'windows-server-production'
         $runId = [guid]::NewGuid().ToString('N')
@@ -140,7 +140,7 @@ function Build-ServerRelease([string]$Directory) {
         New-Item -ItemType Directory -Path $logDirectory -Force | Out-Null
         $messagesPath = Join-Path $logDirectory 'cargo.jsonl'
         $source = Get-ServerSourceIdentity $root
-        $arguments = @('build', '--release', '-p', 'latte-work-server', '--locked', '--message-format=json', '--target-dir', $buildTarget, '--target', $triple)
+        $arguments = @('build', '--release', '-p', 'continue-server', '--locked', '--message-format=json', '--target-dir', $buildTarget, '--target', $triple)
         & cargo @arguments > $messagesPath
         if ($LASTEXITCODE -ne 0) { throw "Production Server build failed with exit code $LASTEXITCODE" }
         $expectedExecutable = Join-Path $buildTarget "$triple/release/latte-continue-server.exe"

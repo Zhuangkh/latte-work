@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run the real OpenCode CLI through Latte Work, using a disposable loopback model."""
+"""Run the real OpenCode CLI through Continue, using a disposable loopback model."""
 import argparse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
@@ -288,11 +288,11 @@ export default {
         "OPENCODE_CONFIG": str(config / "opencode.json"),
         "OPENCODE_MODELS_PATH": str(models),
         "OPENCODE_DISABLE_AUTOUPDATE": "true",
-        "LATTE_WORK_AGENT_ENV": "inherit",
-        "LATTE_WORK_CLAUDE": "/nonexistent/claude",
-        "LATTE_WORK_CODEX": "/nonexistent/codex",
-        "LATTE_WORK_TRAEX": "/nonexistent/traex",
-        "LATTE_WORK_OPENCODE": str(cli),
+        "CONTINUE_AGENT_ENV": "inherit",
+        "CONTINUE_CLAUDE": "/nonexistent/claude",
+        "CONTINUE_CODEX": "/nonexistent/codex",
+        "CONTINUE_TRAEX": "/nonexistent/traex",
+        "CONTINUE_OPENCODE": str(cli),
     })
     version = subprocess.check_output([cli, "--version"], env=env, timeout=5, text=True).strip()
     child = subprocess.Popen([binary, "serve", "--state-dir", str(state)], env=env,
@@ -302,7 +302,7 @@ export default {
         sock = state / "control.sock"
         while not sock.exists():
             if child.poll() is not None or time.monotonic() >= deadline:
-                raise TimeoutError("isolated Latte Work Server did not start")
+                raise TimeoutError("isolated Continue Server did not start")
             time.sleep(.05)
         with socket.socket(socket.AF_UNIX) as conn:
             conn.settimeout(25)
@@ -418,7 +418,7 @@ export default {
                 # title. Verify both submissions and that Latte replayed no text.
                 assert "First smoke turn." in submitted
                 assert "Second smoke turn after resume." in submitted
-                assert not any("[latte-work:" in json.dumps(call) for call in Model.calls)
+                assert not any("[continue:" in json.dumps(call) for call in Model.calls)
                 print(version + ": streamed turns and native close/resume", flush=True)
 
                 before = len(Model.calls)
@@ -428,7 +428,7 @@ export default {
                 submitted = [call["messages"][-1]["content"] for call in Model.calls[before:]]
                 assert ("Context added by a project plugin (0 files, 0 metadata keys).\n"
                         "Check the prompt rewrite.") in submitted, submitted
-                assert all("application/x-latte-work-prompt" not in json.dumps(call)
+                assert all("application/x-continue-prompt" not in json.dumps(call)
                            for call in Model.calls[before:])
                 print(version + ": project prompt hook sees no internal attachment or metadata and gets one reply", flush=True)
 
@@ -830,7 +830,7 @@ def main():
     args = parser.parse_args()
     if args.opencode is None:
         parser.error("install OpenCode 2.x or provide --opencode")
-    with tempfile.TemporaryDirectory(prefix="lw-opencode-", dir="/tmp") as temp, ThreadingHTTPServer(
+    with tempfile.TemporaryDirectory(prefix="ct-opencode-", dir="/tmp") as temp, ThreadingHTTPServer(
         ("127.0.0.1", 0), Model
     ) as llm:
         thread = threading.Thread(target=llm.serve_forever, daemon=True)

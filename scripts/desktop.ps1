@@ -17,7 +17,7 @@ $triple = (& rustc -vV | Select-String '^host: ').ToString().Substring(6).Trim()
 if (-not $triple) { throw 'Cannot determine the Rust host triple' }
 
 function Invoke-Prepare {
-    & cargo build -p latte-work-server --locked
+    & cargo build -p continue-server --locked
     if ($LASTEXITCODE -ne 0) { throw 'Server build failed' }
     $source = Join-Path $targetDir 'debug\latte-continue-server.exe'
     if (-not (Test-Path $source)) { throw "Missing $source" }
@@ -36,15 +36,15 @@ switch ($Mode) {
     'prepare' { Invoke-Prepare }
     'check' {
         Invoke-Prepare
-        Invoke-Cargo @('check', '-p', 'latte-work-desktop', '--all-targets', '--locked') 'Desktop check failed'
+        Invoke-Cargo @('check', '-p', 'continue-desktop', '--all-targets', '--locked') 'Desktop check failed'
     }
     'test' {
         Invoke-Prepare
-        Invoke-Cargo @('test', '-p', 'latte-work-desktop', '--locked') 'Desktop tests failed'
+        Invoke-Cargo @('test', '-p', 'continue-desktop', '--locked') 'Desktop tests failed'
     }
     'build' {
         Invoke-Prepare
-        Invoke-Cargo @('build', '-p', 'latte-work-desktop', '--locked') 'Desktop build failed'
+        Invoke-Cargo @('build', '-p', 'continue-desktop', '--locked') 'Desktop build failed'
     }
     'dev' {
         Invoke-Prepare

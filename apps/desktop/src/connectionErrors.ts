@@ -1,4 +1,4 @@
-export const HOST_DISCONNECTED_EVENT = "latte-work:host-disconnected";
+export const HOST_DISCONNECTED_EVENT = "continue:host-disconnected";
 export const HOST_CONNECTION_PREFIX = "HOST_CONNECTION_LOST:";
 
 /** Native transport failures are distinct from Server/application errors. */

@@ -5,12 +5,14 @@ import { AppearanceProvider } from "./AppearanceProvider";
 import { AppErrorBoundary } from "./ErrorBoundary";
 import { installGlobalErrorReporting } from "./errorReporting";
 import { preventFileNavigation } from "./fileDrag";
+import { migrateLegacyStorage } from "./storageMigration";
 import "./style.css";
 import "./appearance.css";
 import "./settings.css";
 import "./browser.css";
 import "./ui/ui.css";
 
+migrateLegacyStorage();
 installGlobalErrorReporting();
 
 // Suppress WebView menus (reload, lookup, translation, etc.) across the app,

@@ -80,10 +80,10 @@ it("ignores stale drag targets and does not save an unchanged position", () => {
 });
 it("reads corrupt preferences defensively", () => {
   localStorage.setItem(
-    "latte-work.project-order.v1",
+    "continue.project-order.v1",
     JSON.stringify([key(projects[0]), false, key(projects[0])]),
   );
   expect(readProjectOrder()).toEqual([key(projects[0])]);
-  localStorage.setItem("latte-work.project-order.v1", "broken");
+  localStorage.setItem("continue.project-order.v1", "broken");
   expect(readProjectOrder()).toEqual([]);
 });

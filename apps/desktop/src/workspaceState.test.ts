@@ -16,7 +16,7 @@ beforeEach(() => localStorage.clear());
 it("drops saved source tabs and selects a surviving file tab on restart", async () => {
   const key = crypto.randomUUID();
   localStorage.setItem(
-    "latte-work.conversation-workspace.v1:" + key,
+    "continue.conversation-workspace.v1:" + key,
     JSON.stringify({
       tabs: [
         { id: "sources", kind: "sources" },
@@ -47,7 +47,7 @@ it.each([false, true])(
   (expanded) => {
     const key = crypto.randomUUID();
     localStorage.setItem(
-      "latte-work.conversation-workspace.v1:" + key,
+      "continue.conversation-workspace.v1:" + key,
       JSON.stringify({
         tabs: [{ id: "sources", kind: "sources" }],
         current: "sources",
@@ -187,7 +187,7 @@ it("keeps each conversation's visibility and width independent", () => {
 it("preserves a conversation saved by the earlier preview without making host/project part of its new key", () => {
   const id = crypto.randomUUID();
   localStorage.setItem(
-    "latte-work.conversation-workspace.v1:" +
+    "continue.conversation-workspace.v1:" +
       JSON.stringify(["host", "project", id]),
     JSON.stringify({
       tabs: [{ id: "files", kind: "files" }],
@@ -202,7 +202,7 @@ it("preserves a conversation saved by the earlier preview without making host/pr
     width: 420,
   });
   expect(
-    localStorage.getItem("latte-work.conversation-workspace.v1:" + id),
+    localStorage.getItem("continue.conversation-workspace.v1:" + id),
   ).not.toBeNull();
 });
 
@@ -251,7 +251,7 @@ it("reuses a single review tab for historical turns and the overview, and migrat
   expect(readWorkspace(key).tabs).toEqual([{ id: "diff", kind: "diff" }]);
   const restored = crypto.randomUUID();
   localStorage.setItem(
-    "latte-work.conversation-workspace.v1:" + restored,
+    "continue.conversation-workspace.v1:" + restored,
     JSON.stringify({
       tabs: [
         { id: "diff", kind: "diff" },
@@ -370,7 +370,7 @@ it("synchronizes updated project metadata across cached and persisted workspace 
     },
   );
   localStorage.setItem(
-    "latte-work.conversation-workspace.v1:" + persistedOnlyKey,
+    "continue.conversation-workspace.v1:" + persistedOnlyKey,
     JSON.stringify({
       tabs: [
         {
@@ -633,7 +633,7 @@ it("stamps transient Markdown preview requests for conversation file opens witho
   expect(typeof firstRequest).toBe("number");
   expect(
     JSON.parse(
-      localStorage.getItem("latte-work.conversation-workspace.v1:" + key)!,
+      localStorage.getItem("continue.conversation-workspace.v1:" + key)!,
     ).tabs[0].markdownPreviewRequest,
   ).toBeUndefined();
 
@@ -689,7 +689,7 @@ it("does not cache or persist untouched draft workspaces and prunes stale draft 
   // Copying an untouched default draft into a new session writes nothing to storage.
   state.copyWorkspace("draft:untouched", "session-empty");
   expect(
-    localStorage.getItem("latte-work.conversation-workspace.v1:session-empty"),
+    localStorage.getItem("continue.conversation-workspace.v1:session-empty"),
   ).toBeNull();
   expect(state.workspaceCacheSizeForTests()).toBe(0);
 
@@ -703,7 +703,7 @@ it("does not cache or persist untouched draft workspaces and prunes stale draft 
   });
   state.pruneDraftWorkspaces("draft:active");
   expect(
-    localStorage.getItem("latte-work.conversation-workspace.v1:draft:stale"),
+    localStorage.getItem("continue.conversation-workspace.v1:draft:stale"),
   ).toBeNull();
   expect(state.readWorkspace("draft:stale").visible).toBe(false);
   expect(state.readWorkspace("draft:active").visible).toBe(true);
@@ -711,7 +711,7 @@ it("does not cache or persist untouched draft workspaces and prunes stale draft 
 
   state.removeWorkspace("draft:active");
   expect(
-    localStorage.getItem("latte-work.conversation-workspace.v1:draft:active"),
+    localStorage.getItem("continue.conversation-workspace.v1:draft:active"),
   ).toBeNull();
   expect(state.readWorkspace("draft:active").visible).toBe(false);
 });

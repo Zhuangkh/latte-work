@@ -107,14 +107,14 @@ describe("sessionPathResolver", () => {
         kind: "tool",
         id: "t1",
         name: "Bash",
-        input: { command: "(cd crates/latte-work-server && cargo test)" },
+        input: { command: "(cd crates/continue-server && cargo test)" },
       },
       { kind: "tool_result", id: "t1", content: "ok", is_error: false },
     );
     const index = buildSessionPathIndex(events, "/repo");
     const probeDir = mockFilesystem({
       "": { Makefile: "file", crates: "dir" },
-      "crates/latte-work-server": { "Cargo.toml": "file" },
+      "crates/continue-server": { "Cargo.toml": "file" },
     });
     const resolver = createSessionPathResolver({ index, probeDir });
 
@@ -125,7 +125,7 @@ describe("sessionPathResolver", () => {
       resolver.resolve({ kind: "projectPath", path: "Cargo.toml" }, "s1:1"),
     ).resolves.toEqual({
       kind: "projectPath",
-      path: "crates/latte-work-server/Cargo.toml",
+      path: "crates/continue-server/Cargo.toml",
     });
   });
 

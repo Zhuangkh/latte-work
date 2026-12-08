@@ -1,16 +1,18 @@
 import { useSyncExternalStore } from "react";
+import { readStorageItem, removeLegacyStorageItem } from "./storageMigration";
 export type LinkTarget = "internal" | "system";
-const key = "latte-work.link-target.v1";
+const key = "continue.link-target.v1";
 const listeners = new Set<() => void>();
 export function readLinkTarget(): LinkTarget {
   try {
-    return localStorage.getItem(key) === "system" ? "system" : "internal";
+    return readStorageItem(key) === "system" ? "system" : "internal";
   } catch {
     return "internal";
   }
 }
 export function saveLinkTarget(target: LinkTarget) {
   localStorage.setItem(key, target);
+  removeLegacyStorageItem(key);
   listeners.forEach((listener) => listener());
 }
 export function useLinkTarget() {

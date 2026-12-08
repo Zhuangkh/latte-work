@@ -2,6 +2,7 @@ import {
   HOST_DISCONNECTED_EVENT,
   HostConnectionError,
 } from "./connectionErrors";
+import { readStorageItem } from "./storageMigration";
 import {
   clampWorkspaceWidth,
   clampWorkspaceWidthInStage,
@@ -224,9 +225,7 @@ function isSessionStatusActive(
 
 function readSidebarPreference(): { open: boolean; width: number } {
   try {
-    const value = JSON.parse(
-      localStorage.getItem("latte-work.sidebar.v1") ?? "null",
-    );
+    const value = JSON.parse(readStorageItem("continue.sidebar.v1") ?? "null");
     return {
       open: typeof value?.open === "boolean" ? value.open : true,
       width:
@@ -1008,7 +1007,7 @@ export function useWorkbench() {
   useEffect(() => {
     try {
       localStorage.setItem(
-        "latte-work.pinned-sessions.v1",
+        "continue.pinned-sessions.v1",
         JSON.stringify(pinCache),
       );
     } catch {
@@ -1406,7 +1405,7 @@ export function useWorkbench() {
   useEffect(() => {
     try {
       localStorage.setItem(
-        "latte-work.sidebar.v1",
+        "continue.sidebar.v1",
         JSON.stringify({ open: sidebarOpen, width: leftWidth }),
       );
     } catch {

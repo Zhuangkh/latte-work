@@ -76,7 +76,7 @@ describe("MessageContent inline references", () => {
     render(
       <MessageActionsProvider value={{ localHost: true }}>
         <MessageContent
-          text={"产物在 `~/Downloads/Latte-Work-0.1.0-arm64.dmg`。"}
+          text={"产物在 `~/Downloads/Continue-0.1.0-arm64.dmg`。"}
         />
       </MessageActionsProvider>,
     );
@@ -85,13 +85,13 @@ describe("MessageContent inline references", () => {
     });
     fireEvent.click(chip);
     expect(mocks.invoke).toHaveBeenCalledWith("open_path", {
-      path: "~/Downloads/Latte-Work-0.1.0-arm64.dmg",
+      path: "~/Downloads/Continue-0.1.0-arm64.dmg",
     });
     fireEvent.contextMenu(chip);
     expect(menuLabels()).toContain("在访达中显示");
     fireEvent.click(screen.getByRole("menuitem", { name: "在访达中显示" }));
     expect(mocks.invoke).toHaveBeenCalledWith("reveal_path", {
-      path: "~/Downloads/Latte-Work-0.1.0-arm64.dmg",
+      path: "~/Downloads/Continue-0.1.0-arm64.dmg",
     });
   });
 
@@ -241,14 +241,14 @@ describe("MessageContent inline references", () => {
     render(
       <MessageActionsProvider value={{ localHost: true }}>
         <MessageContent
-          text={"详情见 `https://github.com/latte-co/latte-work/pull/19`。"}
+          text={"详情见 `https://github.com/latte-co/continue/pull/19`。"}
         />
         ,
       </MessageActionsProvider>,
     );
     const link = screen.getByRole("link");
     expect(link.getAttribute("href")).toBe(
-      "https://github.com/latte-co/latte-work/pull/19",
+      "https://github.com/latte-co/continue/pull/19",
     );
     expect(link.className).toBe("inline-ref-link");
   });
@@ -390,7 +390,7 @@ describe("MessageContent markdown file links", () => {
       >
         <MessageContent
           text={
-            "见[中文手册](docs/中文手册.pdf)与[设计稿](<docs/Latte Work.pdf>)。"
+            "见[中文手册](docs/中文手册.pdf)与[设计稿](<docs/Continue App.pdf>)。"
           }
         />
       </MessageActionsProvider>,
@@ -398,7 +398,7 @@ describe("MessageContent markdown file links", () => {
     fireEvent.click(screen.getByRole("button", { name: "中文手册" }));
     expect(openFile).toHaveBeenCalledWith("docs/中文手册.pdf");
     fireEvent.click(screen.getByRole("button", { name: "设计稿" }));
-    expect(openFile).toHaveBeenCalledWith("docs/Latte Work.pdf");
+    expect(openFile).toHaveBeenCalledWith("docs/Continue App.pdf");
   });
   it("routes absolute link targets inside the project root through the file tab", () => {
     const openFile = vi.fn();

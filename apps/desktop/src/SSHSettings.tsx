@@ -2,6 +2,7 @@ import { useState } from "react";
 import { FolderOpen, Globe2, Plus, RefreshCw, Trash2 } from "lucide-react";
 import { CopyButton } from "./MessageContent";
 import { chooseIdentityFile, message, type Host } from "./api";
+import type { TimeoutProfile } from "./protocol";
 import { SettingsPane } from "./SettingsPane";
 import type { Workbench } from "./useWorkbench";
 import {
@@ -21,7 +22,7 @@ import {
 } from "./ui";
 
 const setupCommands =
-  'cargo build --release -p latte-work-server --locked\nmkdir -p "$HOME/.local/bin"\ninstall -m 755 target/release/latte-continue-server "$HOME/.local/bin/latte-continue-server"';
+  'cargo build --release -p continue-server --locked\nmkdir -p "$HOME/.local/bin"\ninstall -m 755 target/release/latte-continue-server "$HOME/.local/bin/latte-continue-server"';
 
 type Auth = NonNullable<Host["auth"]>;
 type Draft = {
@@ -34,6 +35,7 @@ type Draft = {
   auth: Auth;
   identityFile: string;
   password: string;
+  timeoutProfile: TimeoutProfile;
 };
 
 function draftFor(host?: Host): Draft {
@@ -47,8 +49,31 @@ function draftFor(host?: Host): Draft {
     auth: host?.auth ?? "none",
     identityFile: host?.identity_file ?? "",
     password: "",
+    timeoutProfile: host?.timeout_profile ?? "standard",
   };
 }
+
+const timeoutProfileOptions: {
+  value: TimeoutProfile;
+  label: string;
+  description: string;
+}[] = [
+  {
+    value: "standard",
+    label: "标准 (1×)",
+    description: "本机或低延迟 SSD 主机：快速感知断连，重 I/O 默认 60s",
+  },
+  {
+    value: "slow_disk",
+    label: "慢盘 / Devbox (2×)",
+    description: "远端大仓、网络盘或 FUSE 挂载：Git、快照与控制预算翻倍",
+  },
+  {
+    value: "high_latency",
+    label: "高延迟 / 跨区 (3×)",
+    description: "跨区高 RTT 或重负载存储主机：提供最高安全余量",
+  },
+];
 
 const authOptions: { value: Auth; label: string; description: string }[] = [
   {
@@ -127,6 +152,7 @@ export function SSHSettings({
       auth: draft.auth,
       identity_file:
         draft.auth === "identity_file" ? draft.identityFile.trim() : null,
+      timeout_profile: draft.timeoutProfile,
     };
     setBusy(true);
     onBusy(true);
@@ -366,6 +392,22 @@ export function SSHSettings({
                   }
                 />
               </Field>
+
+              <Field
+                label="超时策略档位"
+                hint="同时作用于客户端 RPC 与远端 Server 的 Git、快照和跨设备预算。"
+              >
+                <Select
+                  label="超时策略档位"
+                  size="lg"
+                  value={draft.timeoutProfile}
+                  options={timeoutProfileOptions}
+                  disabled={busy}
+                  onChange={(value) =>
+                    update({ timeoutProfile: value as TimeoutProfile })
+                  }
+                />
+              </Field>
             </fieldset>
           </form>
         </Card>
@@ -440,6 +482,12 @@ export function SSHSettings({
             const authLabel = authOptions.find(
               (option) => option.value === (host.auth ?? "none"),
             )?.label;
+            const profileTag =
+              host.timeout_profile && host.timeout_profile !== "standard"
+                ? timeoutProfileOptions.find(
+                    (option) => option.value === host.timeout_profile,
+                  )?.label
+                : null;
             const confirmingRemove = confirmRemoveId === host.id;
             return (
               <ItemRow
@@ -478,7 +526,7 @@ export function SSHSettings({
                   ) : status ? (
                     `${host.ssh}${host.port ? `:${host.port}` : ""} · ${status}`
                   ) : (
-                    `${host.ssh}${host.port ? `:${host.port}` : ""} · ${authLabel}`
+                    `${host.ssh}${host.port ? `:${host.port}` : ""} · ${authLabel}${profileTag ? ` · ${profileTag}` : ""}`
                   )
                 }
                 actions={

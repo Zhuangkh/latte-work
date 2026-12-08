@@ -6,7 +6,7 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { randomUUID } from "node:crypto";
-import plugin from "../crates/latte-work-server/src/agents/opencode/index.mjs";
+import plugin from "../crates/continue-server/src/agents/opencode/index.mjs";
 const step = {
   type: "session.step.started",
   data: { sessionID: "root", model: { providerID: "p", id: "m" } },
@@ -21,7 +21,7 @@ function eventEndpoint(directory) {
     : join(directory, "events");
 }
 async function probe(version, sequence, lookup, expected, interrupt = false) {
-  const directory = await mkdtemp(join(tmpdir(), "lw-plugin-"));
+  const directory = await mkdtemp(join(tmpdir(), "ct-plugin-"));
   const endpoint = eventEndpoint(directory);
   const messages = [];
   let socket,
@@ -288,7 +288,7 @@ for (const version of ["2.0.0", "2.3.0"]) {
 }
 
 await test("2.0.0: legacy command routing allows skills with references via ACP and rejects native commands with references", async () => {
-  const directory = await mkdtemp(join(tmpdir(), "lw-plugin-cmd-"));
+  const directory = await mkdtemp(join(tmpdir(), "ct-plugin-cmd-"));
   const endpoint = eventEndpoint(directory);
   const replies = [];
   const executed = [];
