@@ -2624,6 +2624,8 @@ fn main() {
             browser_downloads::browser_clear_downloads,
             browser_downloads::browser_reveal_download,
             browser::open_external_url,
+            browser::browser_open_external_app,
+            browser::browser_dismiss_external_app,
             connect_host,
             disconnect_host,
             host_request,

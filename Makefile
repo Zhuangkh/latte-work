@@ -36,6 +36,7 @@ test-doc: ## Rust documentation tests
 test-native: ## macOS WebKit boundaries, desktop command guards and packaging-tool isolation
 	python3 scripts/test-site-data.py
 	python3 scripts/test-site-icons.py
+	python3 scripts/test-external-app.py
 	python3 scripts/test-dmg-tools.py
 	# The desktop bin links the server sidecar at build time; prepare it first.
 	bash scripts/desktop.sh prepare
