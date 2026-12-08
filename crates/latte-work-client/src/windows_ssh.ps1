@@ -17,7 +17,8 @@ try {
         }
         if (!$exe) {
             $where=[IO.Path]::Combine([Environment]::SystemDirectory,'where.exe')
-            foreach ($p in (& $where '$PATH:latte-continue-server.exe' 2>$null)) {
+            $paths=& { $ErrorActionPreference='Continue'; & $where '$PATH:latte-continue-server.exe' 2>$null }
+            foreach ($p in $paths) {
                 if (ValidExe $p) { $exe=$p; break }
             }
         }

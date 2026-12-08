@@ -87,6 +87,13 @@ pub fn configured_variable(
 }
 
 #[cfg(windows)]
+pub(crate) use backend::{cli_path, missing_cursor_pwsh};
+#[cfg(unix)]
+pub(crate) fn cli_path(path: &std::path::Path) -> &std::path::Path {
+    path
+}
+
+#[cfg(windows)]
 pub(crate) fn has_native_entrypoint(
     path: &std::path::Path,
     paths: Option<&OsStr>,
@@ -132,7 +139,7 @@ pub fn configured_command(
     }
     cmd.envs(&environment.0);
     if let Some(cwd) = cwd {
-        cmd.current_dir(cwd);
+        cmd.current_dir(cli_path(cwd));
     }
     cmd
 }

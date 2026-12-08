@@ -30,9 +30,6 @@ pub(super) fn command(
         environment,
     );
     command.arg("acp").envs(&environment.0);
-    if let Some(cwd) = cwd {
-        command.current_dir(cwd);
-    }
     command
 }
 
@@ -306,7 +303,10 @@ impl Probe {
             .as_str()
             .is_some_and(legacy_acp_skills);
         let result = self
-            .request("session/new", json!({"cwd":cwd,"mcpServers":[]}))
+            .request(
+                "session/new",
+                json!({"cwd":crate::agent_environment::cli_path(cwd.as_ref()),"mcpServers":[]}),
+            )
             .await?;
         Ok((super::string(&result, "sessionId")?.into(), result, legacy))
     }

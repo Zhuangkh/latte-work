@@ -80,6 +80,77 @@ fn merge_path(
     Ok(std::env::join_paths(paths)?)
 }
 
+// Resolve explicit PATH entries against the child's cwd before searching. Never
+// hand an unresolved bare name back to CreateProcess for a second lookup.
+fn resolve(
+    binary: &std::path::Path,
+    paths: Option<&std::ffi::OsStr>,
+    cwd: &std::path::Path,
+) -> Option<std::path::PathBuf> {
+    if binary.is_absolute() || binary.components().count() > 1 {
+        let path = cwd.join(binary);
+        if !path.is_absolute() {
+            return None;
+        }
+        if path.is_file() {
+            return Some(path);
+        }
+        return which::which_in_global(&path, None::<&std::ffi::OsStr>)
+            .ok()?
+            .next();
+    }
+    let paths = std::env::split_paths(paths?)
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .map(|dir| cwd.join(dir))
+        .filter(|dir| dir.is_absolute());
+    which::which_in_global(binary, Some(std::env::join_paths(paths).ok()?))
+        .ok()?
+        .next()
+}
+
+fn interpreter(
+    name: &str,
+    shim: &std::path::Path,
+    paths: Option<&std::ffi::OsStr>,
+    cwd: &std::path::Path,
+) -> Option<std::path::PathBuf> {
+    let name = std::path::Path::new(name);
+    resolve(name, paths, cwd).or_else(|| {
+        if !shim.is_absolute() {
+            return None;
+        }
+        resolve(
+            name,
+            crate::agent_environment::variable("PATH").as_deref(),
+            cwd,
+        )
+    })
+}
+
+fn cursor_script(launcher: &std::path::Path) -> Option<std::path::PathBuf> {
+    let stem = launcher.file_stem()?;
+    if !stem.eq_ignore_ascii_case("cursor-agent") && !stem.eq_ignore_ascii_case("agent") {
+        return None;
+    }
+    let script = launcher.with_extension("ps1");
+    script.is_file().then_some(script)
+}
+
+pub(crate) fn missing_cursor_pwsh(
+    launcher: &std::path::Path,
+    cwd: &std::path::Path,
+    environment: &latte_work_protocol::AgentEnvironment,
+) -> bool {
+    cursor_script(launcher).is_some()
+        && interpreter(
+            "pwsh.exe",
+            launcher,
+            crate::agent_environment::configured_variable("PATH", environment).as_deref(),
+            cwd,
+        )
+        .is_none()
+}
+
 /// Resolve package-manager entrypoints as structured native argv. Shell shims
 /// themselves are never interpreted; their package's declared bin is authoritative.
 pub(super) fn command_in(
@@ -88,13 +159,14 @@ pub(super) fn command_in(
     cwd: &std::path::Path,
 ) -> PreparedCommand {
     let path = std::path::Path::new(binary);
-    let resolved = if path.is_absolute() && path.is_file() {
-        Some(path.to_owned())
-    } else {
-        which::which_in(path, paths, cwd).ok()
-    };
-    let Some(resolved) = resolved else {
-        return tokio::process::Command::new(binary).into();
+    let Some(resolved) = resolve(path, paths, cwd) else {
+        // An explicit missing path is safe to pass through for its OS error.
+        return tokio::process::Command::new(if path.is_absolute() {
+            binary
+        } else {
+            std::ffi::OsStr::new("")
+        })
+        .into();
     };
     let extension = resolved
         .extension()
@@ -129,12 +201,13 @@ pub(super) fn command_in(
             ["js", "mjs", "cjs"]
                 .iter()
                 .any(|suffix| ext.eq_ignore_ascii_case(suffix))
-        }) {
+        }) || (entrypoint.extension().is_none() && node_shebang(&entrypoint))
+        {
             let node = directory.join("node.exe");
             let node = if node.is_file() {
                 Some(node)
             } else {
-                which::which_in("node.exe", paths, cwd).ok()
+                interpreter("node.exe", path, paths, cwd)
             };
             if let Some(node) = node {
                 let mut command = tokio::process::Command::new(node);
@@ -145,7 +218,10 @@ pub(super) fn command_in(
     }
     // Official TRAE CLI 2.0 aliases wrap the sibling native traex.exe.
     // https://trae.cn/trae-cli/install_v2.ps1
-    if ["traex", "traecli", "trae-cli", "trae-agent", "ta", "coco"].contains(&name) {
+    if ["traex", "traecli", "trae-cli", "trae-agent", "ta", "coco"]
+        .iter()
+        .any(|alias| name.eq_ignore_ascii_case(alias))
+    {
         let native = directory.join("traex.exe");
         if native.is_file() {
             return tokio::process::Command::new(native).into();
@@ -155,10 +231,8 @@ pub(super) fn command_in(
     // optional native launchers. Let PowerShell execute its own script contract
     // via -File and separate argv; never compose a -Command/cmd shell expression.
     // https://cursor.com/install?win32=true
-    let script = resolved.with_extension("ps1");
-    if ["cursor-agent", "agent"].contains(&name)
-        && script.is_file()
-        && let Ok(pwsh) = which::which_in("pwsh.exe", paths, cwd)
+    if let Some(script) = cursor_script(&resolved)
+        && let Some(pwsh) = interpreter("pwsh.exe", path, paths, cwd)
         && let Ok(prepared) = powershell(pwsh, &script)
     {
         return prepared;
@@ -194,25 +268,62 @@ fn powershell(
     Ok(PreparedCommand::retaining(command, root))
 }
 
-/// Node's entrypoint loader rejects extended Win32 namespace spelling. Preserve
-/// the resolved object while presenting the ordinary absolute DOS/UNC spelling.
-fn cli_path(path: &std::path::Path) -> std::path::PathBuf {
+/// Native agents consume ordinary DOS/UNC spelling. Keep the namespace prefix
+/// for components (such as a trailing dot) whose Win32 meaning would change.
+pub(crate) fn cli_path(path: &std::path::Path) -> std::path::PathBuf {
     use std::os::windows::ffi::{OsStrExt, OsStringExt};
     use std::path::{Component, Prefix};
-    let units: Vec<_> = path.as_os_str().encode_wide().collect();
-    match path.components().next() {
-        Some(Component::Prefix(prefix)) => match prefix.kind() {
-            Prefix::VerbatimDisk(_) => std::path::PathBuf::from(OsString::from_wide(&units[4..])),
-            Prefix::VerbatimUNC(_, _) => {
-                let ordinary: Vec<_> = [u16::from(b'\\'), u16::from(b'\\')]
-                    .into_iter()
-                    .chain(units[8..].iter().copied())
-                    .collect();
-                std::path::PathBuf::from(OsString::from_wide(&ordinary))
-            }
-            _ => path.to_owned(),
-        },
-        _ => path.to_owned(),
+    let ordinary = |name: &std::ffi::OsStr| {
+        latte_work_platform::paths::file_name(&name.to_string_lossy()).is_ok()
+    };
+    let mut parts = path.components();
+    let Some(Component::Prefix(prefix)) = parts.next() else {
+        return path.to_owned();
+    };
+    let (skip, unc) = match prefix.kind() {
+        Prefix::VerbatimDisk(_) => (4, false),
+        Prefix::VerbatimUNC(server, share) if ordinary(server) && ordinary(share) => (8, true),
+        _ => return path.to_owned(),
+    };
+    if !parts.all(|part| match part {
+        Component::RootDir => true,
+        Component::Normal(name) => ordinary(name),
+        _ => false,
+    }) {
+        return path.to_owned();
+    }
+    let mut units = Vec::new();
+    if unc {
+        units.extend([u16::from(b'\\'); 2]);
+    }
+    units.extend(path.as_os_str().encode_wide().skip(skip));
+    OsString::from_wide(&units).into()
+}
+
+fn node_shebang(path: &std::path::Path) -> bool {
+    use std::io::{BufRead, BufReader, Read};
+    let Ok(file) = std::fs::File::open(path) else {
+        return false;
+    };
+    let mut header = Vec::new();
+    if BufReader::new(file.take(256))
+        .read_until(b'\n', &mut header)
+        .is_err()
+        || !header.ends_with(b"\n")
+    {
+        return false;
+    }
+    let Some(line) = std::str::from_utf8(&header)
+        .ok()
+        .and_then(|line| line.strip_prefix("#!"))
+    else {
+        return false;
+    };
+    let mut words = line.split_ascii_whitespace();
+    match words.next().and_then(|word| word.rsplit('/').next()) {
+        Some("node") => true,
+        Some("env") => words.next() == Some("node"),
+        _ => false,
     }
 }
 
@@ -245,12 +356,16 @@ fn package_entrypoint(directory: &std::path::Path, name: &str) -> Option<std::pa
             continue;
         };
         let bin = &manifest["bin"];
-        let relative = if let Some(path) = bin.get(name).and_then(|value| value.as_str()) {
+        let relative = if let Some(path) = bin
+            .as_object()
+            .and_then(|bins| bins.iter().find(|(key, _)| key.eq_ignore_ascii_case(name)))
+            .and_then(|(_, value)| value.as_str())
+        {
             Some(path)
         } else if manifest["name"]
             .as_str()
             .and_then(|id| id.rsplit('/').next())
-            == Some(name)
+            .is_some_and(|id| id.eq_ignore_ascii_case(name))
         {
             bin.as_str()
         } else {
@@ -303,6 +418,79 @@ mod tests {
         .unwrap();
         assert_eq!(merged, r"C:\bin;D:\old;C:\tools\bin;D:\user");
     }
+    #[test]
+    fn configured_lookup_excludes_implicit_project_cwd_and_pins_shim_interpreters() {
+        use crate::agent_environment::{configured_command, variable};
+        use latte_work_protocol::AgentEnvironment;
+        let root = tempfile::tempdir().unwrap();
+        let project = root.path().join("project");
+        let tools = root.path().join("tools");
+        let session_bin = root.path().join("session-bin");
+        for dir in [&project, &tools, &session_bin] {
+            std::fs::create_dir(dir).unwrap();
+        }
+        for exe in ["node.exe", "pwsh.exe", "codex.exe"] {
+            std::fs::write(project.join(exe), []).unwrap();
+        }
+        let session_path = AgentEnvironment(BTreeMap::from([(
+            "Path".into(),
+            session_bin.to_str().unwrap().into(),
+        )]));
+        let prepare =
+            |name: &std::path::Path| configured_command(name, Some(&project), &session_path);
+        // Bare lookup must also fail closed when the only candidate is in cwd.
+        let missing = prepare("codex".as_ref());
+        assert!(missing.as_std().get_program().is_empty());
+        std::fs::write(session_bin.join("codex.exe"), []).unwrap();
+        assert_eq!(
+            std::path::Path::new(prepare("codex".as_ref()).as_std().get_program()),
+            session_bin.join("codex.exe")
+        );
+
+        let package = tools.join("node_modules/opencode-ai");
+        std::fs::create_dir_all(package.join("bin")).unwrap();
+        std::fs::write(
+            package.join("package.json"),
+            r#"{"bin":{"opencode":"./bin/opencode"}}"#,
+        )
+        .unwrap();
+        std::fs::write(package.join("bin/opencode"), "#!/usr/bin/env node\n").unwrap();
+        std::fs::write(tools.join("OPENCODE.CMD"), []).unwrap();
+        std::fs::write(tools.join("AGENT.PS1"), []).unwrap();
+        for (shim, exe) in [("OPENCODE.CMD", "node.exe"), ("AGENT.PS1", "pwsh.exe")] {
+            let host = resolve(exe.as_ref(), variable("PATH").as_deref(), &project).unwrap();
+            let host_launch = prepare(&tools.join(shim));
+            assert_eq!(
+                std::path::Path::new(host_launch.as_std().get_program()),
+                host
+            );
+            assert!(
+                host_launch
+                    .as_std()
+                    .get_envs()
+                    .any(|(key, value)| key.eq_ignore_ascii_case("path")
+                        && value == Some(session_bin.as_os_str()))
+            );
+            std::fs::write(session_bin.join(exe), []).unwrap();
+            let launch = prepare(&tools.join(shim));
+            assert_eq!(
+                std::path::Path::new(launch.as_std().get_program()),
+                session_bin.join(exe)
+            );
+        }
+    }
+
+    #[test]
+    fn cli_path_presents_dos_and_unc_paths_to_native_tools() {
+        for (verbatim, normal) in [
+            (r"\\?\C:\目录\tool", r"C:\目录\tool"),
+            (r"\\?\C:\folder.", r"\\?\C:\folder."),
+            (r"\\?\UNC\server\share\tool", r"\\server\share\tool"),
+        ] {
+            assert_eq!(cli_path(verbatim.as_ref()), std::path::Path::new(normal));
+        }
+    }
+
     #[tokio::test]
     async fn configured_path_selects_child_executable_and_preserves_explicit_binding() {
         use latte_work_protocol::AgentEnvironment;

@@ -72,7 +72,11 @@ pub(in crate::agents) async fn directory(
     {
         return Ok(None);
     }
-    Ok(Some(recorded.to_string_lossy().into_owned()))
+    Ok(Some(
+        crate::agent_environment::cli_path(&recorded)
+            .to_string_lossy()
+            .into_owned(),
+    ))
 }
 
 async fn export(
@@ -85,7 +89,6 @@ async fn export(
         crate::agent_environment::configured_command(binary, Some(project), &config.environment);
     command
         .envs(&config.environment.0)
-        .current_dir(project)
         .args(["session", "export", "--standalone", id])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -188,7 +191,8 @@ mod tests {
         let home = tempfile::tempdir().unwrap();
         let worktree = tempfile::tempdir().unwrap();
         export_file(home.path(), "ses_moved", worktree.path().to_str().unwrap());
-        let recorded = worktree.path().canonicalize().unwrap();
+        let canonical = worktree.path().canonicalize().unwrap();
+        let recorded = crate::agent_environment::cli_path(&canonical);
         assert_eq!(
             lookup(home.path(), "ses_moved").await.unwrap().as_deref(),
             Some(recorded.to_str().unwrap()),
@@ -232,7 +236,8 @@ mod tests {
                 .unwrap(),
             None,
         );
-        let recorded = worktree.canonicalize().unwrap();
+        let canonical = worktree.canonicalize().unwrap();
+        let recorded = crate::agent_environment::cli_path(&canonical);
         assert_eq!(
             lookup_with_former(&new_root, &former, "ses_worktree")
                 .await
@@ -245,7 +250,7 @@ mod tests {
         // or foreign directory, `ses_former` falls back to `new_root` while genuine
         // `ses_worktree` stays in its worktree.
         std::fs::remove_dir_all(&old_root).unwrap();
-        test_symlink(&recorded, &old_root).unwrap();
+        test_symlink(&canonical, &old_root).unwrap();
         assert_eq!(
             lookup_with_former(&new_root, &former, "ses_former")
                 .await

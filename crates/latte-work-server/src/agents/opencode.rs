@@ -1958,7 +1958,9 @@ impl AgentAdapter for OpenCode {
         resume: Option<&str>,
         config: &LaunchConfig,
     ) -> Result<AgentCommand> {
-        self.cwd = cwd.into();
+        self.cwd = crate::agent_environment::cli_path(cwd.as_ref())
+            .to_string_lossy()
+            .into_owned();
         self.resume = resume.map(str::to_owned);
         self.saved = self.resume.is_some();
         self.effort = config.effort;

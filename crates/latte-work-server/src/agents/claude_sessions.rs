@@ -216,7 +216,7 @@ fn former_canonical(former: &str) -> Option<PathBuf> {
     Some(path.to_path_buf())
 }
 fn is_real_dir(path: &Path) -> bool {
-    std::fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_dir())
+    std::fs::symlink_metadata(path).is_ok_and(|meta| meta.is_dir() && !is_link(&meta))
 }
 type TranscriptStamp = (u64, SystemTime);
 
@@ -363,7 +363,7 @@ fn target_bucket_dir(root: &Path, canonical_cwd: &Path) -> Result<PathBuf> {
     if let Some(existing) = matches.pop() {
         return Ok(existing);
     }
-    let hash = djb2_base36(&canonical_cwd.to_string_lossy());
+    let hash = djb2_base36(&crate::agent_environment::cli_path(canonical_cwd).to_string_lossy());
     Ok(root.join(format!("{prefix}{hash}")))
 }
 pub fn ensure_resumable_in_cwd(
@@ -402,7 +402,7 @@ pub fn ensure_resumable_in_cwd(
         bail!("Claude 原生会话文件超出迁移大小上限");
     }
     std::fs::create_dir_all(&projects)?;
-    if projects.symlink_metadata()?.file_type().is_symlink() {
+    if is_link(&projects.symlink_metadata()?) {
         bail!("拒绝写入符号链接 Claude 会话根目录");
     }
     let root = projects.canonicalize()?;
@@ -415,7 +415,7 @@ pub fn ensure_resumable_in_cwd(
     }
     let bucket_meta = bucket.symlink_metadata()?;
     if !bucket_meta.is_dir()
-        || bucket_meta.file_type().is_symlink()
+        || is_link(&bucket_meta)
         || bucket.canonicalize()? != bucket
         || !bucket.starts_with(&root)
     {
@@ -812,19 +812,21 @@ mod native {
         Ok(SessionFile::open(path, false)?)
     }
     pub(super) fn project_key(path: &Path) -> String {
-        let text = path.to_string_lossy();
-        // canonicalize adds a Win32 namespace prefix absent from Claude's cwd.
-        let text = if matches!(path.components().next(), Some(std::path::Component::Prefix(p))
-            if matches!(p.kind(), std::path::Prefix::VerbatimDisk(_)))
-        {
-            text.strip_prefix(r"\\?\").unwrap_or(&text)
-        } else {
-            &text
-        };
-        sanitized_project_key(text)
+        sanitized_project_key(&crate::agent_environment::cli_path(path).to_string_lossy())
     }
     pub(super) fn search_root(projects: &Path, _canonical: &Path) -> Result<PathBuf> {
-        Ok(std::path::absolute(projects)?)
+        // Retain the lexical spelling for handle-based reparse-point checks.
+        let mut root = PathBuf::new();
+        for component in std::path::absolute(projects)?.components() {
+            match component {
+                std::path::Component::CurDir => {}
+                std::path::Component::ParentDir => {
+                    root.pop();
+                }
+                _ => root.push(component.as_os_str()),
+            }
+        }
+        Ok(root)
     }
     pub(super) fn located_path(path: PathBuf, _canonical: PathBuf) -> PathBuf {
         path
@@ -845,6 +847,35 @@ mod tests {
         } else {
             std::os::windows::fs::symlink_file(src, dst)
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn relative_config_and_long_native_bucket_use_the_cli_spelling() {
+        let sandbox = tempfile::tempdir().unwrap();
+        let cwd = sandbox.path().join("p".repeat(201));
+        std::fs::create_dir(&cwd).unwrap();
+        let projects = sandbox.path().join("config/projects");
+        std::fs::create_dir_all(&projects).unwrap();
+        let text = cwd.to_str().unwrap();
+        let bucket = projects.join(format!(
+            "{}-{}",
+            &super::sanitized_project_key(text)[..200],
+            super::djb2_base36(text)
+        ));
+        assert_eq!(
+            super::target_bucket_dir(&projects, &cwd.canonicalize().unwrap()).unwrap(),
+            bucket
+        );
+        std::fs::create_dir(&bucket).unwrap();
+        let id = "11111111-1111-4111-8111-111111111111";
+        std::fs::write(bucket.join(format!("{id}.jsonl")), b"session").unwrap();
+        let env = latte_work_protocol::AgentEnvironment(std::collections::BTreeMap::from([(
+            "CLAUDE_CONFIG_DIR".to_owned(),
+            "../config/.".to_owned(),
+        )]));
+        let found = super::locate_any(&cwd, &[], id, &env).unwrap().unwrap();
+        assert_eq!(super::open_verified_transcript(&found).unwrap().1.0, 7);
     }
 
     #[test]

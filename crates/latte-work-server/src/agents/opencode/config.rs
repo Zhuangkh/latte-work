@@ -46,7 +46,7 @@ pub(super) fn configure(
             .array_value_or_create("instructions")
             .context("OpenCode instructions 必须是数组")?
             .append(
-                file.path()
+                crate::agent_environment::cli_path(file.path())
                     .to_str()
                     .context("OpenCode 指令路径不是 UTF-8")?
                     .into(),
@@ -61,10 +61,13 @@ pub(super) fn configure(
             ),
             "无效的 OpenCode 权限模式"
         );
-        let directory = sideband._directory.path();
-        let instructions = file
+        let directory = crate::agent_environment::cli_path(sideband._directory.path());
+        let instruction_path = file
             .as_ref()
-            .map(|file| file.path().to_str().context("OpenCode 指令路径不是 UTF-8"))
+            .map(|file| crate::agent_environment::cli_path(file.path()));
+        let instructions = instruction_path
+            .as_ref()
+            .map(|path| path.to_str().context("OpenCode 指令路径不是 UTF-8"))
             .transpose()?;
         overlay
             .array_value_or_create("plugins")

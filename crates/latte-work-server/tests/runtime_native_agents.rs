@@ -71,6 +71,26 @@ impl Host {
                 include_str!("fixtures/runtime_windows_agent.py"),
             )
             .unwrap();
+            if agent == "opencode" {
+                let package = directory.join("node_modules/opencode-ai");
+                std::fs::create_dir_all(package.join("bin")).unwrap();
+                std::fs::write(
+                    package.join("package.json"),
+                    r#"{"bin":{"opencode":"./bin/opencode"}}"#,
+                )
+                .unwrap();
+                std::fs::write(package.join("bin/opencode"), r#"#!/usr/bin/env node
+const { spawnSync } = require('node:child_process');
+const { resolve } = require('node:path');
+const fixture = resolve(__dirname, '../../../fixture.py');
+const result = spawnSync(process.env.LATTE_RUNTIME_NATIVE_PYTHON, ['-u', fixture, ...process.argv.slice(2)], { stdio: 'inherit' });
+process.exitCode = result.status ?? 1;
+"#).unwrap();
+                let shim = directory.join("opencode.cmd");
+                std::fs::write(&shim, "@exit /b 97").unwrap();
+                command.env("LATTE_WORK_OPENCODE", shim);
+                continue;
+            }
             std::fs::write(directory.join("agent.ps1"), "& $env:LATTE_RUNTIME_NATIVE_PYTHON -u (Join-Path $PSScriptRoot 'fixture.py') @args\nexit $LASTEXITCODE\n").unwrap();
             command.env(
                 format!("LATTE_WORK_{}", agent.to_ascii_uppercase()),
@@ -324,11 +344,16 @@ async fn verify_agents(selected: &[&str]) {
         assert_eq!(stopped["session"]["native_id"], native);
     }
     host.stop(&mut client).await;
+    let mut markers = Vec::new();
     for entry in std::fs::read_dir(host.root.path().join("invocations")).unwrap() {
-        let record: Value =
-            serde_json::from_slice(&std::fs::read(entry.unwrap().path()).unwrap()).unwrap();
-        assert_pid_gone(u32::try_from(record["pid"].as_u64().unwrap()).unwrap());
+        let path = entry.unwrap().path();
+        let record: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        markers.push((
+            u32::try_from(record["pid"].as_u64().unwrap()).unwrap(),
+            path,
+        ));
     }
+    assert_processes_gone(&markers);
 }
 #[tokio::test]
 async fn five_windows_agents_discover_stream_resume_deduplicate_and_cancel_owned_trees() {
@@ -401,7 +426,7 @@ async fn claude_windows_shutdown_requires_ack_eof_task_settlement_and_successful
             confirmed,
             "{mode}: {response:?}"
         );
-        assert_pid_gone(child);
+        assert_processes_gone(&[(child, directory.join("close-child/leaf.ready"))]);
         let lock = std::fs::File::open(directory.join("close-child/leaf.lock")).unwrap();
         lock.try_lock()
             .expect("descendant cleanup releases its lock");
@@ -472,14 +497,25 @@ async fn claude_windows_shutdown_requires_ack_eof_task_settlement_and_successful
     host.stop(&mut client).await;
 }
 
-fn assert_pid_gone(pid: u32) {
-    let output = std::process::Command::new("tasklist.exe")
-        .args(["/FI", &format!("PID eq {pid}"), "/FO", "CSV", "/NH"])
-        .output()
-        .unwrap();
-    assert!(output.status.success());
+fn assert_processes_gone(markers: &[(u32, PathBuf)]) {
+    // Windows can reuse a PID between invocation and shutdown. Each marker was
+    // written by its live owner, so a process born later is a different one.
+    let output = std::process::Command::new("powershell.exe")
+        .args(["-NoProfile", "-NonInteractive", "-Command", r#"
+$ErrorActionPreference = 'Stop'
+foreach ($marker in (ConvertFrom-Json $env:LATTE_FIXTURE_PROCESS_MARKERS)) {
+    $process = Get-Process -Id $marker[0] -ErrorAction SilentlyContinue
+    if ($process -and $process.StartTime.ToUniversalTime() -le [IO.File]::GetLastWriteTimeUtc($marker[1])) {
+        throw "Fixture process $($process.Id) is still alive ($($marker[1]))"
+    }
+}
+exit 0
+"#])
+        .env("LATTE_FIXTURE_PROCESS_MARKERS", serde_json::to_string(markers).unwrap())
+        .output().unwrap();
     assert!(
-        !String::from_utf8_lossy(&output.stdout).contains(&format!("\",\"{pid}\",")),
-        "fixture PID still alive: {pid}"
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
     );
 }

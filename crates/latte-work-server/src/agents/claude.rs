@@ -674,7 +674,6 @@ impl AgentAdapter for Claude {
             command.arg(format!("--resume={id}"));
         }
         command
-            .current_dir(cwd)
             .env_remove("CLAUDECODE")
             .env("CLAUDE_CODE_SDK_READS_SESSION_STATE", "1");
         if self.side_parent.is_some() {
@@ -723,7 +722,9 @@ impl AgentAdapter for Claude {
         let mut file = directory.tempfile("claude-launch-", ".json")?;
         file.write_all(&serde_json::to_vec(&settings)?)?;
         file.flush()?;
-        command.arg("--settings").arg(file.path());
+        command
+            .arg("--settings")
+            .arg(crate::agent_environment::cli_path(file.path()));
         Ok(AgentCommand {
             command,
             _settings: Some(file),

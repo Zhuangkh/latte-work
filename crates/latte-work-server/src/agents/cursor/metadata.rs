@@ -36,6 +36,16 @@ impl std::error::Error for SpawnFailure {
     }
 }
 
+#[cfg(windows)]
+#[derive(Debug)]
+struct MissingPowerShell;
+#[cfg(windows)]
+impl std::fmt::Display for MissingPowerShell {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("未找到 pwsh.exe；Cursor Agent 的 PowerShell 启动器需要 PowerShell 7")
+    }
+}
+
 #[derive(Debug)]
 struct RetryPathCandidate;
 impl std::fmt::Display for RetryPathCandidate {
@@ -86,9 +96,6 @@ async fn spawn_output(
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        if let Some(path) = path {
-            command.current_dir(path);
-        }
         let redactor = crate::redaction::for_command(
             &command,
             std::env::vars_os(),
@@ -97,7 +104,20 @@ async fn spawn_output(
         if deadline.is_some_and(|deadline| tokio::time::Instant::now() >= deadline) {
             bail!("Cursor 元数据读取超时");
         }
-        let group = crate::runtime::Group::spawn(&mut command).map_err(SpawnFailure)?;
+        let group = crate::runtime::Group::spawn(&mut command).map_err(|source| {
+            #[cfg(windows)]
+            if source.kind() == std::io::ErrorKind::Unsupported
+                && let Some(cwd) = path.as_deref()
+                && crate::agent_environment::missing_cursor_pwsh(
+                    command.as_std().get_program().as_ref(),
+                    cwd.as_ref(),
+                    &environment,
+                )
+            {
+                return anyhow::Error::new(SpawnFailure(source)).context(MissingPowerShell);
+            }
+            anyhow::Error::new(SpawnFailure(source))
+        })?;
         Ok((group, redactor))
     })
     .await
@@ -277,6 +297,8 @@ where
             Ok(version) => return Ok(Some((binary.to_owned(), version))),
             Err(error) if error.is::<RetryPathCandidate>() => continue,
             Err(error) if error.is::<CleanupUnconfirmed>() => return Err(error),
+            #[cfg(windows)]
+            Err(error) if error.is::<MissingPowerShell>() => return Err(error),
             // Initial exec success fixes lookup even if version/help is wrong
             // or help later fails to spawn. Only pre-spawn EACCES can retry PATH.
             Err(_) => break,
@@ -335,10 +357,13 @@ async fn probe_binary(binary: &str, cwd: &str, deadline: tokio::time::Instant) -
     )
     .await
     .map_err(|error| {
-        if error
-            .downcast_ref::<SpawnFailure>()
-            .is_some_and(|failure| failure.0.kind() == std::io::ErrorKind::PermissionDenied)
-        {
+        if error.downcast_ref::<SpawnFailure>().is_some_and(|failure| {
+            #[cfg(unix)]
+            let denied = nix::errno::Errno::EACCES as i32;
+            #[cfg(windows)]
+            let denied = 5; // ERROR_ACCESS_DENIED
+            failure.0.raw_os_error() == Some(denied)
+        }) {
             error.context(RetryPathCandidate)
         } else {
             error

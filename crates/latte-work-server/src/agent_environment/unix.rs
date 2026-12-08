@@ -30,6 +30,14 @@ pub(super) async fn capture_default() -> Result<BTreeMap<OsString, OsString>> {
     }
 }
 
+fn shell_args(name: &str) -> &'static [&'static str] {
+    if name == "fish" {
+        &["-ilc"]
+    } else {
+        &["-il", "+m", "-c"]
+    }
+}
+
 async fn capture(
     shell: &Path,
     overrides: &[(OsString, OsString)],
@@ -46,7 +54,7 @@ async fn capture(
     let script = format!("/usr/bin/printf '\\0{marker}\\0'; exec /usr/bin/env -0");
     let mut command = Command::new(shell);
     command
-        .arg("-ilc")
+        .args(shell_args(name))
         .arg(script)
         .envs(overrides.iter().map(|(k, v)| (k, v)))
         .stdin(Stdio::null())
@@ -122,6 +130,13 @@ fn parse(bytes: &[u8], marker: &str) -> Result<BTreeMap<OsString, OsString>> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn shell_capture_disables_job_control_for_posix_shells() {
+        for name in ["sh", "bash", "dash", "zsh"] {
+            assert_eq!(super::shell_args(name), ["-il", "+m", "-c"]);
+        }
+        assert_eq!(super::shell_args("fish"), ["-ilc"]);
+    }
     use super::*;
     #[test]
     fn parses_exported_values_without_banner_or_host_controls() {
