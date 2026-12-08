@@ -66,4 +66,32 @@ describe("ansi terminal sanitizer and SGR renderer", () => {
     const plainObj = { ok: true, count: 2 };
     expect(renderAnsiJson(plainObj)).toBe(JSON.stringify(plainObj, null, 2));
   });
+
+  it("distinguishes normal (30-37) and bright (90-97) SGR foreground colors", () => {
+    const sample =
+      "\x1b[30mn0\x1b[31mn1\x1b[32mn2\x1b[33mn3\x1b[34mn4\x1b[35mn5\x1b[36mn6\x1b[37mn7" +
+      "\x1b[90mb0\x1b[91mb1\x1b[92mb2\x1b[93mb3\x1b[94mb4\x1b[95mb5\x1b[96mb6\x1b[97mb7\x1b[0m";
+    const { container } = render(<pre>{renderAnsiText(sample)}</pre>);
+    const expected: Array<[string, string]> = [
+      [".ansi-fg-black", "n0"],
+      [".ansi-fg-red", "n1"],
+      [".ansi-fg-green", "n2"],
+      [".ansi-fg-yellow", "n3"],
+      [".ansi-fg-blue", "n4"],
+      [".ansi-fg-magenta", "n5"],
+      [".ansi-fg-cyan", "n6"],
+      [".ansi-fg-white", "n7"],
+      [".ansi-fg-bright-black", "b0"],
+      [".ansi-fg-bright-red", "b1"],
+      [".ansi-fg-bright-green", "b2"],
+      [".ansi-fg-bright-yellow", "b3"],
+      [".ansi-fg-bright-blue", "b4"],
+      [".ansi-fg-bright-magenta", "b5"],
+      [".ansi-fg-bright-cyan", "b6"],
+      [".ansi-fg-bright-white", "b7"],
+    ];
+    for (const [selector, text] of expected) {
+      expect(container.querySelector(selector)?.textContent).toBe(text);
+    }
+  });
 });

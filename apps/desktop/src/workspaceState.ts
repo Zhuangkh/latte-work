@@ -65,7 +65,7 @@ export interface WorkspaceState {
 }
 export const CONVERSATION_MIN_WIDTH = 340;
 export const WORKSPACE_MIN_WIDTH = 280;
-export const STAGE_ISLAND_INSET = 6;
+export const STAGE_ISLAND_INSET = 0;
 export const SIDEBAR_HANDLE_WIDTH = 4;
 export const WORKSPACE_HANDLE_WIDTH = 1;
 
@@ -76,7 +76,7 @@ export function stageAvailableWidth(
   const outerChrome =
     sidebarWidth > 0
       ? sidebarWidth + SIDEBAR_HANDLE_WIDTH + STAGE_ISLAND_INSET
-      : STAGE_ISLAND_INSET * 2;
+      : 0;
   return Math.max(0, windowWidth - outerChrome);
 }
 

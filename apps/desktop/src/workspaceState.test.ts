@@ -585,7 +585,7 @@ it("clamps split workspace width within StageIsland inset and resize handles so 
     windowWidth,
     sidebarWidth,
   );
-  expect(clampedWithSidebar).toBe(349);
+  expect(clampedWithSidebar).toBe(355);
   const rightEdgeWithSidebar =
     sidebarWidth +
     SIDEBAR_HANDLE_WIDTH +
@@ -596,7 +596,7 @@ it("clamps split workspace width within StageIsland inset and resize handles so 
 
   // Even at max 320px sidebar on a 960px window, conversation keeps >=340px and right panel stays unclipped
   const clampedMaxSidebar = clampWorkspaceWidth(900, windowWidth, 320);
-  expect(clampedMaxSidebar).toBe(289);
+  expect(clampedMaxSidebar).toBe(295);
   expect(
     320 +
       SIDEBAR_HANDLE_WIDTH +
@@ -607,11 +607,8 @@ it("clamps split workspace width within StageIsland inset and resize handles so 
 
   const clampedCollapsed = clampWorkspaceWidth(900, windowWidth, 0);
   expect(
-    STAGE_ISLAND_INSET +
-      CONVERSATION_MIN_WIDTH +
-      WORKSPACE_HANDLE_WIDTH +
-      clampedCollapsed,
-  ).toBe(windowWidth - STAGE_ISLAND_INSET);
+    CONVERSATION_MIN_WIDTH + WORKSPACE_HANDLE_WIDTH + clampedCollapsed,
+  ).toBe(windowWidth);
 });
 
 it("stamps transient Markdown preview requests for conversation file opens without persisting them to storage", async () => {

@@ -12,169 +12,102 @@ import { useSidebarPreview } from "./useSidebarPreview";
 import { SidebarToggle } from "./SidebarToggle";
 
 const toggle = vi.fn();
-function Harness({ enabled = true, locked = false }) {
+
+function Harness() {
   const [open, setOpen] = useState(false);
+  const handleToggle = () => {
+    toggle();
+    setOpen((old) => !old);
+  };
   const preview = useSidebarPreview({
     open,
-    enabled,
-    interactionLocked: locked,
-    toggle: () => {
-      toggle();
-      setOpen((old) => !old);
-    },
+    enabled: true,
+    interactionLocked: false,
+    toggle: handleToggle,
   });
   return (
     <>
-      {!open && <SidebarToggle toggle={toggle} preview={preview} />}
+      {!open && <SidebarToggle toggle={handleToggle} />}
       <aside
         ref={preview.panel}
         aria-label="导航"
-        hidden={!open && !preview.visible}
-        {...preview.panelProps}
+        hidden={!open || preview.visible}
       >
-        <button
-          data-sidebar-toggle
-          onClick={open ? () => setOpen(false) : preview.pin}
-        >
-          {open ? "收起侧栏" : "固定侧栏"}
-        </button>
-        <button>对话</button>
+        <SidebarToggle open toggle={handleToggle} />
       </aside>
-      <button>正文</button>
-      <output>{open ? "已固定" : "未固定"}</output>
     </>
   );
 }
-const advance = (ms: number) => act(() => vi.advanceTimersByTime(ms));
-const sidebar = () => screen.getByLabelText("导航");
-const hover = () => {
-  const trigger = screen.getByRole("button", { name: "展开侧栏" });
-  fireEvent.pointerEnter(trigger);
-  advance(200);
-  return trigger;
-};
+
 beforeEach(() => {
   vi.useFakeTimers();
   toggle.mockClear();
 });
+
 afterEach(() => {
   cleanup();
   vi.useRealTimers();
 });
 
-it("delays hover preview, cancels brief passes, and never pins through hover", () => {
+it("keeps hover preview disabled and toggles sidebar state solely on click", () => {
   render(<Harness />);
   const trigger = screen.getByRole("button", { name: "展开侧栏" });
   fireEvent.pointerEnter(trigger);
-  advance(199);
-  expect(sidebar().hidden).toBe(true);
-  fireEvent.pointerLeave(trigger);
-  advance(500);
-  expect(sidebar().hidden).toBe(true);
-  fireEvent.pointerEnter(trigger);
-  advance(200);
-  expect(sidebar().hidden).toBe(false);
-  expect(trigger.getAttribute("aria-expanded")).toBe("true");
-  expect(screen.getByText("未固定")).toBeTruthy();
+  act(() => vi.advanceTimersByTime(1000));
+  expect(screen.getByLabelText("导航").hidden).toBe(true);
   expect(toggle).not.toHaveBeenCalled();
-});
 
-it("allows crossing into the overlay and closes after leaving both regions", () => {
-  render(<Harness />);
-  const trigger = hover();
-  fireEvent.pointerLeave(trigger);
-  advance(100);
-  fireEvent.pointerEnter(sidebar());
-  advance(500);
-  expect(sidebar().hidden).toBe(false);
-  fireEvent.pointerLeave(sidebar());
-  advance(149);
-  expect(sidebar().hidden).toBe(false);
-  advance(1);
-  expect(sidebar().hidden).toBe(true);
-});
-
-it("holds keyboard focus inside, then dismisses when focus and pointer leave", () => {
-  render(<Harness />);
-  const trigger = hover();
-  fireEvent.pointerLeave(trigger);
-  const conversation = screen.getByRole("button", { name: "对话" });
-  act(() => conversation.focus());
-  advance(1000);
-  expect(sidebar().hidden).toBe(false);
-  act(() => screen.getByRole("button", { name: "正文" }).focus());
-  advance(150);
-  expect(sidebar().hidden).toBe(true);
-});
-
-it("keeps portal menu interactions open and lets their Escape handler run first", () => {
-  const view = render(<Harness />);
-  const trigger = hover();
-  view.rerender(<Harness locked />);
-  fireEvent.pointerLeave(trigger);
-  advance(1000);
-  fireEvent.pointerDown(screen.getByRole("button", { name: "正文" }));
-  fireEvent.keyDown(window, { key: "Escape" });
-  expect(sidebar().hidden).toBe(false);
-  view.rerender(<Harness />);
-  advance(150);
-  expect(sidebar().hidden).toBe(true);
-});
-
-it("Escape restores the opener focus; outside clicks dismiss without stealing focus", () => {
-  render(<Harness />);
-  const trigger = hover();
-  act(() => screen.getByRole("button", { name: "对话" }).focus());
-  fireEvent.keyDown(window, { key: "Escape" });
-  expect(sidebar().hidden).toBe(true);
-  expect(document.activeElement).toBe(trigger);
-  hover();
-  const body = screen.getByRole("button", { name: "正文" });
-  act(() => body.focus());
-  fireEvent.pointerDown(body);
-  expect(sidebar().hidden).toBe(true);
-  expect(document.activeElement).toBe(body);
-});
-
-it("clicks pin immediately and the pinned sidebar survives pointer leave and Escape", () => {
-  render(<Harness />);
-  fireEvent.click(screen.getByRole("button", { name: "展开侧栏" }));
+  fireEvent.click(trigger);
   expect(toggle).toHaveBeenCalledTimes(1);
-  expect(screen.getByText("已固定")).toBeTruthy();
+  expect(screen.getByLabelText("导航").hidden).toBe(false);
+  const collapse = screen.getByRole("button", { name: "收起侧栏" });
+  expect(collapse.getAttribute("aria-expanded")).toBe("true");
+
+  fireEvent.click(collapse);
+  expect(toggle).toHaveBeenCalledTimes(2);
+  expect(screen.getByLabelText("导航").hidden).toBe(true);
+});
+
+it("transfers focus to the active visible expand button when earlier topbars are hidden or inert", () => {
+  function MultiHeaderHarness() {
+    const [open, setOpen] = useState(true);
+    const flip = () => setOpen((prev) => !prev);
+    return (
+      <>
+        <aside id="project-sidebar" hidden={!open}>
+          {open && <SidebarToggle open toggle={flip} />}
+        </aside>
+        <main hidden inert>
+          {!open && <SidebarToggle toggle={flip} />}
+        </main>
+        <header inert aria-hidden="true">
+          {!open && <SidebarToggle toggle={flip} />}
+        </header>
+        <header data-testid="active-header">
+          {!open && <SidebarToggle toggle={flip} />}
+        </header>
+      </>
+    );
+  }
+
+  render(<MultiHeaderHarness />);
+  const collapse = screen.getByRole("button", { name: "收起侧栏" });
+  collapse.focus();
+  expect(document.activeElement).toBe(collapse);
+
+  fireEvent.click(collapse);
+  act(() => vi.runAllTimers());
+
+  const activeHeader = screen.getByTestId("active-header");
+  const visibleExpand = activeHeader.querySelector<HTMLButtonElement>(
+    "[data-sidebar-trigger]",
+  );
+  expect(visibleExpand).not.toBeNull();
+  expect(document.activeElement).toBe(visibleExpand);
+
+  fireEvent.click(visibleExpand!);
+  act(() => vi.runAllTimers());
   expect(document.activeElement).toBe(
     screen.getByRole("button", { name: "收起侧栏" }),
   );
-  fireEvent.pointerLeave(sidebar());
-  advance(500);
-  fireEvent.keyDown(window, { key: "Escape" });
-  expect(sidebar().hidden).toBe(false);
-  fireEvent.click(screen.getByRole("button", { name: "收起侧栏" }));
-  hover();
-  fireEvent.click(sidebar().querySelector("[data-sidebar-toggle]")!);
-  expect(screen.getByText("已固定")).toBeTruthy();
-  expect(toggle).toHaveBeenCalledTimes(2);
-});
-
-it("disables preview for dialogs and cancels pending work when hidden or unmounted", () => {
-  const view = render(<Harness />);
-  hover();
-  view.rerender(<Harness enabled={false} />);
-  expect(sidebar().hidden).toBe(true);
-  fireEvent.pointerEnter(screen.getByRole("button", { name: "展开侧栏" }));
-  advance(500);
-  expect(sidebar().hidden).toBe(true);
-  view.rerender(<Harness />);
-  fireEvent.pointerEnter(screen.getByRole("button", { name: "展开侧栏" }));
-  view.unmount();
-  expect(vi.getTimerCount()).toBe(0);
-});
-
-it("does not open on keyboard focus alone and hides when the window loses focus", () => {
-  render(<Harness />);
-  act(() => screen.getByRole("button", { name: "展开侧栏" }).focus());
-  advance(1000);
-  expect(sidebar().hidden).toBe(true);
-  hover();
-  fireEvent.blur(window);
-  expect(sidebar().hidden).toBe(true);
 });

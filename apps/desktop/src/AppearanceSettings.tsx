@@ -214,6 +214,43 @@ export function AppearanceSettings({
 
       <CardList id="appearance-controls">
         <SettingRow label={kind === "dark" ? "深色主题" : "浅色主题"}>
+          <Button
+            variant="subtle"
+            size="sm"
+            leading={<Upload size={13.5} />}
+            disabled={transferring}
+            title="选择 JSON 文件，导入浅色、深色主题及主题模式"
+            onClick={() => {
+              setNotice("");
+              setImportError("");
+              fileInput.current?.click();
+            }}
+          >
+            导入
+          </Button>
+          <Button
+            variant="subtle"
+            size="sm"
+            leading={<Copy size={13.5} />}
+            disabled={transferring}
+            title="复制包含浅色、深色主题及主题模式的 JSON"
+            onClick={async () => {
+              setImportError("");
+              setNotice("");
+              setTransferring(true);
+              try {
+                await copyText(JSON.stringify(settings, null, 2));
+                setNotice("已复制完整主题 JSON，可保存为 .json 文件后导入。");
+              } catch {
+                setImportError("无法写入剪贴板，请重试或检查系统剪贴板权限。");
+              } finally {
+                setTransferring(false);
+              }
+            }}
+          >
+            复制主题
+          </Button>
+          <span className="appearance-preset-divider" aria-hidden="true" />
           <Select
             label="主题预设"
             variant="ghost"
@@ -327,44 +364,6 @@ export function AppearanceSettings({
       })()}
 
       <div className="appearance-footer" style={{ margin: 0 }}>
-        <div className="appearance-footer-group">
-          <Button
-            variant="ghost"
-            size="sm"
-            leading={<Upload size={13.5} />}
-            disabled={transferring}
-            title="选择 JSON 文件，导入浅色、深色主题及主题模式"
-            onClick={() => {
-              setNotice("");
-              setImportError("");
-              fileInput.current?.click();
-            }}
-          >
-            导入
-          </Button>
-          <Button
-            variant="ghost"
-            size="sm"
-            leading={<Copy size={13.5} />}
-            disabled={transferring}
-            title="复制包含浅色、深色主题及主题模式的 JSON"
-            onClick={async () => {
-              setImportError("");
-              setNotice("");
-              setTransferring(true);
-              try {
-                await copyText(JSON.stringify(settings, null, 2));
-                setNotice("已复制完整主题 JSON，可保存为 .json 文件后导入。");
-              } catch {
-                setImportError("无法写入剪贴板，请重试或检查系统剪贴板权限。");
-              } finally {
-                setTransferring(false);
-              }
-            }}
-          >
-            复制主题
-          </Button>
-        </div>
         <Button
           variant="ghost"
           size="sm"

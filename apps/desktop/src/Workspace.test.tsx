@@ -11,7 +11,6 @@ import { renderWithStatus as render } from "./test/renderWithStatus";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { MAX_RETAINED_IDLE_WORKSPACE_PAGES, Workspace } from "./Workspace";
 import { useState } from "react";
-import { useSidebarPreview } from "./useSidebarPreview";
 import { StatusCenter } from "./StatusCenter";
 import {
   updateWorkspace,
@@ -129,42 +128,31 @@ it.each([true, false])(
   },
 );
 it.each([true, false])(
-  "supports hover preview and click-to-pin in merged workspace headers (project=%s)",
+  "ignores hover on the merged workspace sidebar trigger and toggles only on click (project=%s)",
   (hasProject) => {
     vi.useFakeTimers();
     try {
       updateWorkspace(props.workspaceId, { expanded: true });
-      function PreviewWorkspace() {
+      function MergedWorkspace() {
         const [open, setOpen] = useState(false);
-        const preview = useSidebarPreview({
-          open,
-          enabled: true,
-          interactionLocked: false,
-          toggle: () => setOpen((old) => !old),
-        });
         return (
           <>
-            <aside
-              ref={preview.panel}
-              aria-label="导航"
-              hidden={!open && !preview.visible}
-              {...preview.panelProps}
-            />
+            <aside aria-label="导航" hidden={!open} />
             <Workspace
               {...props}
               project={hasProject ? project : undefined}
               sidebarOpen={open}
-              toggleSidebar={() => {}}
-              sidebarPreview={preview}
+              toggleSidebar={() => setOpen((old) => !old)}
             />
           </>
         );
       }
-      render(<PreviewWorkspace />);
-      fireEvent.pointerEnter(screen.getByRole("button", { name: "展开侧栏" }));
-      act(() => vi.advanceTimersByTime(200));
-      expect(screen.getByLabelText("导航").hidden).toBe(false);
-      fireEvent.click(screen.getByRole("button", { name: "固定侧栏" }));
+      render(<MergedWorkspace />);
+      const trigger = screen.getByRole("button", { name: "展开侧栏" });
+      fireEvent.pointerEnter(trigger);
+      act(() => vi.advanceTimersByTime(500));
+      expect(screen.getByLabelText("导航").hidden).toBe(true);
+      fireEvent.click(trigger);
       expect(screen.queryByRole("button", { name: "展开侧栏" })).toBeNull();
       expect(screen.getByLabelText("导航").hidden).toBe(false);
     } finally {

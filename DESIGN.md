@@ -105,16 +105,20 @@ import {
 
 ### Multi-Plane Spatial Hierarchy
 
-1. **`L1` Window Shell & Sidebar (`--color-shell` / `--color-sidebar`)**: Outer
-   ambient shell (`#0D0D0D` in default dark, `#F8F8F8` in default light — pure
-   achromatic `R = G = B`) with optional macOS vibrancy
-   (`backdrop-filter: blur(28px) saturate(150%)`) and a floating `12px`
-   `.sidebar-preview` hover-peek drawer when collapsed.
-2. **`L2` Clipped Single Stage Island (`StageIsland`, `--color-canvas`)**: Houses
-   both the primary conversation canvas and the collapsible right workspace
-   inside **one** `12px` rounded container (`--island-inset: 6px`) with
-   `overflow: clip; isolation: isolate` and crisp `1px` perimeter elevation
-   (`--shadow-island`).
+1. **`L1` Window Shell & Sidebar (`--color-shell` / `--color-sidebar`)**: Left
+   navigation plane (`--color-sidebar`) with optional macOS vibrancy
+   (`backdrop-filter: blur(28px) saturate(150%)`) and a pinned top-left sidebar
+   toggle beside the macOS traffic lights (`x = 80px`, explicit click-only toggle
+   without hover-peek popups).
+2. **`L2` Left-Edge Sheet Stage (`StageIsland`, `--color-canvas`)**: Houses both
+   the primary conversation canvas and the collapsible right workspace in one
+   container whose **top, right, and bottom edges always stay `0px` flush** with
+   the native macOS window (`margin: 0`, constant `44px` titlebar height), while
+   its **left edge** carries `12px` rounded corners
+   (`border-radius: var(--radius-island) 0 0 var(--radius-island)`) and subtle
+   leftward elevation (`--shadow-island`) over the open sidebar — straightening
+   cleanly to `border-radius: 0; box-shadow: none` when collapsed without any
+   outer moat or top/right/bottom expansion jump.
 3. **`L2b` Auxiliary Workspace Tint (`--workspace-bg`)**: Non-expanded right
    workspace panes (`任务概览`, `文件`, `变更 Diff`, `终端`, `浏览器`, `SideChat`)
    use a subtle recessed mix (`78% canvas + 22% shell`) separated from the focal
@@ -126,7 +130,7 @@ import {
 ### Narrow-Window Stage Budget (`workspaceState.ts` & `@container` Queries)
 
 - **Stage Width Floor**: `CONVERSATION_MIN_WIDTH = 340px`,
-  `WORKSPACE_MIN_WIDTH = 280px`, `STAGE_ISLAND_INSET = 6px`,
+  `WORKSPACE_MIN_WIDTH = 280px`, `STAGE_ISLAND_INSET = 0px`,
   `SIDEBAR_HANDLE_WIDTH = 4px`, `WORKSPACE_HANDLE_WIDTH = 1px`. Right workspace
   width clamps dynamically to `stageWidth - 340 - 1` so opening the right pane on
   a `960 × 640` window never crushes the conversation column.
@@ -227,10 +231,11 @@ the subpixel:
 
 - **5-Step Type Scale**: `11px` (`--text-xs` micro metadata/badges) · `12px`
   (`--text-sm` labels/toolbars/code/descriptions) · `13px` (`--text-md` default UI,
-  lists, tool rows, composer editor) · `14px` (`--text-lg` / `--text-body` Markdown
-  prose, tables & user bubbles) · `18px` (`--text-heading` page titles; `15px`
-  `--text-subheading` for modal/pane headers; `20px` `--text-page-title` for welcome
-  hero).
+  lists, tool rows, composer editor) · `14px` (`--text-lg` UI primary actions &
+  user bubbles) / `14.5px` (`--text-body` Markdown prose & tables, `line-height: 1.7`) ·
+  `18px` (`--text-heading` page titles; `15px` `--text-subheading` for modal/pane
+  headers; `20px` `--text-page-title` for welcome hero; `18.5px / 16.5px / 15.5px / 14.5px`
+  for Markdown `h1`–`h4+` headings).
 - **Strict Two-Family Font Norm (`fonts.css` + `tokens.css` + `appearance.ts`)**:
   To prevent visual fragmentation across dense Chinese + English engineering screens,
   every surface in Continue obeys a strict **Two-Family Rule** (`--font-ui` unified
@@ -238,9 +243,10 @@ the subpixel:
   pairings on macOS and offline bundled SIL OFL variable `.woff2` fonts (`Inter Variable`,
   `JetBrains Mono Variable`, `Newsreader Variable` in `apps/desktop/src/fonts/`):
   1. **Unified Primary Sans-Serif (`--font-ui`, inherited by `--font-content` via default `contentFont: "inherit"`)**:
-     - Stack: `-apple-system, BlinkMacSystemFont, "SF Pro Text", "Inter Variable", "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei UI", sans-serif` (`--weight-ui: 500`, `--weight-content: 400`).
+     - Stack: `-apple-system, BlinkMacSystemFont, "SF Pro Text", "Inter Variable", "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei UI", sans-serif` (`--weight-ui: 500`, `--weight-content: 400`, `--weight-content-emphasis: 600`).
      - Covers **95% of the interface**: sidebar navigation, topbars, welcome screen,
-       assistant/SideChat Markdown headings & prose (`14px`, `line-height: 1.75–1.8`),
+       assistant/SideChat Markdown headings & prose (`14.5px`, `line-height: 1.7`,
+       with `strong` rendered at `600` in high-contrast `--color-text-strong`),
        GFM data tables, composer controls, `ModelPicker` (`gemini-4-carbon / 1M`,
        `跟随 Agent`), `AgentPicker` / `.agent-badge` (`Claude Code`), host labels
        (`Devbox`), status `<Badge>`s, turn elapsed summaries (`用时 53秒`), phase step
@@ -273,16 +279,24 @@ the subpixel:
        code blocks from degrading to `STHeiti`, and `font-variant-ligatures: none` on
        `code`/`pre`/diffs keeps `--flag` and `---` unambiguous.
   3. **Terminal ANSI SGR Sanitization (`ansi.tsx`)**: `FullToolOutput` and
-     `TurnErrorRow` parse SGR ANSI color/weight sequences into theme-aware `.ansi-*`
-     spans while stripping non-SGR CSI/OSC/control bytes (`0x1B`) so CLI tools never
-     leak missing-glyph tofu boxes.
-- **Markdown GFM Table Readability (`.markdown-table-wrap` + `MessageContent.tsx`)**:
-  - **Framed `10px` Scroll Container**: Wrap Markdown `<table>` inside
-    `.markdown-table-wrap` (`border-radius: var(--radius-card); border: 1px solid
+     `TurnErrorRow` parse SGR ANSI color/weight sequences into theme-synced `.ansi-*`
+     spans (`--color-ansi-0`..`--color-ansi-15`) while stripping non-SGR CSI/OSC/control
+     bytes (`0x1B`) so CLI tools never leak missing-glyph tofu boxes.
+- **Markdown GFM Table & Inline Code Readability (`.markdown-table-wrap` + `MessageContent.tsx`)**:
+  - **Semantic Inline Code vs. Interactive File Pills**: Static Markdown inline
+    `<code>` spans use restrained neutral graphite capsules (`--color-code-inline-bg`,
+    `--color-code-inline-fg`, `--color-code-inline-border` — `#202228` / `#E6EAF2`
+    in default dark and `#F2F4F7` / `#1F242D` in default light) so code-dense
+    technical replies stay calm without blue saturation, whereas interactive
+    workspace file pills (`.inline-ref-button`, `.inline-ref-link`) pair
+    `--color-brand-text` with a subtle `--color-brand-soft` tint for immediate
+    clickability recognition.
+  - **Framed `10px` Horizontal-Hairline Scroll Container**: Wrap Markdown `<table>`
+    inside `.markdown-table-wrap` (`border-radius: var(--radius-card); border: 1px solid
     var(--color-border); overflow-x: auto`) while preserving native `display: table;
-    width: 100%` layout, top-aligned cells (`vertical-align: top`), `1px` vertical
-    column hairlines (`th + th`, `td + td`), distinct `12px` `thead` fill, and subtle
-    even-row / hover tracking.
+    width: 100%` layout, top-aligned cells (`vertical-align: top`), clean horizontal
+    row hairlines without noisy vertical column grid lines, distinct `12px` `thead`
+    fill, and subtle even-row / hover tracking.
   - **Adaptive CJK Column Floors**: Compute content-aware `minWidth` floors per
     `<th>`/`<td>` (`6.5rem–14.5rem` for CJK/prose columns while leaving tiny `#` /
     status columns unconstrained) so CJK category columns never collapse into
@@ -348,45 +362,63 @@ To keep every page visually calm, dense, and cohesive:
 
 ---
 
-## 5. Perceptual OKLCH Palette, Optical Surfaces & Signals
+## 5. Perceptual OKLCH Palette, Official Preset Alignment & Signals
 
-- **OKLCH Derivation, Warm Obsidian / Warm Alabaster Base & Glacier Slate Blue Point Accent (`appearance.ts`)**:
+- **Neutral Carbon / Pure Daylight Base, Official 12-Theme Palettes & OKLCH Custom Engine (`appearance.ts` + `terminalTheme.ts`)**:
   - **12 Symmetric Built-in Presets (`Continue`, `Material`, `GitHub`, `One`, `Tokyo Night`, `Catppuccin`, `Nord`, `Rosé Pine`, `Ayu`, `Solarized`, `Everforest`, `Gruvbox`)**:
-    - Every preset name is paired 1:1 across Dark and Light modes:
-      - Dark: `Continue` (default Warm Obsidian `#161514` canvas / `#100F0E`
-        shell, `#F2F0EC` warm alabaster ink, `#7CA6F2` Glacier Slate Blue point
-        accent — cleanly decoupled from semantic warning amber `#E8B658`),
-        `Material` (`#1E272C`), `GitHub` (`#0D1117`), `One` (`#21252B`),
-        `Tokyo Night` (`#1A1B26`), `Catppuccin` (`#1E1E2E`), `Nord` (`#242933`),
-        `Rosé Pine` (`#191724`), `Ayu` (`#131721`), `Solarized` (`#002B36`),
-        `Everforest` (`#232A2E`), and `Gruvbox` (`#1D2021`) with damped
-        surface/border chroma so tinted dark themes stay crisp rather than muddy.
-      - Light: `Continue` (default Warm Alabaster `#F8F7F4` canvas / `#EFEEE9`
-        shell with elevated `#FFFFFF` cards & composer, `#181816` warm charcoal
-        ink, `#2B5CD9` deep slate-blue point accent), `Material` (`#F7F9FB`),
-        `GitHub` (`#F6F8FA`), `One` (`#FAFAFA`), `Tokyo Night` (`#F2F4F8`),
-        `Catppuccin` (`#EFF1F5`), `Nord` (`#ECEFF4`), `Rosé Pine` (`#FAF4ED`),
-        `Ayu` (`#FCFCFD`), `Solarized` (`#FDF6E3`), `Everforest` (`#FAF6E8`),
-        and `Gruvbox` (`#FBF1C7`).
-    - **Legacy Default Migration**: `readAppearance()` seamlessly upgrades
-      untouched legacy default color triples in `localStorage` to the current
-      `Continue` preset while preserving custom palettes, contrast, vibrancy, and
-      font preferences.
-  - **4-Step Editorial Luminosity Ladder**: Interpolates in OKLab/OKLCH while
-    preserving clear figure-ground contrast (`> 6.5:1` contrast drop between
-    primary and secondary ink) and WCAG AA `>= 4.5:1` legibility for all
-    primary, secondary, and muted UI text across all seven surface planes
-    (`canvas`, `sidebar`, `surface`, `card`, `elevated`, `input`, `composer`):
-    1. `--color-text`: High-polarity primary ink (`#F2F0EC` `16.2:1` dark /
-       `#181816` `16.8:1` light).
-    2. `--color-text-secondary`: Calm reading support (`>= 6.2:1` across all
-       surfaces; `#B5B5B5` `~9.7:1` dark / `#4E4E4E` `~8.3:1` light).
-    3. `--color-text-muted`: Quiet metadata, timestamps, step counts, and
-       placeholders (`>= 4.65:1` across all surfaces; `#878787` `~5.4:1` dark /
-       `#6E6E6E` `~5.1:1` light), meeting WCAG AA `>= 4.5:1` without crowding
-       headings or code.
-    4. `--color-text-faint`: Non-textual decorative chrome (`$` prompt sigils,
-       `/` separators, resting chevrons, diff line-number gutters; `>= 2.55:1`).
+    - Every preset name is paired 1:1 across Dark and Light modes and backed by a
+      complete official palette specification (multi-plane surfaces, border ramp,
+      monotonic subtext hierarchy, code syntax tokens, inline code capsules, semantic
+      status and diff colors, and 16-color xterm ANSI terminal palette), while keeping
+      the `version: 1` `ThemeConfig` JSON schema (`accent`, `background`, `foreground`)
+      100% backward compatible:
+      - Dark: `Continue` (default micro-cool Neutral Carbon `#121316` canvas / `#0D0E10`
+        sidebar, `#F3F4F6` crisp alabaster ink with `#FFFFFF` emphasis and `#C9CBD2`
+        high-legibility secondary ink, restrained `#202228` / `#E6EAF2` inline code
+        capsules, and `#6EA1F7` Glacier Ice Blue point accent),
+        `Material` (`#263238` / `#EEFFFF` / `#82AAFF`), `GitHub` (`#0D1117` /
+        `#E6EDF3` / `#2F81F7`), `One` (`#282C34` / `#ABB2BF` / `#528BFF`),
+        `Tokyo Night` (`#1A1B26` / `#C0CAF5` / `#7AA2F7`), `Catppuccin` (Mocha
+        `#1E1E2E` / `#CDD6F4` / `#CBA6F7`), `Nord` (`#2E3440` / `#ECEFF4` /
+        `#88C0D0`), `Rosé Pine` (`#191724` / `#E0DEF4` / `#EBBCBA`), `Ayu`
+        (`#0F1419` / `#BFBDB6` / `#E6B450`), `Solarized` (`#002B36` / `#93A1A1` /
+        `#268BD2`), `Everforest` (`#2D353B` / `#D3C6AA` / `#A7C080`), and
+        `Gruvbox` (`#282828` / `#EBDBB2` / `#FABD2F`).
+      - Light: `Continue` (default Pure Daylight `#FFFFFF` canvas / `#F5F6F8`
+        sidebar with recessed `#F3F5F8` control wells, `#15171A` deep carbon ink
+        with `#090A0C` emphasis and `#3D4148` secondary ink, restrained `#F2F4F7` /
+        `#1F242D` inline code capsules, and `#2563EB` royal blue point accent),
+        `Material` (Lighter `#FAFAFA` / `#546E7A` / `#2962FF`),
+        `GitHub` (`#FFFFFF` / `#1F2328` / `#0969DA`), `One` (`#FAFAFA` / `#383A42` /
+        `#526FFF`), `Tokyo Night` (Day `#E1E2E7` / `#343B58` / `#2E7DE9`),
+        `Catppuccin` (Latte `#EFF1F5` / `#4C4F69` / `#8839EF`), `Nord` (`#ECEFF4` /
+        `#2E3440` / `#5E81AC`), `Rosé Pine` (Dawn `#FAF4ED` / `#575279` / `#D7827E`),
+        `Ayu` (`#FCFCFC` / `#5C6166` / `#FF9940`), `Solarized` (`#FDF6E3` /
+        `#586E75` / `#268BD2`), `Everforest` (`#FDF6E3` / `#5C6A72` / `#8DA101`),
+        and `Gruvbox` (`#FBF1C7` / `#3C3836` / `#B57614`).
+    - **Legacy Default & Preset Migration**: `readAppearance()` (`migrated-v3`)
+      performs source-versioned migration (`v0` -> `v1` -> `v2` -> `v3`), upgrading
+      untouched legacy `Continue`/`Latte` defaults and earlier drifted third-party
+      preset triples in `localStorage` to their aligned official palettes while
+      preserving user-customized palettes, imported historical JSON files, explicit
+      `400` UI font weights saved on `main`, contrast, translucency, and font
+      preferences.
+  - **5-Step High-Clarity Luminosity Ladder**: Preserves crisp figure-ground
+    readability across all seven surface planes (`canvas`, `sidebar`, `surface`,
+    `card`, `elevated`, `input`, `composer`) without dimming navigation or tool
+    streams into murky mid-gray:
+    1. `--color-text-strong`: Maximum-anchor emphasis ink for Markdown headings,
+       `**strong**` spans (`600`), and active rows (`#FFFFFF` dark / `#090A0C` light).
+    2. `--color-text`: High-polarity primary prose ink (`#F3F4F6` `16.8:1` dark /
+       `#15171A` `18.0:1` light).
+    3. `--color-text-secondary`: Clear reading support for sidebar lists, tool
+       wells, blockquotes, and diff context (`#C9CBD2` `11.3:1` dark / `#3D4148`
+       `10.3:1` light).
+    4. `--color-text-muted`: Quiet metadata, timestamps, step counts, and
+       placeholders (`>= 4.52:1` across all surfaces; `#9397A1` `~6.3:1` dark /
+       `#646A75` `~5.5:1` light), meeting WCAG AA `>= 4.5:1`.
+    5. `--color-text-faint`: Non-textual decorative chrome (`$` prompt sigils,
+       `/` separators, resting chevrons, diff line-number gutters; `>= 2.52:1`).
   - **Surgical Point Anchors & Soft Composer Focus Halo**: `--color-primary` is
     reserved for high-signal semantic anchors — Markdown hyperlinks, Composer
     `:focus-within` soft halo (`--shadow-composer-focus`: `1px` `32%–34%`
@@ -450,15 +482,13 @@ To keep every page visually calm, dense, and cohesive:
         when transitioning to `completed`.
       - Collapsing the sidebar into Focus Mode reveals a serene static top-edge
         ambient wash (`.conversation-focus-ambient`) on active conversations.
-  - **Light-Mode 3-Tier Paper Elevation & Ink Polarity**: In light themes, the
-    shell/sidebar recedes softly below the daylight canvas (`#EFEEE9` vs
-    `#F8F7F4` in default Warm Alabaster), while `Card`, `CardList`, `Composer`,
-    and form controls (`--color-control-bg`) lift cleanly to crisp `#FFFFFF`
-    separated by `1px` `--color-border-subtle` / `--color-border` hairlines and
-    soft diffusion shadows, paired with solid `#181816` primary commit CTAs
-    (`--color-action`). This off-white canvas also provides optical headroom so
-    all six built-in light-mode welcome effects remain clearly legible without
-    glare.
+  - **Light-Mode 3-Tier Paper & Recessed Control Elevation**: In light themes
+    with pure or near-white canvases (`#FFFFFF` in `Continue` and `GitHub`,
+    `#FAFAFA` in `One` and `Material`), the shell/sidebar (`#F6F7F9` in `Continue`)
+    and form control slots (`--color-control-bg`: `#F4F6F9`) recede cleanly below
+    `#FFFFFF` cards, dialogs, and popovers, separated by `1px` `--color-border`
+    hairlines and soft diffusion shadows so inputs inside `#FFFFFF` cards never
+    flatten into white-on-white.
   - **Placeholder Contrast Invariant**: `--color-placeholder` equals the contrast-
     verified `--color-text-muted` token directly (`opacity: 1`), never diluted
     with background `color-mix`, so empty composer and search prompts remain

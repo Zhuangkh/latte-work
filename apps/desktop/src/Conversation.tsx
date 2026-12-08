@@ -1491,6 +1491,7 @@ export function Conversation({
         {pendingQuestions.length > 0 && (
           <section
             className="approval-dock question-dock"
+            data-multi={pendingQuestions.length > 1 ? "true" : undefined}
             aria-label="待回答问题"
           >
             {pendingQuestions.map((question) => (
@@ -1512,7 +1513,11 @@ export function Conversation({
           </section>
         )}
         {pendingApprovals.length > 0 && (
-          <section className="approval-dock" aria-label="待审批操作">
+          <section
+            className="approval-dock"
+            data-multi={pendingApprovals.length > 1 ? "true" : undefined}
+            aria-label="待审批操作"
+          >
             {pendingApprovals.length > 1 && (
               <p className="approval-dock-count">
                 {pendingApprovals.length} 项操作等待确认

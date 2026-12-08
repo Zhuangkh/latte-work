@@ -22,8 +22,8 @@
   min-height: 0;
   display: flex;
   position: relative;
-  margin: var(--island-inset) var(--island-inset) var(--island-inset) 0;
-  border-radius: var(--radius-island);
+  margin: 0;
+  border-radius: var(--radius-island) 0 0 var(--radius-island);
   background: var(--color-canvas);
   box-shadow: var(--shadow-island);
   overflow: clip;
@@ -31,15 +31,20 @@
 }
 
 .app.sidebar-collapsed .ui-stage-island,
-.workbench.sidebar-collapsed .ui-stage-island,
+.workbench.sidebar-collapsed .ui-stage-island {
+  border-radius: 0;
+  box-shadow: none;
+}
+
 .ui-stage-island[data-full-inset="true"] {
-  margin-left: var(--island-inset);
+  margin: var(--island-inset);
+  border-radius: var(--radius-island);
 }
 
 .ui-topbar {
   height: var(--topbar-height);
   flex-shrink: 0;
-  padding: 0 var(--space-3);
+  padding: var(--island-inset) var(--space-3) 0;
   display: flex;
   align-items: center;
   justify-content: space-between;

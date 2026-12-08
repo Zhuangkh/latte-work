@@ -14,7 +14,6 @@ import {
   Settings2,
   Pin,
   Archive,
-  PanelLeft,
   SquarePen,
   MoreHorizontal,
   PinOff,
@@ -22,6 +21,7 @@ import {
 } from "lucide-react";
 import { IconButton, StatusSignal } from "./ui";
 import { BrandLogo } from "./BrandLogo";
+import { SidebarToggle } from "./SidebarToggle";
 import { WorkingStatus } from "./WorkingStatus";
 import { SessionHoverCard, ProjectHoverCard } from "./SidebarHoverCard";
 import { SessionTitle } from "./SessionTitle";
@@ -51,7 +51,6 @@ import { statusNames } from "./Conversation";
 import type { Session } from "./protocol";
 import type { SubagentsState } from "./useSubagents";
 import type { Workbench } from "./useWorkbench";
-import type { SidebarPreview } from "./useSidebarPreview";
 const PROJECT_SESSION_LIMIT = 5;
 const PROJECT_EXPANSION_KEY = "latte-work.project-expansion.v1";
 
@@ -76,18 +75,14 @@ export function Sidebar({
   state,
   subagents,
   historyPending = state.historyLoading,
-  preview,
-  onInteractionChange,
   statusCenter,
 }: {
   state: Workbench;
   subagents?: SubagentsState;
   historyPending?: boolean;
-  preview?: SidebarPreview;
-  onInteractionChange?: (active: boolean) => void;
   statusCenter?: React.ReactNode;
 }) {
-  const visible = state.sidebarOpen || !!preview?.visible;
+  const visible = state.sidebarOpen;
   const loadingScope = JSON.stringify([
     state.hostId,
     state.sessionId,
@@ -206,12 +201,6 @@ export function Sidebar({
     rowKey: "pinnedKey",
     label: (session) => session.title,
   });
-  const interactionActive =
-    !!sessionContext || !!context || !!reorder.drag || !!pinReorder.drag;
-  useEffect(() => {
-    onInteractionChange?.(interactionActive);
-    return () => onInteractionChange?.(false);
-  }, [interactionActive, onInteractionChange]);
   useEffect(() => {
     if (reorder.drag || pinReorder.drag) {
       setSessionContext(null);
@@ -753,26 +742,13 @@ export function Sidebar({
   return (
     <aside
       id="project-sidebar"
-      className={`sidebar${preview?.visible ? " sidebar-preview" : ""}`}
+      className="sidebar"
       hidden={!visible}
-      ref={preview?.panel}
-      {...preview?.panelProps}
       data-tauri-drag-region="deep"
     >
       <div className="window-drag" data-tauri-drag-region>
         {statusCenter}
-        <IconButton
-          size="sm"
-          className="panel-toggle"
-          data-sidebar-toggle
-          title={preview?.visible ? "固定侧栏" : "收起侧栏"}
-          label={preview?.visible ? "固定侧栏" : "收起侧栏"}
-          aria-expanded={true}
-          aria-controls="project-sidebar"
-          onClick={preview?.visible ? preview.pin : state.toggleSidebar}
-        >
-          <PanelLeft size={15.5} />
-        </IconButton>
+        <SidebarToggle open toggle={state.toggleSidebar} />
       </div>
       <div className="brand">
         <BrandLogo

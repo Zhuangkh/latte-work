@@ -12,7 +12,6 @@ import {
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import App from "./App";
 import type { Workbench } from "./useWorkbench";
-import type { SidebarPreview } from "./useSidebarPreview";
 const mocks = vi.hoisted(() => ({
   state: {} as Workbench,
   drafts: undefined as DraftStore | undefined,
@@ -27,19 +26,8 @@ vi.mock("./useSubagents", () => ({
   useSubagents: () => ({ tasks: [], loading: false, error: "" }),
 }));
 vi.mock("./Sidebar", () => ({
-  Sidebar: ({
-    statusCenter,
-    preview,
-  }: {
-    statusCenter: ReactNode;
-    preview: SidebarPreview;
-  }) => (
-    <aside
-      id="project-sidebar"
-      hidden={!mocks.state.sidebarOpen && !preview.visible}
-      ref={preview.panel}
-      {...preview.panelProps}
-    >
+  Sidebar: ({ statusCenter }: { statusCenter: ReactNode }) => (
+    <aside id="project-sidebar" hidden={!mocks.state.sidebarOpen}>
       <div className="window-drag">{statusCenter}</div>
       <button>侧栏项目</button>
     </aside>
@@ -249,40 +237,18 @@ it("keeps one status entry accessible with the sidebar collapsed and when the wo
     screen.getByRole("button", { name: "状态提示（1）" }).closest("aside")?.id,
   ).toBe("project-sidebar");
 });
-it("keeps a hovered sidebar visible while interacting with its status popover", () => {
+it("does not reveal the collapsed sidebar on hover and toggles only on explicit click", () => {
   vi.useFakeTimers();
   mocks.state = { ...mocks.state, sidebarOpen: false };
   render(<App />);
   const trigger = screen.getByRole("button", { name: "展开侧栏" });
   fireEvent.pointerEnter(trigger, { pointerType: "mouse" });
-  act(() => vi.advanceTimersByTime(200));
+  act(() => vi.advanceTimersByTime(500));
   const sidebar = document.getElementById("project-sidebar")!;
-  expect(sidebar.hidden).toBe(false);
-  expect(
-    document.querySelector(".topbar-controls .titlebar-control-slot"),
-  ).toBeTruthy();
-  fireEvent.click(
-    within(sidebar).getByRole("button", { name: "状态提示（1）" }),
-  );
-  const panel = screen.getByRole("dialog", { name: "状态提示" });
-  fireEvent.pointerLeave(trigger);
-  fireEvent.pointerLeave(sidebar);
-  fireEvent.pointerDown(within(panel).getByText("Devbox 暂时无法连接"));
-  act(() => vi.advanceTimersByTime(200));
-  expect(sidebar.hidden).toBe(false);
-  expect(screen.getByRole("dialog", { name: "状态提示" })).toBe(panel);
-  fireEvent.keyDown(window, { key: "Escape" });
-  expect(screen.queryByRole("dialog")).toBeNull();
-  expect(document.activeElement).toBe(
-    within(sidebar).getByRole("button", { name: "状态提示（1）" }),
-  );
-  act(() => screen.getByRole("button", { name: "新对话" }).focus());
-  act(() => vi.advanceTimersByTime(200));
   expect(sidebar.hidden).toBe(true);
-  expect(screen.getAllByRole("button", { name: "状态提示（1）" })).toHaveLength(
-    1,
-  );
-  expect(mocks.state.refreshHost).not.toHaveBeenCalled();
+  expect(mocks.state.toggleSidebar).not.toHaveBeenCalled();
+  fireEvent.click(trigger);
+  expect(mocks.state.toggleSidebar).toHaveBeenCalledOnce();
 });
 it("clears a background host failure after recovery and only reconnects on an explicit click", async () => {
   const view = render(<App />);

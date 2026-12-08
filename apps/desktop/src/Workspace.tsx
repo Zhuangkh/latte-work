@@ -71,7 +71,6 @@ import { useStatusIssues } from "./statusNotices";
 import { SideChatHistoryButton } from "./SideChatHistory";
 import { SideChatRenameDialog } from "./SideChatRenameDialog";
 import { publishSideChatSession } from "./sideChatSessionSync";
-import type { SidebarPreview } from "./useSidebarPreview";
 import { CardList, IconButton, MenuRow, NavRow, Popover } from "./ui";
 
 export function terminalDirectoryBadge(
@@ -254,7 +253,6 @@ export function Workspace({
   conversationTitle = "对话",
   sidebarOpen = true,
   toggleSidebar,
-  sidebarPreview,
   hostId,
   hostName,
   project,
@@ -278,7 +276,6 @@ export function Workspace({
   conversationTitle?: string;
   sidebarOpen?: boolean;
   toggleSidebar?: () => void;
-  sidebarPreview?: SidebarPreview;
   hostId: string;
   hostName: string;
   project?: Project;
@@ -355,7 +352,6 @@ export function Workspace({
             conversationTitle={selected ? conversationTitle : ""}
             sidebarOpen={sidebarOpen}
             toggleSidebar={selected ? toggleSidebar : undefined}
-            sidebarPreview={selected ? sidebarPreview : undefined}
             hostId={selected ? hostId : page.hostId}
             hostName={selected ? hostName : page.hostName}
             project={selected ? project : page.project}
@@ -390,7 +386,6 @@ const WorkspacePage = memo(function WorkspacePage({
   conversationTitle,
   sidebarOpen,
   toggleSidebar,
-  sidebarPreview,
   hostId,
   hostName,
   project,
@@ -420,7 +415,6 @@ const WorkspacePage = memo(function WorkspacePage({
   conversationTitle: string;
   sidebarOpen: boolean;
   toggleSidebar?: () => void;
-  sidebarPreview?: SidebarPreview;
   project?: Project;
   selected: boolean;
   retainRichPanes: boolean;
@@ -1132,7 +1126,7 @@ const WorkspacePage = memo(function WorkspacePage({
         {expanded && statusCenter}
         {expanded && !sidebarOpen && toggleSidebar && (
           <>
-            <SidebarToggle toggle={toggleSidebar} preview={sidebarPreview} />
+            <SidebarToggle toggle={toggleSidebar} />
             <span className="titlebar-divider" aria-hidden="true" />
           </>
         )}
