@@ -45,7 +45,7 @@ import {
   MoreHorizontal,
   Pencil,
 } from "lucide-react";
-import type { Event, Project, TerminalInfo } from "./protocol";
+import type { Event, PathSyntax, Project, TerminalInfo } from "./protocol";
 import { request, message } from "./api";
 import { WorkspaceFiles } from "./WorkspaceFiles";
 import { SubagentsPanel } from "./SubagentsPanel";
@@ -256,6 +256,7 @@ export function Workspace({
   toggleSidebar,
   hostId,
   hostName,
+  hostPathSyntax,
   supportsTerminal = () => true,
   project,
   visible,
@@ -280,6 +281,7 @@ export function Workspace({
   toggleSidebar?: () => void;
   hostId: string;
   hostName: string;
+  hostPathSyntax?: (hostId: string) => PathSyntax | undefined;
   supportsTerminal?: (hostId: string) => boolean;
   project?: Project;
   visible: boolean;
@@ -357,6 +359,7 @@ export function Workspace({
             toggleSidebar={selected ? toggleSidebar : undefined}
             hostId={selected ? hostId : page.hostId}
             hostName={selected ? hostName : page.hostName}
+            hostPathSyntax={hostPathSyntax}
             supportsTerminal={supportsTerminal}
             project={selected ? project : page.project}
             selected={selected}
@@ -392,6 +395,7 @@ const WorkspacePage = memo(function WorkspacePage({
   toggleSidebar,
   hostId,
   hostName,
+  hostPathSyntax,
   supportsTerminal = () => true,
   project,
   selected,
@@ -404,6 +408,7 @@ const WorkspacePage = memo(function WorkspacePage({
 }: {
   hostId: string;
   hostName: string;
+  hostPathSyntax?: (hostId: string) => PathSyntax | undefined;
   supportsTerminal?: (hostId: string) => boolean;
   workspaceId: string;
   subagents?: SubagentsState;
@@ -819,6 +824,8 @@ const WorkspacePage = memo(function WorkspacePage({
   const activeTerminalHostId = activeTerminalTab
     ? (activeTerminalTab.hostId ?? hostId)
     : hostId;
+  const activeTerminalPathSyntax =
+    hostPathSyntax?.(activeTerminalHostId) ?? "posix";
   const activeTerminalHostName = activeTerminalTab
     ? (activeTerminalTab.hostName ?? hostName)
     : hostName;
@@ -949,7 +956,7 @@ const WorkspacePage = memo(function WorkspacePage({
     targetPath: string,
     options?: { forceRoot?: boolean },
   ) {
-    if (busy) return;
+    if (busy || !normalizeTerminalPath(targetPath)) return;
     const ownerHost = tab.hostId ?? hostId;
     const ownerHostName = tab.hostName ?? hostName;
     const tabSessionId = tab.sessionId ?? sessionId;
@@ -986,7 +993,7 @@ const WorkspacePage = memo(function WorkspacePage({
     }
     const outcome = await writeIdleTerminalCommand(
       tab,
-      shellCdCommand(targetPath),
+      shellCdCommand(targetPath, activeTerminalPathSyntax),
     );
     if (outcome === "busy") {
       await spawnTerminalTab(ownerHost, ownerHostName, targetProject, {
@@ -1017,6 +1024,10 @@ const WorkspacePage = memo(function WorkspacePage({
     const ownerHostName = tab.hostName ?? hostName;
     const tabSessionId = tab.sessionId ?? sessionId;
     const prevPath = previousCwds.current.get(tab.id);
+    if (activeTerminalPathSyntax === "windows") {
+      if (prevPath) await selectTerminalDirectory(tab, targetProject, prevPath);
+      return;
+    }
     setDirMenuOpen(false);
     if (tab.terminal.foreground_busy === true) {
       if (prevPath) {
@@ -1304,7 +1315,7 @@ const WorkspacePage = memo(function WorkspacePage({
         >
           <PanelRight size={15.5} />
         </IconButton>
-        {expanded && selected && <WindowControls />}
+        {active && <WindowControls />}
       </header>
       {menu && trigger.current && (
         <AddMenu
@@ -1533,7 +1544,8 @@ const WorkspacePage = memo(function WorkspacePage({
               </div>
             </>
           )}
-          {(activeTerminalTab.terminal.foreground_busy === false ||
+          {((activeTerminalPathSyntax === "posix" &&
+            activeTerminalTab.terminal.foreground_busy === false) ||
             !!menuPrevCwd) && (
             <>
               <div className="terminal-dir-divider" aria-hidden="true" />
@@ -1555,7 +1567,9 @@ const WorkspacePage = memo(function WorkspacePage({
                     aria-hidden="true"
                   />
                   <span>返回上一目录</span>
-                  <code className="terminal-dir-code">cd -</code>
+                  {activeTerminalPathSyntax === "posix" && (
+                    <code className="terminal-dir-code">cd -</code>
+                  )}
                 </span>
                 {menuPrevCwd && (
                   <span className="terminal-dir-back-target">

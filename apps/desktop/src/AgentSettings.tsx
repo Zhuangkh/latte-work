@@ -10,6 +10,7 @@ import {
   message,
 } from "./api";
 import { protocols } from "./ProviderSettings";
+import { isWindowsDesktop } from "./platform";
 import { formatEnvironment, parseEnvironment } from "./agentEnvironment";
 import { SettingsPane } from "./SettingsPane";
 import type { AgentEnvironment, AgentInfo, Response } from "./protocol";
@@ -68,6 +69,10 @@ export function AgentSettings({
   const [environmentSupported, setEnvironmentSupported] = useState(false);
   const generation = useRef(0);
   const host = state.hosts.find((h) => h.id === hostId) ?? localHost;
+  const windowsEnvironment =
+    state.hostPathSyntax?.(host.id) === "windows" ||
+    host.platform === "windows" ||
+    (host.id === "local" && isWindowsDesktop());
   const environmentDrafts = draftsByHost[host.id] ?? {};
   const hostChoices = choicesByHost[host.id] ?? {};
 
@@ -235,8 +240,8 @@ export function AgentSettings({
         const saved = await saveAgentEnvironment(
           host.id,
           agent.id,
-          parseEnvironment(environmentText, host.platform === "windows"),
-          host.platform,
+          parseEnvironment(environmentText, windowsEnvironment),
+          windowsEnvironment ? "windows" : host.platform,
         );
         if (current === generation.current) {
           const formatted = formatEnvironment(saved);
@@ -302,7 +307,7 @@ export function AgentSettings({
       formatEnvironment(environments[editingAgent.id] || {});
     let environmentError = "";
     try {
-      parseEnvironment(environmentText, host.platform === "windows");
+      parseEnvironment(environmentText, windowsEnvironment);
     } catch (e) {
       environmentError = message(e);
     }

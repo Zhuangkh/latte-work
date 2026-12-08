@@ -156,7 +156,19 @@ button svg {
   display: flex;
   align-items: stretch;
   align-self: stretch;
-  margin-right: calc(-1 * var(--space-2));
+  flex: none;
+}
+.topbar:has(.window-controls),
+.workspace-page > header:has(.window-controls) {
+  padding-right: 0;
+}
+.topbar-actions,
+.topbar .ui-topbar-side:has(> .window-controls) {
+  align-self: stretch;
+}
+.topbar .window-controls,
+.workspace-page > header > .window-controls {
+  margin-top: calc(-1 * var(--island-inset));
 }
 .window-control {
   width: 46px;

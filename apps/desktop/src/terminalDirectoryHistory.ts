@@ -1,3 +1,5 @@
+import type { PathSyntax } from "./protocol";
+
 export const MAX_TERMINAL_RECENT_DIRS = 12;
 const MAX_STORED_RAW_DIRS = 16;
 const MAX_TERMINAL_DIR_SCOPES = 64;
@@ -43,9 +45,9 @@ export function trimTrailingSlash(path: string): string {
 }
 
 export function normalizeTerminalPath(path: string | undefined): string | null {
-  if (!path) return null;
+  if (!path || /[\x00-\x1f\x7f]/.test(path)) return null;
   const trimmed = stripWindowsVerbatim(path.trim());
-  if (trimmed.length > 4096 || trimmed.includes("\0")) {
+  if (trimmed.length > 4096) {
     return null;
   }
   if (isWindowsTerminalPath(trimmed)) {
@@ -93,11 +95,14 @@ export function formatTerminalDirectorySubtitle(
 /**
  * Clear any half-typed prompt characters via Ctrl+E + Ctrl+U and switch into
  * `targetPath` using POSIX single-quote escaping (or PowerShell quoting on
- * Windows paths).
+ * Windows hosts).
  */
-export function shellCdCommand(targetPath: string): string {
+export function shellCdCommand(
+  targetPath: string,
+  pathSyntax: PathSyntax,
+): string {
   const clean = trimTrailingSlash(targetPath);
-  if (isWindowsTerminalPath(clean)) {
+  if (pathSyntax === "windows") {
     const escaped = clean.replace(/'/g, "''");
     return `Set-Location -LiteralPath '${escaped}'\r`;
   }

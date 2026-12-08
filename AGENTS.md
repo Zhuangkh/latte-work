@@ -30,8 +30,8 @@ DEVELOPMENT.md before changing build or runtime contracts.
 - `make server`: run server in the foreground; `make types`: regenerate TS types.
 - `make clean`: clean this checkout's Rust artifacts only; never remove shared caches.
 - `make cache-info`: print target directory and optional sccache status.
-- Direct cargo/npm commands used by these targets and their focused test variants
-  are supported for diagnosis. `cargo generate-lockfile` bootstraps dependencies.
+- Direct cargo/npm commands used by these targets, `python3 scripts/run-e2e-shard.py`,
+  and their focused test variants are supported for diagnosis. `cargo generate-lockfile` bootstraps dependencies.
 - Windows desktop: `scripts/desktop.ps1 check|test|build|dev|package` prepares the locked
   sidecar Tauri requires, then runs the selected step. Windows peer authentication
   uses the same user SID without an elevation filter; retain OS access checks.
@@ -40,8 +40,9 @@ DEVELOPMENT.md before changing build or runtime contracts.
   `scripts/verify-windows-package.ps1` inspects embedded binaries without installing.
 
 ## Quality and safety
-- For UI work, read docs/design-system.md and reuse apps/desktop/src/tokens.css.
-  Keep shared control styles consistent; validate native focus and disabled states.
+- For UI work, read DESIGN.md first (and docs/design-system.md for workflow invariants),
+  compose shared primitives from apps/desktop/src/ui/, and reuse apps/desktop/src/tokens.css.
+  Keep shared control styles consistent; validate :focus-visible rings and disabled states.
 - Deny warnings in Clippy. All crates forbid unsafe Rust except two reviewed
   boundaries: `latte-work-windows-security/src/win32.rs` (control-channel security,
   owned Jobs, ConPTY and NTFS project restoration) and

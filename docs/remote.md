@@ -41,7 +41,7 @@ ssh devbox
 ssh devbox /absolute/path/to/latte-continue-server --help
 ```
 
-In Latte Work, open **设置 → SSH 连接 → 添加**. Enter a display name, SSH host,
+In Continue, open **设置 → SSH 连接 → 添加**. Enter a display name, SSH host,
 and optional port. Select the remote OS (old records default to Linux / macOS).
 For Unix, leave the Server path empty to find an executable at
 `~/.local/bin/latte-continue-server` or on the remote noninteractive SSH `PATH`;

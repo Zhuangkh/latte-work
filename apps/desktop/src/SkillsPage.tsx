@@ -1,6 +1,7 @@
 import { useEffect, useRef, type ReactNode } from "react";
 import { ArrowLeft } from "lucide-react";
 import type { Workbench } from "./useWorkbench";
+import { WindowControls } from "./WindowControls";
 import { SkillsSettings } from "./SkillsSettings";
 import { IconButton, Topbar } from "./ui";
 
@@ -41,6 +42,7 @@ export function SkillsPage({
     >
       <Topbar
         className="topbar"
+        trailing={active && <WindowControls />}
         leading={
           <div className="topbar-project">
             {controls}

@@ -404,7 +404,9 @@ export default function App() {
                       </IconButton>
                     </>
                   )}
-                  {!merged && <WindowControls />}
+                  {!panel && !skillsOpen && workbench.modal !== "settings" && (
+                    <WindowControls />
+                  )}
                 </div>
               </Topbar>
               <Conversation
@@ -549,6 +551,7 @@ export default function App() {
               onPointerDown={(e) => resize(e, "right")}
             />
             <Workspace
+              hostPathSyntax={workbench.hostPathSyntax}
               supportsTerminal={workbench.hostSupportsTerminal}
               sessionId={session?.id}
               parentEvents={events}

@@ -53,8 +53,31 @@ describe("terminalDirectoryHistory", () => {
     ]);
   });
 
+  it.each(["\x00", "\x03", "\r", "\n", "\x7f"])(
+    "rejects control characters before trimming or recording paths (%j)",
+    (control) => {
+      for (const path of [
+        control + "/dir",
+        "/wo" + control + "rk",
+        "C:\\dir" + control,
+      ]) {
+        expect(normalizeTerminalPath(path)).toBeNull();
+        expect(recordTerminalDirectory("local", "project", path)).toBe(false);
+      }
+    },
+  );
+
+  it("uses the host syntax even when a path resembles the other platform", () => {
+    expect(shellCdCommand("C:\\work", "posix")).toBe(
+      "\x05\x15cd -- 'C:\\work'\r",
+    );
+    expect(shellCdCommand("/work", "windows")).toBe(
+      "Set-Location -LiteralPath '/work'\r",
+    );
+  });
+
   it("escapes POSIX single quotes and clears half-typed prompt input before cd", () => {
-    expect(shellCdCommand("/work/dir with 'quotes' and spaces/")).toBe(
+    expect(shellCdCommand("/work/dir with 'quotes' and spaces/", "posix")).toBe(
       "\x05\x15cd -- '/work/dir with '\\''quotes'\\'' and spaces'\r",
     );
     expect(shellCdPreviousCommand()).toBe("\x05\x15cd -\r");
@@ -80,7 +103,7 @@ describe("terminalDirectoryHistory", () => {
     expect(readTerminalRecentDirectories("local", "win-proj", [root])).toEqual([
       "C:\\Users\\dev\\project\\packages\\app",
     ]);
-    expect(shellCdCommand("C:\\Work\\dir 'a'\\")).toBe(
+    expect(shellCdCommand("C:\\Work\\dir 'a'\\", "windows")).toBe(
       "Set-Location -LiteralPath 'C:\\Work\\dir ''a'''\r",
     );
   });

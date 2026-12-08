@@ -219,6 +219,47 @@ it("keeps Cursor ENV host-isolated and disables unsupported App Provider binding
   ).toBe(false);
 });
 
+it.each([
+  { id: "local", desktop: "Win32", syntax: undefined },
+  { id: "env-devbox", desktop: "MacIntel", syntax: "windows" as const },
+])(
+  "validates Windows environment edits inline on $id",
+  async ({ id, desktop, syntax }) => {
+    setup();
+    const platform = vi
+      .spyOn(navigator, "platform", "get")
+      .mockReturnValue(desktop);
+    try {
+      const target = { ...host, id };
+      const hostState = {
+        ...state,
+        host: target,
+        hosts: [target],
+        hostPathSyntax: () => syntax,
+      };
+      render(<AgentSettings state={hostState} active onBusy={() => {}} />);
+      fireEvent.click(
+        await screen.findByRole("button", { name: "编辑 Claude Code" }),
+      );
+      const field = screen.getByLabelText("Claude Code 环境变量");
+      for (const [value, error] of [
+        ["userprofile=value", "不能覆盖"],
+        ["home=value", "不能覆盖"],
+        ["Proxy=a\nPROXY=b", "变量名重复"],
+      ]) {
+        fireEvent.change(field, { target: { value } });
+        expect(screen.getByRole("alert").textContent).toContain(error);
+        expect(saveButton().disabled).toBe(true);
+      }
+      fireEvent.change(field, { target: { value: "Proxy=a" } });
+      expect(screen.queryByRole("alert")).toBeNull();
+      expect(saveButton().disabled).toBe(false);
+    } finally {
+      platform.mockRestore();
+    }
+  },
+);
+
 it("rejects invalid ENV, retains edits after a save failure, and discards draft on Cancel", async () => {
   setup();
   render(<AgentSettings state={state} active onBusy={() => {}} />);

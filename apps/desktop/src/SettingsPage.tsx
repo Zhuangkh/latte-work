@@ -308,7 +308,7 @@ export function SettingsPage({
         }}
       >
         <div className="settings-window-drag" data-tauri-drag-region>
-          <WindowControls />
+          {active && <WindowControls />}
         </div>
         <aside className="settings-navigation">
           <div className="settings-nav-header">

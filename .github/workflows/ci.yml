@@ -229,7 +229,8 @@ jobs:
         shell: pwsh
         env:
           SERVER_ARTIFACT_DIRECTORY: ${{ steps.windows-server.outputs.artifact-directory }}
-        run: ./scripts/test-windows-server-artifact.ps1 -ArtifactDirectory $env:SERVER_ARTIFACT_DIRECTORY
+          SERVER_ARCHIVE_PATH: ${{ steps.windows-server.outputs.archive-path }}
+        run: ./scripts/test-windows-server-artifact.ps1 -ArtifactDirectory $env:SERVER_ARTIFACT_DIRECTORY -ArchivePath $env:SERVER_ARCHIVE_PATH
       - if: runner.os != 'Windows'
         uses: actions/upload-artifact@v4
         with:
@@ -240,8 +241,8 @@ jobs:
       - if: runner.os == 'Windows'
         uses: actions/upload-artifact@v4
         with:
-          name: latte-work-server-${{ matrix.label }}-${{ runner.arch }}
-          path: ${{ steps.windows-server.outputs.artifact-directory }}
+          name: latte-continue-server-${{ matrix.label }}-${{ runner.arch }}
+          path: ${{ steps.windows-server.outputs.archive-path }}
           if-no-files-found: error
 
   desktop-native:
@@ -291,6 +292,11 @@ jobs:
           node-version: '24'
           cache: npm
       - run: npm ci
+      - name: Test OpenCode plugin on Windows
+        run: node scripts/test-opencode-plugin.mjs
+      - name: Test Windows package validation
+        shell: pwsh
+        run: ./scripts/test-windows-package.ps1
       - name: Record native build environment
         shell: pwsh
         run: |

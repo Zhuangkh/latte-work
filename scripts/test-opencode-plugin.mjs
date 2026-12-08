@@ -15,11 +15,14 @@ const end = {
   type: "session.execution.interrupted",
   data: { sessionID: "root" },
 };
-async function probe(version, sequence, lookup, expected, interrupt = false) {
-  const directory = await mkdtemp(join(tmpdir(), "lw-plugin-"));
-  const endpoint = process.platform === "win32"
+function eventEndpoint(directory) {
+  return process.platform === "win32"
     ? `\\\\.\\pipe\\latte-opencode-plugin-${randomUUID()}`
     : join(directory, "events");
+}
+async function probe(version, sequence, lookup, expected, interrupt = false) {
+  const directory = await mkdtemp(join(tmpdir(), "lw-plugin-"));
+  const endpoint = eventEndpoint(directory);
   const messages = [];
   let socket,
     cleanup,
@@ -286,6 +289,7 @@ for (const version of ["2.0.0", "2.3.0"]) {
 
 await test("2.0.0: legacy command routing allows skills with references via ACP and rejects native commands with references", async () => {
   const directory = await mkdtemp(join(tmpdir(), "lw-plugin-cmd-"));
+  const endpoint = eventEndpoint(directory);
   const replies = [];
   const executed = [];
   let socket, cleanup;
@@ -339,13 +343,11 @@ await test("2.0.0: legacy command routing allows skills with references via ACP 
       }
     });
   });
-  await new Promise((resolve) =>
-    server.listen(join(directory, "events"), resolve),
-  );
+  await new Promise((resolve) => server.listen(endpoint, resolve));
   try {
     cleanup = await plugin.setup({
       app: { version: "2.0.0" },
-      options: { socket: join(directory, "events") },
+      options: { socket: endpoint },
       location: { directory },
       catalog: { model: { list: async () => catalog(10000) } },
       command: { list: async () => ({ data: [{ name: "init" }] }) },

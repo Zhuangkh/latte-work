@@ -114,6 +114,12 @@ function Test-ServerRelease([string]$Directory) {
     return $provenance
 }
 
+function New-ServerArchive([string]$Directory, [string]$OutputDirectory) {
+    $archive = Join-Path $OutputDirectory 'latte-continue-server-x86_64-pc-windows-msvc.zip'
+    [IO.Compression.ZipFile]::CreateFromDirectory($Directory, $archive)
+    return $archive
+}
+
 function Build-ServerRelease([string]$Directory) {
     if (-not $IsWindows) { throw 'This helper requires native Windows' }
     $root = Split-Path -Parent $PSScriptRoot
@@ -166,7 +172,11 @@ function Build-ServerRelease([string]$Directory) {
         }
         $provenance | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath (Join-Path $Directory 'provenance.json') -Encoding utf8NoBOM
         Test-ServerRelease $Directory | Out-Null
-        if ($env:GITHUB_OUTPUT) { Add-Content -LiteralPath $env:GITHUB_OUTPUT -Value "artifact-directory=$Directory" -Encoding utf8NoBOM }
+        $archive = New-ServerArchive $Directory $logDirectory
+        if ($env:GITHUB_OUTPUT) {
+            Add-Content -LiteralPath $env:GITHUB_OUTPUT -Value @("artifact-directory=$Directory", "archive-path=$archive") -Encoding utf8NoBOM
+        }
+        Write-Host "Production Server archive: $archive"
         Write-Host "Production Server artifact: $Directory"
         Write-Host "SHA256: $hash"
     } finally { Pop-Location }

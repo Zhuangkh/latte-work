@@ -1189,6 +1189,54 @@ it("preserves open tabs across inactive and unanswered conversations until expli
   expect(screen.getByText("Shell kept-shell")).toBeTruthy();
 });
 
+it("uses the retained terminal owner's syntax for directory changes and back navigation", async () => {
+  const terminal: TerminalInfo = {
+    id: "remote-shell",
+    project_id: project.id,
+    title: "PowerShell",
+    cwd: "/work/previous",
+    exited: false,
+    exit_code: null,
+    foreground_busy: false,
+  };
+  const owner = "windows-host";
+  updateWorkspace(props.workspaceId, {
+    current: terminal.id,
+    tabs: [
+      { id: terminal.id, kind: "terminal", hostId: owner, project, terminal },
+    ],
+  });
+  mocks.request.mockImplementation(async (_host: string, req: Request) =>
+    req.method === "terminals"
+      ? { kind: "terminals", terminals: [terminal] }
+      : { kind: "ok" },
+  );
+  render(
+    <Workspace
+      {...props}
+      hostPathSyntax={(host) => (host === owner ? "windows" : "posix")}
+    />,
+  );
+  const trigger = await screen.findByRole("button", { name: "切换终端目录" });
+  for (const [label, cwd] of [
+    [/工作区主目录/, project.path],
+    [/返回上一目录/, terminal.cwd!],
+  ] as const) {
+    fireEvent.click(trigger);
+    fireEvent.click(await screen.findByRole("menuitem", { name: label }));
+    await waitFor(() =>
+      expect(mocks.request).toHaveBeenCalledWith(owner, {
+        method: "write_terminal",
+        terminal_id: terminal.id,
+        only_if_idle: true,
+        data: Array.from(
+          new TextEncoder().encode(`Set-Location -LiteralPath '${cwd}'\r`),
+        ),
+      }),
+    );
+  }
+});
+
 it("switches idle terminal directory via topbar menu, persists recent directories, and spawns a new tab automatically when foreground_busy is true", async () => {
   const { recordTerminalDirectory } =
     await import("./terminalDirectoryHistory");

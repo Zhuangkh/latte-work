@@ -154,6 +154,6 @@ Focused checks:
 ```sh
 cargo test -p latte-work-platform process:: --locked
 cargo clippy -p latte-work-platform -p latte-work-windows-security --all-targets --locked -- -D warnings
-cargo test -p latte-work-server --bin latte-work-server runtime::tests --locked
+cargo test -p latte-work-server --bin latte-continue-server runtime::tests --locked
 cargo test -p latte-work-server --test e2e --locked
 ```

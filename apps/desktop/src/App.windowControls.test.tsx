@@ -69,7 +69,10 @@ vi.mock("./useWorkbench", () => ({
 }));
 vi.mock("./Sidebar", () => ({
   Sidebar: ({ state }: { state: Workbench }) => (
-    <button onClick={() => state.setModal("settings")}>打开设置</button>
+    <>
+      <button onClick={() => state.setModal("settings")}>打开设置</button>
+      <button onClick={() => state.setModal("skills")}>打开技能</button>
+    </>
   ),
 }));
 vi.mock("./Conversation", () => ({ Conversation: () => null }));
@@ -96,9 +99,11 @@ beforeEach(() => {
 });
 afterEach(cleanup);
 
-function assertControls(headerSelector: string) {
+async function assertControls(headerSelector: string) {
   const header = document.querySelector<HTMLElement>(headerSelector)!;
   expect(header).toBeTruthy();
+  await within(header).findByRole("button", { name: "最小化" });
+  expect(document.querySelectorAll(".window-controls")).toHaveLength(1);
   for (const name of ["最小化", "最大化", "关闭"]) {
     const buttons = screen.getAllByRole("button", { name });
     expect(buttons).toHaveLength(1);
@@ -115,34 +120,41 @@ function assertControls(headerSelector: string) {
   }
 }
 
-it.each([true, false])(
-  "keeps native actions in the active real header through expand, conversation selection, settings and restore (sidebar=%s)",
-  async (sidebarOpen) => {
+it.each([
+  ["windows", true],
+  ["linux", false],
+] as const)(
+  "keeps one set of window actions in the rightmost header across all five layouts on %s (sidebar=%s)",
+  async (platform, sidebarOpen) => {
+    mocks.platform = platform;
     mocks.sidebarOpen = sidebarOpen;
     render(<App />);
-    await screen.findByRole("button", { name: "最小化" });
-    assertControls(".topbar");
+    await assertControls(".workspace-page > header");
+    fireEvent.click(screen.getByRole("button", { name: "收起工作区" }));
+    await assertControls("#conversation-panel .topbar");
+    fireEvent.click(screen.getByRole("button", { name: "打开技能" }));
+    await assertControls(".skills-page .topbar");
+    fireEvent.click(screen.getByRole("button", { name: "返回对话" }));
+    await assertControls("#conversation-panel .topbar");
+    fireEvent.click(screen.getByRole("button", { name: "展开工作区" }));
+    await assertControls(".workspace-page > header");
     fireEvent.click(screen.getByRole("button", { name: "展开工作区到主区域" }));
     await screen.findByRole("tab", { name: "新任务" });
-    assertControls(".workspace.expanded .workspace-page > header");
+    await assertControls(".workspace.expanded .workspace-page > header");
     expect(document.querySelector(".topbar .window-controls")).toBeNull();
     fireEvent.click(screen.getByRole("tab", { name: "新任务" }));
-    assertControls(".workspace.expanded .workspace-page > header");
+    await assertControls(".workspace.expanded .workspace-page > header");
     fireEvent.click(screen.getByRole("button", { name: "打开设置" }));
-    assertControls(".settings-window-drag");
+    await assertControls(".settings-window-drag");
     fireEvent.keyDown(screen.getByRole("dialog", { name: "设置" }), {
       key: "Escape",
     });
-    assertControls(".workspace.expanded .workspace-page > header");
+    await assertControls(".workspace.expanded .workspace-page > header");
     fireEvent.click(screen.getByRole("button", { name: "分离右侧栏" }));
-    await screen.findByRole("button", { name: "最小化" });
-    assertControls(".topbar");
-    expect(
-      document.querySelector(".workspace-page .window-controls"),
-    ).toBeNull();
-    expect(mocks.minimize).toHaveBeenCalledTimes(6);
-    expect(mocks.toggleMaximize).toHaveBeenCalledTimes(6);
-    expect(mocks.close).toHaveBeenCalledTimes(6);
+    await assertControls(".workspace-page > header");
+    expect(mocks.minimize).toHaveBeenCalledTimes(10);
+    expect(mocks.toggleMaximize).toHaveBeenCalledTimes(10);
+    expect(mocks.close).toHaveBeenCalledTimes(10);
   },
 );
 

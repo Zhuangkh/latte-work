@@ -1,6 +1,6 @@
 # Dependency-free contract tests; optionally verify/tamper with copies of a real release.
 [CmdletBinding()]
-param([string]$ArtifactDirectory)
+param([string]$ArtifactDirectory, [string]$ArchivePath)
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 $testArtifactDirectory = $ArtifactDirectory
@@ -53,6 +53,31 @@ try {
     # Existing output must be refused before Cargo can reuse any stale artifact.
     Assert-Rejected 'existing output directory' { Build-ServerRelease $temporary } 'existing artifact directory'
 
+    $archiveSource = Join-Path $temporary 'archive-source'
+    New-Item -ItemType Directory -Path $archiveSource | Out-Null
+    Set-Content -LiteralPath (Join-Path $archiveSource 'latte-continue-server.exe') -Value 'fixture'
+    $archive = New-ServerArchive $archiveSource $temporary
+    if ([IO.Path]::GetFileName($archive) -cne 'latte-continue-server-x86_64-pc-windows-msvc.zip') { throw 'Unexpected Windows Server archive name' }
+    $contents = [IO.Compression.ZipFile]::OpenRead($archive)
+    try {
+        if ($contents.Entries.Count -ne 1 -or $contents.Entries[0].FullName -cne 'latte-continue-server.exe') { throw 'Unexpected Windows Server archive layout' }
+    } finally { $contents.Dispose() }
+    Write-Host 'PASS: standalone Windows Server archive name and layout'
+    $checks++
+
+    if ($ArchivePath) {
+        if (-not $testArtifactDirectory) { throw 'Archive verification requires -ArtifactDirectory' }
+        if ([IO.Path]::GetFileName($ArchivePath) -cne [IO.Path]::GetFileName($archive)) { throw 'Unexpected production archive name' }
+        $unpacked = Join-Path $temporary 'unpacked'
+        Expand-Archive -LiteralPath $ArchivePath -DestinationPath $unpacked
+        $entries = @(Get-ChildItem -LiteralPath $unpacked)
+        if ($entries.Count -ne 3) { throw 'Unexpected production archive contents' }
+        foreach ($name in @('latte-continue-server.exe', 'latte-continue-server.exe.sha256', 'provenance.json')) {
+            if ((Get-FileHash -LiteralPath (Join-Path $unpacked $name)).Hash -cne (Get-FileHash -LiteralPath (Join-Path $testArtifactDirectory $name)).Hash) { throw "Archived $name differs from production artifact" }
+        }
+        Write-Host 'PASS: archived Server, checksum and provenance match production files'
+        $checks++
+    }
     if ($testArtifactDirectory) {
         Test-ServerRelease $testArtifactDirectory | Out-Null
         Write-Host 'PASS: real production artifact, checksum, provenance and --help'
