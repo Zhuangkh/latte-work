@@ -41,6 +41,8 @@ export type ModelVariant = {
   label: string;
   context_window: number | null;
 };
+export type ProviderSelection =
+  { mode: "cli" } | { mode: "provider"; provider_id: string };
 export type Session = {
   id: string;
   project_id: string;
@@ -50,6 +52,14 @@ export type Session = {
   model: string | null;
   effort: Effort | null;
   permission_mode: string | null;
+  /**
+   * Session-locked Provider source selected when the conversation is created.
+   */
+  provider_selection?: ProviderSelection;
+  /**
+   * Display name of the locked App Provider captured for UI and offline diagnostics.
+   */
+  provider_name?: string;
   status: Status;
   created_at: number;
   custom_title: boolean;
@@ -637,6 +647,7 @@ export type Request =
       method: "agent_commands";
       agent: string;
       project_id: string;
+      provider_selection?: ProviderSelection;
       /**
        * Added by the App outside the WebView for Provider-backed discovery.
        */
@@ -647,6 +658,7 @@ export type Request =
       agent: string;
       model: string | null;
       project_id: string | null;
+      provider_selection?: ProviderSelection;
     }
   | { method: "save_provider"; provider: ProviderDraft }
   | { method: "delete_provider"; id: string }
@@ -774,7 +786,13 @@ export type Request =
   | { method: "pin_session"; session_id: string; pinned: boolean }
   | { method: "mark_session_unread"; session_id: string; unread: boolean }
   | { method: "archive_session"; session_id: string; archived: boolean }
-  | { method: "create_session"; project_id: string; agent: string }
+  | {
+      method: "create_session";
+      project_id: string;
+      agent: string;
+      provider_selection?: ProviderSelection;
+      provider_name?: string;
+    }
   | { method: "open_side_chat"; session_id: string; side_id: string | null }
   | { method: "side_chats"; session_id: string }
   | { method: "side_chat_history"; session_id: string; before: string | null }

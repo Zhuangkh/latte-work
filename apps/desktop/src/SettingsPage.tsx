@@ -1,7 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import {
   Archive,
-  Bot,
   Compass,
   Info,
   Keyboard,
@@ -12,15 +11,14 @@ import {
   type LucideIcon,
 } from "lucide-react";
 import { AboutSettings } from "./AboutSettings";
-import { AgentSettings } from "./AgentSettings";
 import { AppearanceSettings } from "./AppearanceSettings";
 import { ArchivedChats } from "./ArchivedChats";
 import { BrowserSettings } from "./BrowserSettings";
+import { EnvironmentSettings } from "./EnvironmentSettings";
 import { isHiddenOrInert, useModalBehavior } from "./Modal";
 import { ProviderSettings } from "./ProviderSettings";
 import { ShortcutsSettings } from "./ShortcutsSettings";
 import { SkillsSettings } from "./SkillsSettings";
-import { SSHSettings } from "./SSHSettings";
 import type { Workbench } from "./useWorkbench";
 import { NavRow, SearchInput } from "./ui";
 
@@ -45,11 +43,16 @@ export const SETTINGS_GROUPS: readonly SettingsTabGroup[] = [
     label: "AI 能力",
     items: [
       {
-        id: "agents",
-        label: "智能体",
-        icon: Bot,
+        id: "environments",
+        label: "环境",
+        icon: Server,
         keywords: [
+          "环境",
+          "environment",
+          "environments",
+          "本机",
           "连接与 agent",
+          "智能体",
           "agent",
           "agents",
           "claude",
@@ -60,6 +63,16 @@ export const SETTINGS_GROUPS: readonly SettingsTabGroup[] = [
           "环境变量",
           "env",
           "运行主机",
+          "默认提供商",
+          "ssh 连接",
+          "ssh",
+          "远程主机",
+          "远程连接",
+          "端口",
+          "私钥",
+          "身份文件",
+          "密码",
+          "devbox",
         ],
       },
       {
@@ -108,22 +121,6 @@ export const SETTINGS_GROUPS: readonly SettingsTabGroup[] = [
           "内置浏览器",
           "系统默认浏览器",
           "url",
-        ],
-      },
-      {
-        id: "ssh",
-        label: "SSH 主机",
-        icon: Server,
-        keywords: [
-          "ssh 连接",
-          "ssh",
-          "远程主机",
-          "远程连接",
-          "端口",
-          "私钥",
-          "身份文件",
-          "密码",
-          "devbox",
         ],
       },
       {
@@ -221,18 +218,18 @@ export function SettingsPage({
   active: boolean;
   onCreateSkill?: (hostId: string) => void;
 }) {
-  const tab = state.settingsTab;
+  const rawTab = state.settingsTab;
+  const tab: SettingsTabId =
+    rawTab === "agents" || rawTab === "ssh" ? "environments" : rawTab;
   const setTab = state.setSettingsTab;
   const [navQuery, setNavQuery] = useState("");
-  const [agentBusy, setAgentBusy] = useState(false);
+  const [environmentBusy, setEnvironmentBusy] = useState(false);
   const [providerBusy, setProviderBusy] = useState(false);
   const [skillsBusy, setSkillsBusy] = useState(false);
-  const [sshBusy, setSshBusy] = useState(false);
   const [archiveBusy, setArchiveBusy] = useState(false);
   const navigation = useRef<HTMLDivElement>(null);
   const dialog = useRef<HTMLElement>(null);
-  const busy =
-    agentBusy || providerBusy || skillsBusy || sshBusy || archiveBusy;
+  const busy = environmentBusy || providerBusy || skillsBusy || archiveBusy;
 
   const filteredGroups = useMemo(
     () => filterSettingsGroups(navQuery),
@@ -426,16 +423,16 @@ export function SettingsPage({
 
         <div className="settings-body">
           <section
-            id="settings-panel-agents"
+            id="settings-panel-environments"
             className="settings-tabpanel"
             role="tabpanel"
-            aria-labelledby="settings-tab-agents"
-            hidden={tab !== "agents"}
+            aria-labelledby="settings-tab-environments"
+            hidden={tab !== "environments"}
           >
-            <AgentSettings
+            <EnvironmentSettings
               state={state}
-              active={active && tab === "agents"}
-              onBusy={setAgentBusy}
+              active={active && tab === "environments"}
+              onBusy={setEnvironmentBusy}
               onClose={close}
               closeDisabled={busy}
             />
@@ -480,20 +477,6 @@ export function SettingsPage({
             hidden={tab !== "browser"}
           >
             <BrowserSettings onClose={close} closeDisabled={busy} />
-          </section>
-          <section
-            id="settings-panel-ssh"
-            className="settings-tabpanel"
-            role="tabpanel"
-            aria-labelledby="settings-tab-ssh"
-            hidden={tab !== "ssh"}
-          >
-            <SSHSettings
-              state={state}
-              onBusy={setSshBusy}
-              onClose={close}
-              closeDisabled={busy}
-            />
           </section>
           <section
             id="settings-panel-archived"

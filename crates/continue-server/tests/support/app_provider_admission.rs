@@ -94,6 +94,7 @@ async fn app_provider_removed_model_is_not_admitted_then_valid_new_id_runs_once(
                 agent: "codex".into(),
                 model: Some("retired-codex".into()),
                 project_id: None,
+                provider_selection: None,
             },
             resolve,
         )

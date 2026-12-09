@@ -902,6 +902,8 @@ async fn custom_agent_environment_reaches_all_adapters_and_reconfigures_without_
             Request::CreateSession {
                 project_id: project.id,
                 agent: agent.into(),
+                provider_selection: None,
+                provider_name: None,
             },
         )
         .await
@@ -1171,6 +1173,7 @@ async fn custom_agent_environment_resolves_agent_commands_and_skill_info_for_col
                 agent: agent.into(),
                 project_id: project.id.clone(),
                 provider: None,
+                provider_selection: None,
             },
             resolve,
         )
@@ -1196,6 +1199,8 @@ async fn custom_agent_environment_resolves_agent_commands_and_skill_info_for_col
             Request::CreateSession {
                 project_id: project.id.clone(),
                 agent: agent.into(),
+                provider_selection: None,
+                provider_name: None,
             },
         )
         .await
@@ -1310,6 +1315,7 @@ async fn custom_agent_environment_resolves_agent_commands_and_skill_info_for_col
                         agent: "codex".into(),
                         project_id: project.id.clone(),
                         provider: None,
+                        provider_selection: None,
                     },
                     resolve,
                 )
@@ -1376,6 +1382,8 @@ async fn custom_agent_environment_resolves_agent_commands_and_skill_info_for_col
                     Request::CreateSession {
                         project_id: project.id.clone(),
                         agent: "codex".into(),
+                        provider_selection: None,
+                        provider_name: None,
                     },
                 )
                 .await
@@ -1388,6 +1396,7 @@ async fn custom_agent_environment_resolves_agent_commands_and_skill_info_for_col
                         agent: "codex".into(),
                         project_id: project.id.clone(),
                         provider: None,
+                        provider_selection: None,
                     },
                     resolve,
                 )
@@ -1467,6 +1476,7 @@ async fn custom_agent_environment_resolves_agent_commands_and_skill_info_for_col
                         agent: "codex".into(),
                         project_id: project.id.clone(),
                         provider: None,
+                        provider_selection: None,
                     },
                     resolve,
                 )
@@ -1617,6 +1627,8 @@ async fn custom_agent_environment_resolves_agent_commands_and_skill_info_for_col
                     Request::CreateSession {
                         project_id: project.id.clone(),
                         agent: agent.into(),
+                        provider_selection: None,
+                        provider_name: None,
                     },
                 )
                 .await
@@ -1655,6 +1667,7 @@ async fn custom_agent_environment_resolves_agent_commands_and_skill_info_for_col
                         agent: agent.into(),
                         project_id: project.id.clone(),
                         provider: None,
+                        provider_selection: None,
                     },
                     resolve,
                 )
@@ -1756,6 +1769,7 @@ async fn custom_agent_environment_resolves_agent_commands_and_skill_info_for_col
                             agent: "codex".into(),
                             project_id: project.id.clone(),
                             provider: None,
+                            provider_selection: None,
                         },
                         resolve,
                     )
@@ -1806,6 +1820,7 @@ async fn custom_agent_environment_resolves_agent_commands_and_skill_info_for_col
                             agent: "codex".into(),
                             project_id: project.id.clone(),
                             provider: None,
+                            provider_selection: None,
                         },
                         resolve,
                     )

@@ -45,6 +45,7 @@ async fn app_server_commands_and_skills_discover_and_execute_natively_for_codex_
                 agent: agent.into(),
                 project_id: project_id.clone(),
                 provider: Some(continue_protocol::TurnProvider::Cli),
+                provider_selection: None,
             },
         )
         .await;
@@ -98,6 +99,8 @@ async fn app_server_commands_and_skills_discover_and_execute_natively_for_codex_
             Request::CreateSession {
                 project_id: project_id.clone(),
                 agent: agent.into(),
+                provider_selection: None,
+                provider_name: None,
             },
         )
         .await

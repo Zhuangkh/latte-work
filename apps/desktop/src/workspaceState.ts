@@ -525,10 +525,46 @@ export function openSubagents(workspaceId: string) {
 }
 
 const sideTabPrefix = "sideChat:";
+const sideChatFocusRequests = new Map<string, number>();
+let nextSideChatFocusToken = 1;
+
 export function sideChatId(tab: string) {
   return tab.startsWith(sideTabPrefix)
     ? tab.slice(sideTabPrefix.length)
     : undefined;
+}
+
+export function requestSideChatFocus(workspaceId: string, sideId: string) {
+  sideChatFocusRequests.set(
+    JSON.stringify([workspaceId, sideId]),
+    nextSideChatFocusToken++,
+  );
+  listeners.forEach((listener) => listener());
+}
+
+export function consumeSideChatFocusRequest(
+  workspaceId: string,
+  sideId: string,
+): number {
+  const key = JSON.stringify([workspaceId, sideId]);
+  const token = sideChatFocusRequests.get(key) ?? 0;
+  if (token > 0) {
+    sideChatFocusRequests.delete(key);
+  }
+  return token;
+}
+
+export function clearSideChatFocusRequests(workspaceId: string) {
+  for (const key of Array.from(sideChatFocusRequests.keys())) {
+    try {
+      const parsed: unknown = JSON.parse(key);
+      if (Array.isArray(parsed) && parsed[0] === workspaceId) {
+        sideChatFocusRequests.delete(key);
+      }
+    } catch {
+      sideChatFocusRequests.delete(key);
+    }
+  }
 }
 
 function normalizeSideChatTitle(title?: string, allowDefaultLabel = false) {
@@ -546,6 +582,10 @@ export function openSideChatTab(
 ) {
   const id = sideTabPrefix + sideId;
   const cleanTitle = normalizeSideChatTitle(title, customTitle === true);
+  sideChatFocusRequests.set(
+    JSON.stringify([workspaceId, sideId]),
+    nextSideChatFocusToken++,
+  );
   updateWorkspace(workspaceId, (state) => ({
     tabs: state.tabs.some((tab) => tab.id === id)
       ? state.tabs.map((tab) => {

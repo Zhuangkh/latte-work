@@ -51,7 +51,7 @@ afterEach(() => {
 
 function makeWorkbench(overrides?: Partial<Workbench>): Workbench {
   return {
-    settingsTab: "agents",
+    settingsTab: "environments",
     setSettingsTab: vi.fn(),
     settingsReturnToProject: false,
     setSettingsReturnToProject: vi.fn(),
@@ -75,7 +75,7 @@ function makeWorkbench(overrides?: Partial<Workbench>): Workbench {
   } as unknown as Workbench;
 }
 
-it("suspends background siblings with inert while open and peels Escape layers (Select -> Subview -> Modal)", async () => {
+it("suspends background siblings with inert while open and peels Escape layers across Environment drill-downs (Select -> ENV Subview -> Environment Detail -> Modal)", async () => {
   const state = makeWorkbench();
   const view = render(
     <AppearanceProvider>
@@ -103,39 +103,56 @@ it("suspends background siblings with inert while open and peels Escape layers (
   expect(screen.getByRole("dialog", { name: "设置" })).toBeTruthy();
   expect(bgApp.inert).toBe(true);
 
-  // Enter Agent edit subview
-  const editButton = await screen.findByRole("button", {
-    name: "编辑 Claude Code",
+  // Level 1 -> Level 2: Enter "本机" Environment detail
+  const configLocalBtn = await screen.findByRole("button", {
+    name: "配置 本机",
   });
-  editButton.focus();
-  fireEvent.click(editButton);
-  // Open Provider Select inside subview
-  const providerSelect = screen.getByRole("combobox", {
-    name: "Claude Code 关联 Provider",
+  configLocalBtn.focus();
+  fireEvent.click(configLocalBtn);
+
+  // Open inline Default Provider Select inside Level 2
+  const providerSelect = await screen.findByRole("combobox", {
+    name: "Claude Code 默认提供商",
   });
   fireEvent.click(providerSelect);
   expect(
-    screen.getByRole("listbox", { name: "Claude Code 关联 Provider" }),
+    screen.getByRole("listbox", { name: "Claude Code 默认提供商" }),
   ).toBeTruthy();
 
   // 1st Escape: closes open Select popover only
   fireEvent.keyDown(window, { key: "Escape" });
   expect(
-    screen.queryByRole("listbox", { name: "Claude Code 关联 Provider" }),
+    screen.queryByRole("listbox", { name: "Claude Code 默认提供商" }),
   ).toBeNull();
-  expect(screen.getByLabelText("Claude Code 环境变量")).toBeTruthy();
   expect(state.setModal).not.toHaveBeenCalled();
 
-  // 2nd Escape: exits Subview back to Agent list and restores focus inside Settings
-  fireEvent.keyDown(providerSelect, { key: "Escape", bubbles: true });
-  expect(screen.queryByLabelText("Claude Code 环境变量")).toBeNull();
-  const restoredEditButton = screen.getByRole("button", {
-    name: "编辑 Claude Code",
+  // Level 2 -> Subview B: Enter Agent ENV editor
+  const envBtn = screen.getByRole("button", {
+    name: "配置 Claude Code 环境变量",
   });
-  expect(document.activeElement).toBe(restoredEditButton);
+  envBtn.focus();
+  fireEvent.click(envBtn);
+  const envTextarea = screen.getByLabelText("Claude Code 环境变量");
+  expect(envTextarea).toBeTruthy();
+
+  // 2nd Escape: exits ENV Subview back to Level 2 Environment detail and restores focus to ENV button
+  fireEvent.keyDown(envTextarea, { key: "Escape", bubbles: true });
+  expect(screen.queryByLabelText("Claude Code 环境变量")).toBeNull();
+  const restoredEnvBtn = screen.getByRole("button", {
+    name: "配置 Claude Code 环境变量",
+  });
+  expect(document.activeElement).toBe(restoredEnvBtn);
   expect(state.setModal).not.toHaveBeenCalled();
 
-  // 3rd Escape on the active element: closes Settings modal
+  // 3rd Escape: exits Level 2 Environment detail back to Level 1 Environment list and restores focus to "配置 本机"
+  fireEvent.keyDown(restoredEnvBtn, { key: "Escape", bubbles: true });
+  const restoredConfigLocalBtn = screen.getByRole("button", {
+    name: "配置 本机",
+  });
+  expect(document.activeElement).toBe(restoredConfigLocalBtn);
+  expect(state.setModal).not.toHaveBeenCalled();
+
+  // 4th Escape on the active element: closes Settings modal
   fireEvent.keyDown(document.activeElement!, {
     key: "Escape",
     bubbles: true,
@@ -155,7 +172,7 @@ it("suspends background siblings with inert while open and peels Escape layers (
   expect(document.activeElement).toBe(trigger);
 });
 
-it("navigates grouped categories via keyboard arrows and returns to ProjectDialog when settingsReturnToProject is set", () => {
+it("navigates unified categories via keyboard arrows, auto-opens Add SSH when settingsReturnToProject is set, and normalizes legacy tab IDs", () => {
   const state = makeWorkbench({
     settingsTab: "ssh",
     settingsReturnToProject: true,
@@ -166,7 +183,7 @@ it("navigates grouped categories via keyboard arrows and returns to ProjectDialo
     </AppearanceProvider>,
   );
 
-  // Verify the 4 grouped headers and all 9 category tabs render in order
+  // Verify the 4 grouped headers and all 8 unified category tabs render in order
   const groupLabels = Array.from(
     document.querySelectorAll(".settings-nav-group-label"),
   ).map((node) => node.textContent);
@@ -176,28 +193,30 @@ it("navigates grouped categories via keyboard arrows and returns to ProjectDialo
     .getAllByRole("tab")
     .map((node) => node.textContent?.trim());
   expect(tabLabels).toEqual([
-    "智能体",
+    "环境",
     "模型提供商",
     "技能",
     "浏览器",
-    "SSH 主机",
     "已归档的聊天",
     "外观",
     "快捷键",
     "关于",
   ]);
 
+  // Legacy "ssh" normalized to "environments" and settingsReturnToProject jumped straight to "添加 SSH 环境"
+  expect(screen.getByText("添加 SSH 环境")).toBeTruthy();
+
   const tablist = screen.getByRole("tablist", { name: "设置分类" });
   fireEvent.keyDown(tablist, { key: "ArrowDown" });
-  expect(state.setSettingsTab).toHaveBeenCalledWith("archived");
+  expect(state.setSettingsTab).toHaveBeenCalledWith("providers");
 
   fireEvent.click(screen.getAllByRole("button", { name: "关闭设置" })[0]);
   expect(state.setModal).toHaveBeenCalledWith("project");
   expect(state.setSettingsReturnToProject).toHaveBeenCalledWith(false);
 });
 
-it("filters grouped settings categories by search query, peels Escape on search, and renders Shortcuts and About panes", async () => {
-  let currentTab: Workbench["settingsTab"] = "agents";
+it("filters grouped settings categories by search query (including SSH & Agent keywords), peels Escape on search, and renders Shortcuts and About panes", async () => {
+  let currentTab: Workbench["settingsTab"] = "environments";
   const setSettingsTab: Workbench["setSettingsTab"] = vi.fn((next) => {
     currentTab = typeof next === "function" ? next(currentTab) : next;
   });
@@ -218,6 +237,11 @@ it("filters grouped settings categories by search query, peels Escape on search,
   );
 
   const search = screen.getByLabelText("搜索设置") as HTMLInputElement;
+  fireEvent.change(search, { target: { value: "ssh" } });
+  expect(
+    screen.getAllByRole("tab").map((node) => node.textContent?.trim()),
+  ).toEqual(["环境"]);
+
   fireEvent.change(search, { target: { value: "热键" } });
   expect(setSettingsTab).toHaveBeenCalledWith("shortcuts");
   expect(
@@ -240,7 +264,7 @@ it("filters grouped settings categories by search query, peels Escape on search,
   fireEvent.keyDown(search, { key: "Escape", bubbles: true });
   expect(search.value).toBe("");
   expect(base.setModal).not.toHaveBeenCalled();
-  expect(screen.getAllByRole("tab")).toHaveLength(9);
+  expect(screen.getAllByRole("tab")).toHaveLength(8);
 
   // Switch to About pane and verify version & server diagnostics render
   view.rerender(

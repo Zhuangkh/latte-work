@@ -63,7 +63,10 @@ it("shows only a ring until clicked, dismisses with Escape and outside clicks", 
   expect(screen.queryByRole("dialog")).toBeNull();
   fireEvent.click(button);
   expect(screen.getByText("50% 已用")).toBeTruthy();
+  expect(screen.getByText("1,000 / 2,000")).toBeTruthy();
   expect(screen.getByText("60%")).toBeTruthy();
+  expect(screen.queryByText("Token 用量")).toBeNull();
+  expect(screen.queryByText("执行统计")).toBeNull();
   fireEvent.keyDown(document, { key: "Escape" });
   expect(screen.queryByRole("dialog")).toBeNull();
   expect(document.activeElement).toBe(button);
@@ -99,9 +102,10 @@ it("shows only measured usage when a gateway or old history has no capacity", ()
   );
   fireEvent.click(screen.getByRole("button", { name: "上下文与用量统计" }));
   const panel = screen.getByRole("dialog");
-  expect(screen.getByText("已用 Token")).toBeTruthy();
+  expect(screen.getByText("上下文用量")).toBeTruthy();
+  expect(screen.getByText("缓存命中率")).toBeTruthy();
   expect(screen.getByText("69,692")).toBeTruthy();
-  expect(screen.queryByText("已用 / 总容量")).toBeNull();
+  expect(screen.queryByText(/69,692\s*\//)).toBeNull();
   expect(screen.queryByText("占比未知")).toBeNull();
   expect(panel.querySelector(".usage-track")).toBeNull();
 });

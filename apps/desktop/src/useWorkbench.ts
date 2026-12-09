@@ -6,17 +6,20 @@ import { readStorageItem } from "./storageMigration";
 import {
   clampWorkspaceWidth,
   clampWorkspaceWidthInStage,
+  clearSideChatFocusRequests,
   CONVERSATION_MIN_WIDTH,
   copyWorkspace,
   openSideChatTab,
   openSubagents,
   pruneDraftWorkspaces,
+  readWorkspace,
   removeWorkspace,
   SIDEBAR_HANDLE_WIDTH,
   sideChatId,
   STAGE_ISLAND_INSET,
   stageAvailableWidth,
   syncProjectInWorkspaces,
+  updateWorkspace,
   useWorkspaceState,
   WORKSPACE_HANDLE_WIDTH,
   workspaceKey,
@@ -52,6 +55,7 @@ import type {
   Effort,
   Event,
   Project,
+  ProviderSelection,
   Session,
   ServerEvent,
   Request,
@@ -363,6 +367,7 @@ export function useWorkbench() {
     ),
   );
   const [connecting, setConnecting] = useState(false);
+  const [conversationFocusRequest, setConversationFocusRequest] = useState(0);
   const [serverId, setServerId] = useState("");
   const [agents, setAgents] = useState<AgentInfo[]>([]);
   const [draftAgents, setDraftAgents] = useState<Record<string, string>>({});
@@ -1945,6 +1950,7 @@ export function useWorkbench() {
     null,
   );
   const [settingsTab, setSettingsTab] = useState<
+    | "environments"
     | "agents"
     | "providers"
     | "skills"
@@ -1954,7 +1960,7 @@ export function useWorkbench() {
     | "appearance"
     | "shortcuts"
     | "about"
-  >("agents");
+  >("environments");
   const foregroundPage = useRef(modal);
   foregroundPage.current = modal;
   const [settingsReturnToProject, setSettingsReturnToProject] = useState(false);
@@ -2014,10 +2020,32 @@ export function useWorkbench() {
     (p) => p.id === projectId && p.hostId === hostId,
   );
   const session = sessions.find((s) => s.id === sessionId);
+  const projectAgentScopeKey = projectId
+    ? JSON.stringify([hostId, projectId])
+    : "";
+  const storedProjectAgent = (() => {
+    if (!projectId) return null;
+    try {
+      const raw = readStorageItem(
+        `continue.project-agent.v1:${projectAgentScopeKey}`,
+      );
+      return raw && raw.length <= 64 && /^[a-z0-9_-]+$/i.test(raw) ? raw : null;
+    } catch {
+      return null;
+    }
+  })();
+  const preferredDraftAgentId = projectId
+    ? (draftAgents[projectAgentScopeKey] ??
+      storedProjectAgent ??
+      draftAgents[hostId])
+    : draftAgents[hostId];
   const agent = session
     ? agents.find((a) => a.id === session.agent)
-    : (agents.find((a) => a.id === draftAgents[hostId]) ??
+    : (agents.find(
+        (a) => a.id === preferredDraftAgentId && a.available !== false,
+      ) ??
       agents.find((a) => a.available) ??
+      agents.find((a) => a.id === preferredDraftAgentId) ??
       agents[0]);
   function selectAgent(id: string) {
     if (
@@ -2028,7 +2056,17 @@ export function useWorkbench() {
     )
       return;
     navigationRevision.current++;
-    setDraftAgents((old) => ({ ...old, [hostId]: id }));
+    if (projectId) {
+      const key = JSON.stringify([hostId, projectId]);
+      setDraftAgents((old) => ({ ...old, [key]: id }));
+      try {
+        localStorage.setItem(`continue.project-agent.v1:${key}`, id);
+      } catch {
+        /* Nonessential per-project preference. */
+      }
+    } else {
+      setDraftAgents((old) => ({ ...old, [hostId]: id }));
+    }
     setError("");
   }
   const selection = useRef({ hostId, projectId });
@@ -3676,9 +3714,21 @@ export function useWorkbench() {
     modal,
     standaloneSideChat,
   ]);
-  function openSession(target: HostedSession) {
+  function openSession(
+    target: HostedSession,
+    options?: { preserveWorkspaceFocus?: boolean },
+  ) {
     if (modal === "skills") setModal(null);
     setStandaloneSideChat(null);
+    const targetWorkspaceKey = workspaceKey(target.id);
+    if (!options?.preserveWorkspaceFocus) {
+      clearSideChatFocusRequests(targetWorkspaceKey);
+      const savedWorkspace = readWorkspace(targetWorkspaceKey);
+      if (savedWorkspace.expanded && !savedWorkspace.conversationActive) {
+        updateWorkspace(targetWorkspaceKey, { conversationActive: true });
+      }
+      setConversationFocusRequest((v) => v + 1);
+    }
     const current = selection.current;
     const currentSessionId = selectedSessionId.current;
     const targetKey = JSON.stringify([target.hostId, target.id]);
@@ -3777,7 +3827,10 @@ export function useWorkbench() {
       false,
       settledSideChatTitle(target.side),
     );
-    openSession({ ...target.parent, hostId: targetHostId });
+    openSession(
+      { ...target.parent, hostId: targetHostId },
+      { preserveWorkspaceFocus: true },
+    );
   }
   async function loadEarlierHistory(minTurns = 1): Promise<void> {
     const targetHost = hostId,
@@ -3947,6 +4000,7 @@ export function useWorkbench() {
       setProjectId(target?.id ?? "");
     }
     resetConversationView();
+    setConversationFocusRequest((v) => v + 1);
   }
   function selectTaskProject(target: HostedProject) {
     const targetHostId = target.hostId;
@@ -3971,12 +4025,16 @@ export function useWorkbench() {
   }
   async function persistSession(
     revision: number,
+    providerSelection?: ProviderSelection | null,
+    providerName?: string | null,
   ): Promise<Session | undefined> {
     if (!project || !agent?.available) return;
     const r = await request(hostId, {
       method: "create_session",
       project_id: project.id,
       agent: agent.id,
+      ...(providerSelection ? { provider_selection: providerSelection } : {}),
+      ...(providerName ? { provider_name: providerName } : {}),
     });
     if (r.kind === "session") {
       if (
@@ -4045,6 +4103,8 @@ export function useWorkbench() {
     model: string | null,
     effort: Effort | null,
     permission_mode: string | null,
+    provider_selection?: ProviderSelection | null,
+    provider_name?: string | null,
   ): Promise<boolean> {
     if (project && isSubagentPanelCommand(text)) {
       openSubagents(workspaceId);
@@ -4075,7 +4135,12 @@ export function useWorkbench() {
     let wakeTargetId: string | null = null;
     try {
       const target =
-        session ?? (await persistSession(navigationRevision.current));
+        session ??
+        (await persistSession(
+          navigationRevision.current,
+          provider_selection,
+          provider_name,
+        ));
       if (!target) return false;
       const old = pendingSend.current;
       const id =
@@ -4711,6 +4776,7 @@ export function useWorkbench() {
     setModal,
     settingsTab,
     setSettingsTab,
+    conversationFocusRequest,
     settingsReturnToProject,
     setSettingsReturnToProject,
     busy,

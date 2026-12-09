@@ -2,7 +2,8 @@
 use anyhow::{Context, Result, bail};
 use continue_protocol::{
     BackgroundTask, BackgroundTaskUpdate, ContentEncoding, Effort, Event, EventKind, Project,
-    RecentCursor, RecentSession, Session, Status, Subagent, SubagentStatus, SubagentUpdate,
+    ProviderSelection, RecentCursor, RecentSession, Session, Status, Subagent, SubagentStatus,
+    SubagentUpdate,
 };
 use rusqlite::{Connection, OptionalExtension, params};
 use std::{
@@ -1821,15 +1822,50 @@ impl Store {
             .optional()?;
         Ok(updated.unwrap_or(created_at))
     }
+    #[cfg(test)]
     pub fn create_session(&self, project_id: String, agent: String) -> Result<Session> {
-        self.create_session_with_id(project_id, agent, Uuid::new_v4())
+        self.create_session_with_provider(project_id, agent, None, None)
+    }
+    pub fn create_session_with_provider(
+        &self,
+        project_id: String,
+        agent: String,
+        provider_selection: Option<ProviderSelection>,
+        provider_name: Option<String>,
+    ) -> Result<Session> {
+        self.create_session_with_id(
+            project_id,
+            agent,
+            provider_selection,
+            provider_name,
+            Uuid::new_v4(),
+        )
     }
     fn create_session_with_id(
         &self,
         project_id: String,
         agent: String,
+        provider_selection: Option<ProviderSelection>,
+        provider_name: Option<String>,
         id: Uuid,
     ) -> Result<Session> {
+        if let Some(ProviderSelection::Provider { provider_id }) = &provider_selection
+            && (provider_id.trim().is_empty()
+                || provider_id.len() > 255
+                || provider_id.chars().any(char::is_control))
+        {
+            bail!("会话锁定的 Provider ID 无效");
+        }
+        let cleaned_provider_name = match (&provider_selection, provider_name) {
+            (Some(ProviderSelection::Provider { .. }), Some(name)) => {
+                let trimmed = name.trim();
+                if trimmed.chars().any(char::is_control) {
+                    bail!("会话锁定的 Provider 名称包含无效字符");
+                }
+                (!trimmed.is_empty()).then(|| trimmed.chars().take(128).collect())
+            }
+            _ => None,
+        };
         self.project(&project_id)?;
         let session = Session {
             id: id.to_string(),
@@ -1840,6 +1876,8 @@ impl Store {
             model: None,
             effort: None,
             permission_mode: None,
+            provider_selection,
+            provider_name: cleaned_provider_name,
             status: Status::Ready,
             created_at: now(),
             custom_title: false,
@@ -1947,7 +1985,13 @@ impl Store {
             .native_id
             .context("主会话尚未开始，请先发送一条消息")?;
         let tx = self.db.unchecked_transaction()?;
-        let mut side = self.create_session_with_id(parent.project_id, parent.agent, id)?;
+        let mut side = self.create_session_with_id(
+            parent.project_id,
+            parent.agent,
+            parent.provider_selection,
+            parent.provider_name,
+            id,
+        )?;
         side.title = "侧边聊天".into();
         side.model = parent.model;
         side.effort = parent.effort;

@@ -487,6 +487,8 @@ async fn skill_metadata_is_host_local_read_only_and_preview_requires_explicit_re
         Request::CreateSession {
             project_id: project.id.clone(),
             agent: "claude".into(),
+            provider_selection: None,
+            provider_name: None,
         },
     )
     .await
@@ -933,6 +935,7 @@ async fn damaged_skill_preferences_do_not_block_agent_sessions_or_command_discov
                         project_id: current.project_id.clone(),
                         agent: agent.into(),
                         provider: None,
+                        provider_selection: None,
                     }
                 )
                 .await,
@@ -946,6 +949,8 @@ async fn damaged_skill_preferences_do_not_block_agent_sessions_or_command_discov
                     Request::CreateSession {
                         project_id: current.project_id.clone(),
                         agent: agent.into(),
+                        provider_selection: None,
+                        provider_name: None,
                     },
                 )
                 .await

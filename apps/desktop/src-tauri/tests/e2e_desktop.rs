@@ -139,6 +139,7 @@ for raw in sys.stdin:
         agent: "claude".into(),
         model: None,
         project_id: None,
+        provider_selection: None,
     };
 
     let ch_control = channels.clone();

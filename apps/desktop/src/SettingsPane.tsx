@@ -13,6 +13,7 @@ export interface SettingsSubviewConfig {
   title: ReactNode;
   onBack: () => void;
   backDisabled?: boolean;
+  depth?: number;
   status?: ReactNode;
   footer?: ReactNode;
 }
@@ -46,22 +47,22 @@ export function SettingsPane({
   children: ReactNode;
 }) {
   const pane = useRef<HTMLDivElement>(null);
-  const inSubview = Boolean(subview);
-  const wasSubview = useRef(inSubview);
-  const lastTriggerLabel = useRef<string | null>(null);
+  const subviewDepth = subview ? (subview.depth ?? 1) : 0;
+  const prevDepth = useRef(subviewDepth);
+  const triggerStack = useRef<Record<number, string | null>>({});
 
-  if (inSubview && !wasSubview.current) {
+  if (subviewDepth > prevDepth.current) {
     const active = document.activeElement;
-    lastTriggerLabel.current =
+    triggerStack.current[prevDepth.current] =
       active instanceof HTMLElement && pane.current?.contains(active)
         ? active.getAttribute("aria-label")
         : null;
   }
 
   useLayoutEffect(() => {
-    const exitedSubview = wasSubview.current && !inSubview;
-    wasSubview.current = inSubview;
-    if (!exitedSubview) return;
+    const exitedFrom = prevDepth.current;
+    prevDepth.current = subviewDepth;
+    if (subviewDepth >= exitedFrom) return;
     const root = pane.current;
     if (
       !root ||
@@ -70,7 +71,7 @@ export function SettingsPane({
     ) {
       return;
     }
-    const label = lastTriggerLabel.current;
+    const label = triggerStack.current[subviewDepth] ?? null;
     const restored =
       (label
         ? Array.from(
@@ -82,7 +83,7 @@ export function SettingsPane({
       ) ??
       root;
     restored.focus();
-  }, [inSubview]);
+  }, [subviewDepth]);
 
   return (
     <div
@@ -127,9 +128,7 @@ export function SettingsPane({
         )}
         {(actions || onClose) && (
           <div className="settings-pane-actions">
-            {!subview && actions && (
-              <div className="settings-pane-toolbar">{actions}</div>
-            )}
+            {actions && <div className="settings-pane-toolbar">{actions}</div>}
             {onClose && (
               <IconButton
                 label="关闭设置"

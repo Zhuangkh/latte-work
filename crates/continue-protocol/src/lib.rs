@@ -70,6 +70,14 @@ pub struct Session {
     pub effort: Option<Effort>,
     #[serde(default)]
     pub permission_mode: Option<String>,
+    /// Session-locked Provider source selected when the conversation is created.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub provider_selection: Option<ProviderSelection>,
+    /// Display name of the locked App Provider captured for UI and offline diagnostics.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub provider_name: Option<String>,
     pub status: Status,
     pub created_at: f64,
     #[serde(default)]
@@ -596,6 +604,13 @@ pub struct AgentInfo {
     pub provider_protocols: Vec<ProviderProtocol>,
     pub detail: String,
 }
+/// Explicit Provider source choice for pre-session catalog queries or session creation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(tag = "mode", rename_all = "snake_case")]
+pub enum ProviderSelection {
+    Cli,
+    Provider { provider_id: String },
+}
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "snake_case")]
 pub enum ProviderProtocol {
@@ -880,6 +895,9 @@ pub enum Request {
     AgentCommands {
         agent: String,
         project_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        provider_selection: Option<ProviderSelection>,
         /// Added by the App outside the WebView for Provider-backed discovery.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[ts(optional)]
@@ -891,6 +909,9 @@ pub enum Request {
         model: Option<String>,
         #[serde(default)]
         project_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        provider_selection: Option<ProviderSelection>,
     },
     SaveProvider {
         provider: ProviderDraft,
@@ -1114,6 +1135,12 @@ pub enum Request {
     CreateSession {
         project_id: String,
         agent: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        provider_selection: Option<ProviderSelection>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        provider_name: Option<String>,
     },
     /// Open the latest side chat, or idempotently create one with an explicit ID.
     OpenSideChat {

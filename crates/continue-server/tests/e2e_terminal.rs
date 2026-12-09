@@ -470,6 +470,8 @@ async fn terminal_opens_in_active_agent_worktree_across_all_agents_and_falls_bac
             Request::CreateSession {
                 project_id: project_id.into(),
                 agent: agent.into(),
+                provider_selection: None,
+                provider_name: None,
             },
         )
         .await
@@ -907,6 +909,8 @@ async fn terminal_tracks_live_cwd_changes_resolves_workdir_and_supports_explicit
         Request::CreateSession {
             project_id: project_id.clone(),
             agent: "claude".into(),
+            provider_selection: None,
+            provider_name: None,
         },
     )
     .await

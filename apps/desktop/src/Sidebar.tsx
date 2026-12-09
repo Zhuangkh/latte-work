@@ -490,9 +490,9 @@ export function Sidebar({
           pending: data?.loading && sections.recent && visible,
           action: unsupported
             ? {
-                label: "连接设置",
+                label: "环境设置",
                 run: () => {
-                  state.setSettingsTab("ssh");
+                  state.setSettingsTab("environments");
                   setModal("settings");
                 },
               }

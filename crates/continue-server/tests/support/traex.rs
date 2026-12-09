@@ -44,6 +44,8 @@ async fn session(client: &mut Client, root: &Path) -> String {
         Request::CreateSession {
             project_id: project.id,
             agent: "traex".into(),
+            provider_selection: None,
+            provider_name: None,
         },
     )
     .await

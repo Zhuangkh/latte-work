@@ -338,6 +338,20 @@ export async function agentProviders(hostId: string): Promise<Response> {
   return response;
 }
 
+export async function authorizeHostProvider(
+  hostId: string,
+  agent: string,
+  providerId: string,
+): Promise<void> {
+  if (hostId === "local") return;
+  const response = await invoke<Response>("authorize_host_provider", {
+    hostId,
+    agent,
+    providerId,
+  });
+  if (response && response.kind === "error") throw new Error(response.message);
+}
+
 export function agentEnvironments(
   hostId: string,
 ): Promise<Record<string, import("./protocol").AgentEnvironment>> {

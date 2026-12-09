@@ -31,6 +31,7 @@ import { useModelConfigVersion } from "./modelConfigVersion";
 import type {
   AgentSlashCommand,
   FileEntry,
+  ProviderSelection,
   SessionSummaryItem,
   SkillInfo,
 } from "./protocol";
@@ -157,6 +158,7 @@ interface Props {
   projectId?: string;
   projectPath?: string;
   sessionId?: string;
+  providerSelection?: ProviderSelection | null;
   connected: boolean;
   disabled: boolean;
   sending: boolean;
@@ -214,8 +216,14 @@ export function Composer(props: Props) {
   const [dragging, setDragging] = useState(false);
   const dragDepth = useRef(0);
   const [retryFiles, setRetryFiles] = useState<File[]>([]);
+  const handledFocusRequest = useRef(0);
   useEffect(() => {
-    if (props.focusRequest && !props.hidden) {
+    if (
+      props.focusRequest &&
+      props.focusRequest !== handledFocusRequest.current &&
+      !props.hidden
+    ) {
+      handledFocusRequest.current = props.focusRequest;
       if (inlineInput.current) inlineInput.current.focus();
       else input.current?.focus({ preventScroll: true });
     }
@@ -416,7 +424,10 @@ export function Composer(props: Props) {
   const [externalBusy, setExternalBusy] = useState(false);
   const referenceOperation = useRef(0);
   const configVersion = useModelConfigVersion(hostId, agent);
-  const catalogScope = `${scope}:${configVersion}`;
+  const activeProviderSelection = props.providerSelection ?? null;
+  const catalogScope = activeProviderSelection
+    ? `${scope}:${configVersion}:${JSON.stringify(activeProviderSelection)}`
+    : `${scope}:${configVersion}`;
   const skillInfoCache = useRef(new Map<string, Promise<SkillInfo | null>>());
   const loadSkillInfo = useCallback(
     async (name: string): Promise<SkillInfo | null> => {
@@ -608,7 +619,14 @@ export function Composer(props: Props) {
       void request(
         hostId,
         mode === "commands"
-          ? { method: "agent_commands", project_id: projectId, agent }
+          ? {
+              method: "agent_commands",
+              project_id: projectId,
+              agent,
+              ...(activeProviderSelection
+                ? { provider_selection: activeProviderSelection }
+                : {}),
+            }
           : { method: "files", project_id: projectId, path },
       )
         .then((response) => {
@@ -1269,6 +1287,9 @@ export function Composer(props: Props) {
             method: "agent_commands",
             agent,
             project_id: projectId!,
+            ...(activeProviderSelection
+              ? { provider_selection: activeProviderSelection }
+              : {}),
           });
           if (response.kind !== "agent_commands")
             throw new Error("无法读取原生命令列表");

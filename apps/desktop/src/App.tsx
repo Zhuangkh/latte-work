@@ -183,9 +183,9 @@ export default function App() {
       title: `${agent.name} 暂不可用`,
       detail: agent.detail,
       action: {
-        label: "智能体设置",
+        label: "环境设置",
         run: () => {
-          workbench.setSettingsTab("agents");
+          workbench.setSettingsTab("environments");
           workbench.setModal("settings");
         },
       },
@@ -421,7 +421,9 @@ export default function App() {
                     : undefined
                 }
                 quoteInSideChat={canOpenSide ? quoteInSide : undefined}
-                focusRequest={mainComposerFocus}
+                focusRequest={
+                  mainComposerFocus + (workbench.conversationFocusRequest ?? 0)
+                }
                 openTurnChanges={(changes, path) => {
                   if (session)
                     openTurnChanges(

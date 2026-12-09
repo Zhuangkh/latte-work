@@ -2914,9 +2914,8 @@ button.user-inline-reference:focus-visible {
 .usage-panel {
   position: fixed;
   z-index: 1000;
-  overflow-y: auto;
   box-sizing: border-box;
-  padding: 14px;
+  padding: 12px 14px;
   border: 0;
   border-radius: var(--radius-card);
   background: var(--color-elevated);
@@ -2924,44 +2923,37 @@ button.user-inline-reference:focus-visible {
   box-shadow: var(--shadow-popover);
   font-size: var(--text-sm);
   line-height: 1.5;
+  outline: none;
 }
-.usage-panel header,
-.usage-panel h3 {
+.usage-summary-head {
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 12px;
 }
-.usage-panel header strong {
+.usage-summary-head strong {
   font-size: var(--text-md);
   font-weight: 500;
+  color: var(--color-text);
 }
-.usage-panel section {
-  border-top: 1px solid var(--color-border-subtle);
-  margin-top: 10px;
-  padding-top: 10px;
-}
-.usage-panel h3 {
-  margin: 0 0 8px;
-  font-size: var(--text-sm);
-  font-weight: 500;
-}
-.usage-panel h3 span,
-.usage-panel dt {
+.usage-summary-head span {
   color: var(--color-text-muted);
-  font-weight: 400;
-}
-.usage-panel h3 span {
   font-size: var(--text-xs);
+  font-weight: 400;
   font-variant-numeric: tabular-nums;
 }
-.usage-panel dl {
+.usage-summary-list {
   display: grid;
   grid-template-columns: 1fr auto;
-  gap: 5px 12px;
-  margin: 0;
+  gap: 6px 12px;
+  margin: 8px 0 0;
 }
-.usage-panel dd {
+.usage-summary-list dt {
+  color: var(--color-text-muted);
+  font-size: var(--text-xs);
+  font-weight: 400;
+}
+.usage-summary-list dd {
   margin: 0;
   text-align: right;
   font-size: var(--text-xs);
@@ -2979,6 +2971,7 @@ button.user-inline-reference:focus-visible {
 .usage-track i {
   display: block;
   height: 100%;
+  border-radius: var(--radius-pill);
   background: var(--color-primary);
 }
 .agent-picker {
@@ -6623,8 +6616,8 @@ button.danger-soft:not(:disabled):hover {
 .model-picker {
   display: flex;
   align-items: center;
-  gap: 0;
-  max-width: min(320px, 60%);
+  gap: 4px;
+  max-width: min(380px, 68%);
   min-width: 0;
 }
 @container conversation (max-width: 480px) {
@@ -6679,7 +6672,11 @@ button.danger-soft:not(:disabled):hover {
   }
   .model-picker {
     min-width: 72px;
-    max-width: min(320px, 55%);
+    max-width: min(340px, 64%);
+  }
+  .model-picker .effort-select-trigger {
+    width: 86px;
+    flex-basis: 86px;
   }
   .composer-menu-heading > span:last-child {
     display: none;
@@ -6703,43 +6700,162 @@ button.danger-soft:not(:disabled):hover {
   flex-direction: column;
   overflow: hidden;
 }
-.model-menu .select-menu-title {
+.model-menu .select-menu-title,
+.model-effort-popover .select-menu-title {
   flex-shrink: 0;
-  margin: 0 2px 2px;
-  padding: 3px 8px 5px;
-  border-bottom: 1px solid var(--color-border-subtle);
+  height: 29px;
+  margin: 0;
+  padding: 0 9px;
+  display: flex;
+  align-items: center;
+  border-bottom: 0;
+  font-size: var(--text-sm);
+  font-weight: 500;
+  color: var(--color-text-muted);
+}
+.model-provider-trigger {
+  width: 100%;
+  height: 29px;
+  flex-shrink: 0;
+  padding: 0 9px;
+  border: 0;
+  border-radius: var(--radius-control);
+  background: transparent;
+  color: var(--color-text);
+  font-family: var(--font-ui);
+  font-size: var(--text-sm);
+  font-weight: 500;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  cursor: pointer;
+}
+.model-provider-trigger[data-expanded] {
+  background: var(--color-hover);
+}
+.model-provider-trigger-main {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+}
+.model-provider-trigger-main > svg {
+  flex-shrink: 0;
+  color: var(--color-text-muted);
+}
+.model-provider-trigger-main > span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.model-provider-chevron {
+  flex-shrink: 0;
+  color: var(--color-text-muted);
+  transition: transform 120ms ease;
+}
+.model-provider-trigger[data-expanded] .model-provider-chevron {
+  transform: rotate(180deg);
+}
+.model-menu-search {
+  display: flex;
+  align-items: center;
+  flex-shrink: 0;
+  gap: 6px;
+  height: 26px;
+  margin: 1px 3px 3px;
+  padding: 0 8px;
+  border-radius: 6px;
+  background: var(--color-well);
+  box-shadow: var(--shadow-well);
+  color: var(--color-text-muted);
+}
+.model-menu-search input {
+  flex: 1;
+  min-width: 0;
+  border: 0;
+  outline: none;
+  padding: 0;
+  background: transparent;
+  color: var(--color-text);
+  font-family: var(--font-ui);
+  font-size: var(--text-sm);
+}
+.model-menu-search input::placeholder {
+  color: var(--color-placeholder);
 }
 .model-menu-options {
+  flex: 1;
   min-height: 0;
   padding: 2px 0;
   overflow-x: hidden;
   overflow-y: auto;
   overscroll-behavior: contain;
+  scrollbar-width: none;
+  -ms-overflow-style: none;
+}
+.model-menu-options::-webkit-scrollbar {
+  display: none;
+  width: 0;
+  height: 0;
 }
 .model-menu-status {
   padding: var(--space-2) 10px;
   color: var(--color-text-muted);
   font-size: var(--text-sm);
 }
-.model-menu-effort {
+.model-menu-context-bar {
+  height: 31px;
   flex-shrink: 0;
+  padding: 0 6px 0 9px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.model-menu-context-label {
+  font-size: var(--text-xs);
+  color: var(--color-text-muted);
+}
+.model-menu-context-bar .ui-segmented-item {
+  height: var(--control-height-xs);
+  padding: 0 9px;
+  font-size: var(--text-xs);
+  font-variant-numeric: tabular-nums;
+}
+.model-effort-popover {
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+.model-effort-options {
+  display: flex;
+  flex-direction: column;
+  padding: 2px 0;
 }
 .model-menu-options button,
-.model-effort-menu button {
+.model-effort-menu button,
+.model-effort-options button {
   gap: 7px;
 }
 .model-menu-options .model-option-name,
-.model-effort-menu .model-option-name {
+.model-effort-menu .model-option-name,
+.model-effort-options .model-option-name {
   flex: 1;
   min-width: 0;
 }
-.model-menu-options .model-option-alias {
+.model-menu-options .model-option-alias,
+.model-effort-options .model-option-alias {
   flex: 0 1 auto;
-  max-width: 40%;
+  max-width: 44%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
   color: var(--color-text-muted);
   font-size: var(--text-xs);
 }
 .model-option-check {
+  flex-shrink: 0;
   color: var(--color-text);
 }
 .select-popover .model-option-chevron {
@@ -6752,23 +6868,16 @@ button.danger-soft:not(:disabled):hover {
   background: var(--color-border-subtle);
 }
 .model-menu button:is(:hover, :focus, :focus-visible):not(:disabled),
-.model-effort-menu button:is(:hover, :focus, :focus-visible):not(:disabled) {
+.model-effort-menu button:is(:hover, :focus, :focus-visible):not(:disabled),
+.model-effort-options button:is(:hover, :focus, :focus-visible):not(:disabled) {
   background: var(--color-hover);
   outline: none;
   box-shadow: none;
 }
 .model-menu button[aria-checked="true"]:not(:hover):not(:focus),
-.model-effort-menu button[aria-checked="true"]:not(:hover):not(:focus) {
+.model-effort-menu button[aria-checked="true"]:not(:hover):not(:focus),
+.model-effort-options button[aria-checked="true"]:not(:hover):not(:focus) {
   background: color-mix(in srgb, var(--color-row-selected) 60%, transparent);
-}
-.model-menu-effort {
-  gap: 8px;
-}
-.model-menu-effort > svg:first-child {
-  color: var(--color-text-muted);
-}
-.model-menu-effort > span:first-of-type {
-  flex: 1;
 }
 .model-effort-menu {
   width: 156px;
@@ -6806,6 +6915,13 @@ button.danger-soft:not(:disabled):hover {
   font-size: var(--text-xs);
   font-variant-numeric: tabular-nums;
   color: var(--color-text-muted);
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.model-details-tiers {
+  color: var(--color-text-secondary);
+  font-weight: 500;
 }
 .model-picker .select-trigger {
   width: auto;
@@ -6823,6 +6939,27 @@ button.danger-soft:not(:disabled):hover {
   font-size: var(--text-sm);
   line-height: 20px;
   color: var(--color-text-secondary);
+}
+.model-picker .model-select-trigger {
+  min-width: 0;
+  flex: 0 1 auto;
+}
+.model-picker .effort-select-trigger {
+  width: 94px;
+  flex: 0 0 94px;
+  justify-content: flex-start;
+}
+.model-picker .effort-trigger-label {
+  flex: 1;
+  min-width: 0;
+  text-align: left;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.model-picker .select-trigger[aria-expanded="true"] {
+  background: var(--color-selected);
+  color: var(--color-text);
 }
 .model-picker .select-trigger:not(:disabled):hover {
   background: var(--color-hover);

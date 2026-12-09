@@ -29,6 +29,8 @@ async fn recent_sessions_page_across_projects_with_live_evidence() {
             Request::CreateSession {
                 project_id: projects[n % 2].id.clone(),
                 agent: "claude".into(),
+                provider_selection: None,
+                provider_name: None,
             },
         )
         .await
@@ -367,7 +369,9 @@ async fn denies_permissions_and_bounds_paths_and_failures() {
             &mut c,
             Request::CreateSession {
                 project_id,
-                agent: "unknown".into()
+                agent: "unknown".into(),
+                provider_selection: None,
+                provider_name: None,
             }
         )
         .await,
@@ -1145,6 +1149,8 @@ async fn update_project_directory_closes_idle_sessions_blocks_active_turns_and_g
         Request::CreateSession {
             project_id: pid.clone(),
             agent: "claude".into(),
+            provider_selection: None,
+            provider_name: None,
         },
     )
     .await
@@ -1439,6 +1445,8 @@ async fn update_project_directory_guards_terminals_and_preserves_claude_resume_f
         Request::CreateSession {
             project_id: pid.clone(),
             agent: "claude".into(),
+            provider_selection: None,
+            provider_name: None,
         },
     )
     .await

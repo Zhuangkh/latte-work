@@ -19,6 +19,8 @@ async fn create(client: &mut Client, root: &Path) -> String {
         Request::CreateSession {
             project_id: project.id,
             agent: "codex".into(),
+            provider_selection: None,
+            provider_name: None,
         },
     )
     .await
@@ -192,6 +194,7 @@ async fn native_catalog_removal_rejects_selected_model_then_new_valid_id_complet
                 project_id: Some(current.project_id),
                 agent: "codex".into(),
                 model: Some("retired-codex".into()),
+                provider_selection: None,
             },
         )
         .await;

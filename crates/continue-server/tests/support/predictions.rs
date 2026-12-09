@@ -18,6 +18,8 @@ async fn create(client: &mut Client, root: &Path, agent: &str) -> String {
         Request::CreateSession {
             project_id: project.id,
             agent: agent.into(),
+            provider_selection: None,
+            provider_name: None,
         },
     )
     .await

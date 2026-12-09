@@ -1,19 +1,22 @@
-# Providers and Code Agents
+# Environments, Providers, and Code Agents
 
-A **Provider** is an App-managed model service configuration containing a display name, wire protocol, Base URL, model catalog, and credentials. In the settings modal, **Connections & Agents** (`连接与 Agent`) and **Models** (`模型`) are sibling categories; switching categories preserves unsaved Provider form drafts in memory. The **Models** page has no host selector, and saving a Provider never automatically rebinds existing Agents. Supported protocols are **Anthropic Messages**, **OpenAI Chat Completions**, and **OpenAI Responses**.
+A **Provider** is an App-managed model service configuration containing a display name, wire protocol, Base URL, model catalog, and credentials. In the settings modal, **Environments** (`环境`) and **Model Providers** (`模型提供商`) are sibling categories under **AI Capabilities** (`AI 能力`); switching categories preserves unsaved Provider form drafts in memory. The **Model Providers** page has no host selector, and saving a Provider never automatically rebinds existing Agents. Supported protocols are **Anthropic Messages**, **OpenAI Chat Completions**, and **OpenAI Responses**.
 
-A **Code Agent** is a CLI executable installed on an execution host. In **Settings → Connections & Agents** (`设置 → 连接与 Agent`), select a target host and bind a protocol-compatible Provider to an Agent:
+An **Environment** represents a concrete execution machine (**Local** `本机` or a remote **SSH** host), and a **Code Agent** is a CLI executable installed on that Environment. In **Settings → Environments** (`设置 → 环境`), drill into an Environment to inspect its connection status and configure an optional protocol-compatible **Default Provider** (plus custom `ENV`) for each installed Code Agent:
 
 - **Claude Code**: Accepts **Anthropic Messages** only.
 - **Codex**: Accepts **OpenAI Responses** only.
 - **OpenCode & Traex**: Accept **Anthropic Messages**, **OpenAI Chat Completions**, and **OpenAI Responses** natively.
 - **Cursor Agent**: Uses its own native CLI login and configuration only; App Providers are not supported.
 
-Continue never proxies or translates OpenAI wire formats into Anthropic or vice versa. Both the frontend picker, the host server, and the target adapter validate compatibility. When no Provider is bound, the Agent uses its own native CLI configuration on that host.
+Continue never proxies or translates OpenAI wire formats into Anthropic or vice versa. The frontend picker, the host server, and the target adapter all validate compatibility. An Environment's Default Provider serves purely as the fallback initial choice for brand-new conversations on projects without a remembered override:
+
+1. **Per-Project Preference Memory**: New Chat choices (`Code Agent`, `ProviderSelection`, `model`, `effort`, and `permissionMode`) are remembered per `(hostId, projectId)` (falling back to the Environment's Default Provider for that Agent, and finally to native `Cli` mode).
+2. **Pre-Turn Provider Switching & Session-Level Provider Lock**: Before submitting Turn 1 of a New Chat, the user can switch freely among `沿用 Agent CLI 配置` (`Cli`) and any protocol-compatible App Provider directly inside the fixed-size Model Popover. When Turn 1 creates the `Session`, `continue-server` locks `provider_selection` (`Cli` or `Provider { provider_id }`) and `provider_name` in SQLite (inherited automatically by Side Chats). Subsequent turns, queued messages, and reconnects resolve credentials and models strictly from that locked `provider_id` (allowing API key rotation and newly added models on the same Provider while rejecting mid-session Provider switches; if a locked Provider is deleted in Settings, turns on that session fail closed with an explicit error).
 
 ## Custom Agent Environment Variables (`ENV`)
 
-In **Settings → Connections & Agents**, select an execution host, enter `NAME=value` lines under the Agent card's **Custom Environment Variables (`ENV`)** (`自定义环境变量（ENV）`) editor, and click **Save Environment** (`保存环境变量`):
+In **Settings → Environments**, open an Environment, click **Environment Variables** (`环境变量`) on an Agent row, enter `NAME=value` lines under **Custom Environment Variables (`ENV`)** (`自定义环境变量（ENV）`), and click **Save** (`保存`):
 
 ```text
 HTTPS_PROXY=http://127.0.0.1:7890
@@ -29,9 +32,9 @@ Saving `ENV` never interrupts running turns. New processes pick up the updated s
 
 ## Setup Flow
 
-1. Add a model service in **Settings → Models** (`设置 → 模型`).
-2. Select the target host in **Connections & Agents** (`连接与 Agent`) and choose a compatible Provider for the Agent.
-3. Click **Save Binding** (`保存关联`). Both local and SSH hosts apply the latest configuration on the next submitted turn while running processes retain their launch snapshot.
+1. Add a model service in **Settings → Model Providers** (`设置 → 模型提供商`).
+2. Open the target machine in **Settings → Environments** (`设置 → 环境`) and optionally choose a compatible **Default Provider** on the Agent row (saved immediately).
+3. Start a New Chat in any project on that Environment — switch among compatible Providers in the Model Popover if needed before sending Turn 1. Both local and SSH Environments apply the latest Provider snapshot while running processes retain their launch snapshot.
 
 Anthropic Base URLs typically look like `https://api.example.com` (Claude CLI appends `/v1/messages`). OpenAI Base URLs follow the service's API root, commonly `https://api.example.com/v1`. Model IDs pass verbatim to the CLI. Bearer auth sends `Authorization: Bearer …`; API Key auth sends `x-api-key` (standard OpenAI keys require Bearer Token).
 
@@ -52,7 +55,7 @@ Deleting a Provider requires confirmation and atomically unbinds all local and r
 - `continue-client::request_with_app_agent_config`: Queries sessions/models and dispatches turns solely over the target host connection, reading Provider and `ENV` snapshots atomically.
 - Server `providers.rs`: Turn snapshot validation, temporary launch settings, and backward-compatible handlers for standalone clients.
 - `agents/mod.rs` & `agents/*`: Per-agent capabilities, native catalog discovery, and CLI launch mapping.
-- `ProviderSettings` & `AgentSettings`: React configuration and per-host binding views.
+- `ProviderSettings` & `EnvironmentSettings`: React Provider CRUD and unified Environment + Code Agent views.
 
 ## Credentials & Migration
 
@@ -76,13 +79,13 @@ Each Provider supports up to `256` models (with optional display labels), automa
 
 Selected models submit with the next message, overriding only that turn's launch snapshot while persisting on the session across reconnects. If a previously selected model is later removed from the active Provider, existing sessions/drafts/side chats display it as unavailable and block sending until switched or restored. Selecting `default` uses the Provider's default model when bound, or clears prior overrides to follow the native CLI when unbound (see [Claude Code Model Config](https://code.claude.com/docs/en/model-config)).
 
-For Anthropic Messages Providers, checking **Supports 1M** (`支持 1M`) on a model exposes **Default / 1M** (`默认 / 1M`) sub-options (`200K` vs `1M`) when bound to Claude Code: `Default` keeps the base ID and explicitly pins `200K`, while `1M` selects `<id>[1m]` and sets both `CLAUDE_CODE_DISABLE_1M_CONTEXT` and `CLAUDE_CODE_MAX_CONTEXT_TOKENS` in private settings and child `ENV` so inherited host settings cannot override the choice. IDs already ending in `[1m]` (case-insensitive) are not doubled. Unchecking `1M` blocks further sends or queued dispatches of that generated ID. Traex ignores this Claude-specific flag and uses its own native `Standard / Max` modes.
+For Anthropic Messages Providers, checking **Supports 1M** (`支持 1M`) on a model enables the `200K / 1M` bottom **Context** (`上下文`) segmented bar in the Model Popover when used with Claude Code: `200K` keeps the base ID (displaying `<name>`) and explicitly pins `200K`, while `1M` selects `<id>[1m]` (displaying `<name>[1m]` on the closed trigger) and sets both `CLAUDE_CODE_DISABLE_1M_CONTEXT` and `CLAUDE_CODE_MAX_CONTEXT_TOKENS` in private settings and child `ENV` so inherited host settings cannot override the choice. IDs already ending in `[1m]` (case-insensitive) are not doubled. Unchecking `1M` blocks further sends or queued dispatches of that generated ID. Traex ignores this Claude-specific flag and uses its own native `Standard / Max` modes.
 
 ## Reasoning Effort
 
-Reasoning effort belongs to each Code Agent adapter rather than the Provider wire protocol. Adapters advertise model-specific `effort_levels` and map selections to native flags; unsupported Agents never inherit Claude's levels.
+Reasoning effort belongs to each Code Agent adapter rather than the Provider wire protocol, and renders as an independent fixed-width (`94px`) toolbar picker adjacent to the Model picker. Adapters advertise model-specific `effort_levels` and map selections to native flags; unsupported Agents never inherit Claude's levels.
 
-Claude exposes `auto / low / medium / high / xhigh / max` filtered by model capability, passing `--effort` and `CLAUDE_CODE_EFFORT_LEVEL` per turn (`auto` clears prior overrides; see [Claude Code Effort Level](https://code.claude.com/docs/en/model-config#adjust-effort-level)). Known unsupported models disable the submenu, while custom model IDs defer enforcement to the CLI/gateway.
+Claude exposes `auto / low / medium / high / xhigh / max` filtered by model capability (`auto` displays `跟随 Agent` in the dropdown and clears prior overrides), passing `--effort` and `CLAUDE_CODE_EFFORT_LEVEL` per turn (see [Claude Code Effort Level](https://code.claude.com/docs/en/model-config#adjust-effort-level)). Known unsupported models hide the picker, while custom model IDs defer enforcement to the CLI/gateway.
 
 ## Claude Native Model Display Labels
 

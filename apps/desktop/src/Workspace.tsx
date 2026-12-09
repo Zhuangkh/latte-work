@@ -9,6 +9,7 @@ import {
   openBrowser,
   openSideChatTab,
   readWorkspace,
+  requestSideChatFocus,
   setSideChatTitle,
   sideChatId,
   useWorkspaceState,
@@ -1163,7 +1164,15 @@ const WorkspacePage = memo(function WorkspacePage({
                       ? `${title(tab)}\n${tab.terminal.cwd}`
                       : title(tab)
                   }
-                  onClick={() => select(tab.id)}
+                  onClick={(event) => {
+                    select(tab.id);
+                    if (tab.kind === "sideChat" && event.detail > 0) {
+                      const targetSideId = sideChatId(tab.id);
+                      if (targetSideId) {
+                        requestSideChatFocus(workspaceId, targetSideId);
+                      }
+                    }
+                  }}
                   onKeyDown={navigateTabs}
                 >
                   {tab.kind === "browser" ? (

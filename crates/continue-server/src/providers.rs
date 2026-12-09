@@ -413,8 +413,27 @@ impl ProviderStore {
         self.persist(next)
     }
     pub fn models(&self, agent: &str, model: Option<&str>) -> Result<Response> {
-        let config = self.launch_config(agent);
-        Self::models_for_provider(agent, model, config.provider.map(|p| p.metadata))
+        self.models_for_selection(agent, model, None)
+    }
+    pub fn models_for_selection(
+        &self,
+        agent: &str,
+        model: Option<&str>,
+        selection: Option<&continue_protocol::ProviderSelection>,
+    ) -> Result<Response> {
+        let metadata = match selection {
+            None => self.launch_config(agent).provider.map(|p| p.metadata),
+            Some(continue_protocol::ProviderSelection::Cli) => None,
+            Some(continue_protocol::ProviderSelection::Provider { provider_id }) => {
+                let snapshot = self.snapshot(agent, provider_id).with_context(|| {
+                    format!(
+                        "当前 Server 未配置 Provider「{provider_id}」；App 管理配置请改用 models_for_provider"
+                    )
+                })?;
+                Some(snapshot.provider)
+            }
+        };
+        Self::models_for_provider(agent, model, metadata)
     }
     pub fn models_for_provider(
         agent: &str,
@@ -1188,5 +1207,86 @@ mod tests {
                 .provider
                 .is_some()
         );
+    }
+
+    #[test]
+    fn standalone_models_for_selection_honors_explicit_cli_and_provider_choices() {
+        use continue_protocol::ProviderSelection;
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = ProviderStore::open(dir.path()).unwrap();
+        let mut draft_a = draft(ProviderProtocol::AnthropicMessages);
+        draft_a.name = "Default Relay".into();
+        draft_a.model = "relay-default".into();
+        let id_a = saved(&mut store, draft_a);
+
+        let mut draft_b = draft(ProviderProtocol::AnthropicMessages);
+        draft_b.name = "Explicit Relay".into();
+        draft_b.model = "relay-explicit".into();
+        let id_b = saved(&mut store, draft_b);
+
+        store.bind("claude", Some(id_a)).unwrap();
+
+        // Omitted selection follows the server's bound Default Provider.
+        match store.models_for_selection("claude", None, None).unwrap() {
+            Response::Models {
+                provider,
+                default_model,
+                ..
+            } => {
+                assert_eq!(provider.as_deref(), Some("Default Relay"));
+                assert_eq!(default_model.as_deref(), Some("relay-default"));
+            }
+            other => panic!("unexpected models response: {other:?}"),
+        }
+
+        // Explicit CLI selection bypasses the server's bound Default Provider.
+        match store
+            .models_for_selection("claude", None, Some(&ProviderSelection::Cli))
+            .unwrap()
+        {
+            Response::Models {
+                provider,
+                default_model,
+                ..
+            } => {
+                assert_eq!(provider, None);
+                assert_eq!(default_model, None);
+            }
+            other => panic!("unexpected CLI models response: {other:?}"),
+        }
+
+        // Explicit Provider selection selects `id_b` rather than silently returning `id_a`.
+        match store
+            .models_for_selection(
+                "claude",
+                None,
+                Some(&ProviderSelection::Provider { provider_id: id_b }),
+            )
+            .unwrap()
+        {
+            Response::Models {
+                provider,
+                default_model,
+                ..
+            } => {
+                assert_eq!(provider.as_deref(), Some("Explicit Relay"));
+                assert_eq!(default_model.as_deref(), Some("relay-explicit"));
+            }
+            other => panic!("unexpected explicit provider models response: {other:?}"),
+        }
+
+        // Unknown explicit Provider ID fails explicitly instead of silently falling back.
+        let err = store
+            .models_for_selection(
+                "claude",
+                None,
+                Some(&ProviderSelection::Provider {
+                    provider_id: "missing-provider".into(),
+                }),
+            )
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("missing-provider"));
     }
 }

@@ -181,6 +181,7 @@ async fn cursor_review_removed_model_can_be_replaced_in_the_same_native_session(
             agent: "cursor".into(),
             model: Some("cursor-test".into()),
             project_id: Some(before.project_id),
+            provider_selection: None,
         },
     )
     .await;

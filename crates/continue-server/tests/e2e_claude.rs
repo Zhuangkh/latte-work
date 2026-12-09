@@ -96,7 +96,7 @@ async fn provider_catalog_local_binding_and_remote_sync_use_host_protocol() {
     );
     let mut r = remote.client().await;
     assert!(
-        matches!(ask(&mut r, Request::Models { project_id: None, agent: "claude".into(), model: None }).await, Response::Models { models, .. } if models == ["first", "alternate"])
+        matches!(ask(&mut r, Request::Models { project_id: None, agent: "claude".into(), model: None, provider_selection: None }).await, Response::Models { models, .. } if models == ["first", "alternate"])
     );
 
     let project = tempfile::tempdir().unwrap();
@@ -211,6 +211,7 @@ async fn models_select_per_turn_validate_and_persist_without_changing_provider()
             project_id: None,
             agent: "claude".into(),
             model: None,
+            provider_selection: None,
         },
     )
     .await;
@@ -333,7 +334,7 @@ async fn models_select_per_turn_validate_and_persist_without_changing_provider()
         matches!(ask(&mut reconnect, Request::Poll { session_id: sid.clone(), after: 0.0 }).await, Response::Events { session, .. } if session.model.as_deref() == Some("second"))
     );
     assert!(
-        matches!(ask(&mut c, Request::Models { project_id: None, agent: "claude".into(), model: None }).await, Response::Models { default_model: Some(model), models, .. } if model == "first" && models == ["first", "second", "third"])
+        matches!(ask(&mut c, Request::Models { project_id: None, agent: "claude".into(), model: None, provider_selection: None }).await, Response::Models { default_model: Some(model), models, .. } if model == "first" && models == ["first", "second", "third"])
     );
     assert!(matches!(
         ask(&mut c, send_model("default", None, "provider")).await,
@@ -355,7 +356,7 @@ async fn effort_is_applied_on_launch_resume_and_reset() {
     let project = tempfile::tempdir().unwrap();
     let id = session(&mut client, project.path()).await;
     assert!(
-        matches!(ask(&mut client, Request::Models { project_id: None, agent: "claude".into(), model: Some("haiku".into()) }).await,
+        matches!(ask(&mut client, Request::Models { project_id: None, agent: "claude".into(), model: Some("haiku".into()), provider_selection: None }).await,
         Response::Models { effort_levels, .. } if effort_levels.is_empty())
     );
     assert!(matches!(
@@ -452,6 +453,7 @@ async fn native_model_names_are_host_project_scoped_and_do_not_override_provider
         agent: "claude".into(),
         model: None,
         project_id: id,
+        provider_selection: None,
     };
     let response = ask(&mut c, models(None)).await;
     assert!(
@@ -738,6 +740,7 @@ async fn remote_turns_use_latest_local_provider_without_persisting_snapshots() {
         agent: "claude".into(),
         model: None,
         project_id: None,
+        provider_selection: None,
     };
     let result = request_with_provider(&local, &remote, "remote-fixture".into(), models())
         .await
@@ -1161,6 +1164,7 @@ async fn agent_commands_discovery_dispatch_resume_and_unsupported_are_native() {
             agent: "claude".into(),
             project_id: project_id.clone(),
             provider: None,
+            provider_selection: None,
         },
     )
     .await;
@@ -1187,6 +1191,7 @@ async fn agent_commands_discovery_dispatch_resume_and_unsupported_are_native() {
                     agent: agent.into(),
                     project_id: project.into(),
                     provider: None,
+                    provider_selection: None,
                 }
             )
             .await,
@@ -1762,6 +1767,7 @@ async fn app_providers_and_native_defaults_only_contact_the_selected_host() {
         agent: "claude".into(),
         model: None,
         project_id: None,
+        provider_selection: None,
     };
     for (host, host_id, name) in [
         (&first, "first-host", "First native"),

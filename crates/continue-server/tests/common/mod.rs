@@ -146,6 +146,8 @@ pub async fn session(c: &mut Client, path: &Path) -> String {
         Request::CreateSession {
             project_id: p,
             agent: "claude".into(),
+            provider_selection: None,
+            provider_name: None,
         },
     )
     .await

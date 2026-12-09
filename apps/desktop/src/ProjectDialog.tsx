@@ -286,7 +286,7 @@ export function ProjectDialog({ state }: { state: Workbench }) {
                           leading={<Plus size={15} />}
                           onClick={() => {
                             setError("");
-                            state.setSettingsTab("ssh");
+                            state.setSettingsTab("environments");
                             state.setSettingsReturnToProject(true);
                             setModal("settings");
                           }}
