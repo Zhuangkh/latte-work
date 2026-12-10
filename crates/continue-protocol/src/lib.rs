@@ -358,6 +358,12 @@ pub struct SessionStatePatch {
     pub last_event_seq: i64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
+    pub unread_seq: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub background_unread_seq: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
     pub native_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
@@ -388,6 +394,12 @@ pub struct SessionStateUpsert {
     pub updated_at: f64,
     #[ts(type = "number")]
     pub last_event_seq: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub unread_seq: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub background_unread_seq: Option<f64>,
 }
 impl Effort {
     pub const fn as_str(self) -> &'static str {
@@ -1127,6 +1139,18 @@ pub enum Request {
     MarkSessionUnread {
         session_id: String,
         unread: bool,
+        /// Event-sequence frontier the client had observed when it created a
+        /// read receipt. When present, the server rejects a stale
+        /// `unread: false` if the main conversation advanced before delivery.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        expected_last_event_seq: Option<f64>,
+        /// Global session-state frontier the client had observed when it
+        /// created the receipt. A newer unread transition on this session or
+        /// one of its side chats supersedes the stale receipt.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        expected_state_seq: Option<f64>,
     },
     ArchiveSession {
         session_id: String,

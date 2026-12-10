@@ -602,17 +602,19 @@ export function Sidebar({
     const mainActive = ["running", "waiting"].includes(s.status);
     const sideActive = hasActiveSideChat(s, sConnected);
     const taskStatusLabel =
-      activity.kind === "running" && activity.reason === "sideChat"
-        ? `${statusNames[s.status]} · 侧边聊天执行中`
-        : activity.kind === "background"
-          ? `${statusNames[s.status]} · 后台任务执行中`
-          : activity.kind === "waiting" && activity.reason !== "main"
-            ? `${statusNames[s.status]} · ${
-                activity.reason === "sideChat"
-                  ? "侧边聊天等待确认"
-                  : "后台任务已暂停"
-              }`
-            : statusNames[s.status];
+      activity.kind === "unknown"
+        ? statusNames.unknown
+        : activity.kind === "running" && activity.reason === "sideChat"
+          ? `${statusNames[s.status]} · 侧边聊天执行中`
+          : activity.kind === "background"
+            ? `${statusNames[s.status]} · 后台任务执行中`
+            : activity.kind === "waiting" && activity.reason !== "main"
+              ? `${statusNames[s.status]} · ${
+                  activity.reason === "sideChat"
+                    ? "侧边聊天等待确认"
+                    : "后台任务已暂停"
+                }`
+              : statusNames[s.status];
     const row = (
       <SessionHoverCard
         disabled={!!reorder.drag || !!pinReorder.drag}
@@ -673,6 +675,8 @@ export function Sidebar({
               >
                 <WorkingStatus label="" animated />
               </span>
+            ) : activity.kind === "unknown" ? (
+              <StatusSignal status="unknown" />
             ) : activity.kind === "running" ? (
               <StatusSignal
                 status="running"
@@ -943,6 +947,9 @@ export function Sidebar({
             const waiting = listedActivities.some(
               (item) => item.kind === "waiting",
             );
+            const unconfirmed = listedActivities.some(
+              (item) => item.kind === "unknown",
+            );
             const unreadCompleted = listedSessions.some(
               (s) =>
                 (s.status === "completed" ||
@@ -1058,6 +1065,11 @@ export function Sidebar({
                             <StatusSignal
                               status="waiting"
                               label="项目中有对话等待确认"
+                            />
+                          ) : unconfirmed ? (
+                            <StatusSignal
+                              status="unknown"
+                              label="项目中有对话状态待确认"
                             />
                           ) : unreadCompleted ? (
                             <StatusSignal

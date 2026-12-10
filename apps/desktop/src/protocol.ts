@@ -236,6 +236,8 @@ export type SessionStatePatch = {
   pinned_at?: number;
   updated_at: number;
   last_event_seq: number;
+  unread_seq?: number;
+  background_unread_seq?: number;
   native_id?: string;
   parent_session_id?: string;
   side_chat_status?: Status;
@@ -249,6 +251,8 @@ export type SessionStateUpsert = {
   session: Session;
   updated_at: number;
   last_event_seq: number;
+  unread_seq?: number;
+  background_unread_seq?: number;
 };
 export type ExecutionPhase = "waiting" | "thinking" | "replying";
 export type ContextUsage = {
@@ -784,7 +788,23 @@ export type Request =
       provider?: TurnProvider;
     }
   | { method: "pin_session"; session_id: string; pinned: boolean }
-  | { method: "mark_session_unread"; session_id: string; unread: boolean }
+  | {
+      method: "mark_session_unread";
+      session_id: string;
+      unread: boolean;
+      /**
+       * Event-sequence frontier the client had observed when it created a
+       * read receipt. When present, the server rejects a stale
+       * `unread: false` if the main conversation advanced before delivery.
+       */
+      expected_last_event_seq?: number;
+      /**
+       * Global session-state frontier the client had observed when it
+       * created the receipt. A newer unread transition on this session or
+       * one of its side chats supersedes the stale receipt.
+       */
+      expected_state_seq?: number;
+    }
   | { method: "archive_session"; session_id: string; archived: boolean }
   | {
       method: "create_session";

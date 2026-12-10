@@ -763,6 +763,8 @@ async fn session_menu_metadata_is_durable_and_host_scoped() {
         Request::MarkSessionUnread {
             session_id: id.clone(),
             unread: true,
+            expected_last_event_seq: None,
+            expected_state_seq: None,
         },
     )
     .await;
@@ -822,7 +824,7 @@ async fn completed_turn_is_unread_until_acknowledged_across_clients() {
         Response::Events { session, .. } if session.unread && session.status == Status::Completed
     ));
     assert!(matches!(
-        ask(&mut client, Request::MarkSessionUnread { session_id: id.clone(), unread: false }).await,
+        ask(&mut client, Request::MarkSessionUnread { session_id: id.clone(), unread: false, expected_last_event_seq: None, expected_state_seq: None }).await,
         Response::Session { session } if !session.unread
     ));
     let mut other = host.client().await;

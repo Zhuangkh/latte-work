@@ -1,0 +1,388 @@
+{
+  "accepted": {
+    "agent": "claude",
+    "archived": false,
+    "created_at": 1796889263935.0,
+    "custom_title": false,
+    "effort": null,
+    "id": "s",
+    "model": null,
+    "native_id": null,
+    "permission_mode": null,
+    "pinned_at": null,
+    "project_id": "p",
+    "status": "completed",
+    "title": "start",
+    "title_requested": false,
+    "unread": false
+  },
+  "baseline": {
+    "kind": "session_states",
+    "patches": [],
+    "reset": true,
+    "runtime_seq": 0,
+    "server_id": "fixture-srv",
+    "state_seq": 5,
+    "upserts": [
+      {
+        "background_unread_seq": 0.0,
+        "last_event_seq": 2,
+        "session": {
+          "agent": "claude",
+          "archived": false,
+          "created_at": 1796889263935.0,
+          "custom_title": false,
+          "effort": null,
+          "id": "s",
+          "model": null,
+          "native_id": null,
+          "permission_mode": null,
+          "pinned_at": null,
+          "project_id": "p",
+          "status": "running",
+          "title": "start",
+          "title_requested": false,
+          "unread": false
+        },
+        "unread_seq": 0.0,
+        "updated_at": 1796889263939.0
+      }
+    ]
+  },
+  "before": [
+    {
+      "at": 1796889263939.0,
+      "event": { "kind": "user", "request_id": "first", "text": "start" },
+      "seq": 1.0,
+      "session_id": "s"
+    },
+    {
+      "at": 1796889263940.0,
+      "event": { "kind": "state", "message": null, "status": "running" },
+      "seq": 2.0,
+      "session_id": "s"
+    }
+  ],
+  "before_row": {
+    "agent": "claude",
+    "archived": false,
+    "created_at": 1796889263935.0,
+    "custom_title": false,
+    "effort": null,
+    "id": "s",
+    "model": null,
+    "native_id": null,
+    "permission_mode": null,
+    "pinned_at": null,
+    "project_id": "p",
+    "status": "running",
+    "title": "start",
+    "title_requested": false,
+    "unread": false
+  },
+  "combined": {
+    "kind": "session_states",
+    "patches": [],
+    "reset": false,
+    "runtime_seq": 0,
+    "server_id": "fixture-srv",
+    "state_seq": 9,
+    "upserts": [
+      {
+        "background_unread_seq": 9.0,
+        "last_event_seq": 4,
+        "session": {
+          "agent": "claude",
+          "archived": false,
+          "created_at": 1796889263935.0,
+          "custom_title": false,
+          "effort": null,
+          "id": "s",
+          "model": null,
+          "native_id": null,
+          "permission_mode": null,
+          "pinned_at": null,
+          "project_id": "p",
+          "status": "completed",
+          "title": "start",
+          "title_requested": false,
+          "unread": true
+        },
+        "unread_seq": 9.0,
+        "updated_at": 1796889263945.0
+      }
+    ]
+  },
+  "during": [
+    {
+      "at": 1796889263939.0,
+      "event": { "kind": "user", "request_id": "first", "text": "start" },
+      "seq": 1.0,
+      "session_id": "s"
+    },
+    {
+      "at": 1796889263940.0,
+      "event": { "kind": "state", "message": null, "status": "running" },
+      "seq": 2.0,
+      "session_id": "s"
+    },
+    {
+      "at": 1796889263945.0,
+      "event": { "kind": "text", "text": "first main result" },
+      "seq": 3.0,
+      "session_id": "s"
+    },
+    {
+      "at": 1796889263951.0,
+      "event": { "kind": "state", "message": null, "status": "completed" },
+      "seq": 4.0,
+      "session_id": "s"
+    },
+    {
+      "at": 1796889263963.0,
+      "event": { "kind": "user", "request_id": "second", "text": "main only" },
+      "seq": 5.0,
+      "session_id": "s"
+    },
+    {
+      "at": 1796889263965.0,
+      "event": { "kind": "state", "message": null, "status": "running" },
+      "seq": 6.0,
+      "session_id": "s"
+    }
+  ],
+  "during_row": {
+    "agent": "claude",
+    "archived": false,
+    "created_at": 1796889263935.0,
+    "custom_title": false,
+    "effort": null,
+    "id": "s",
+    "model": null,
+    "native_id": null,
+    "permission_mode": null,
+    "pinned_at": null,
+    "project_id": "p",
+    "status": "running",
+    "title": "start",
+    "title_requested": false,
+    "unread": false
+  },
+  "first": [
+    {
+      "at": 1796889263939.0,
+      "event": { "kind": "user", "request_id": "first", "text": "start" },
+      "seq": 1.0,
+      "session_id": "s"
+    },
+    {
+      "at": 1796889263940.0,
+      "event": { "kind": "state", "message": null, "status": "running" },
+      "seq": 2.0,
+      "session_id": "s"
+    },
+    {
+      "at": 1796889263945.0,
+      "event": { "kind": "text", "text": "first main result" },
+      "seq": 3.0,
+      "session_id": "s"
+    },
+    {
+      "at": 1796889263951.0,
+      "event": { "kind": "state", "message": null, "status": "completed" },
+      "seq": 4.0,
+      "session_id": "s"
+    }
+  ],
+  "first_row": {
+    "agent": "claude",
+    "archived": false,
+    "created_at": 1796889263935.0,
+    "custom_title": false,
+    "effort": null,
+    "id": "s",
+    "model": null,
+    "native_id": null,
+    "permission_mode": null,
+    "pinned_at": null,
+    "project_id": "p",
+    "status": "completed",
+    "title": "start",
+    "title_requested": false,
+    "unread": true
+  },
+  "last": [
+    {
+      "at": 1796889263939.0,
+      "event": { "kind": "user", "request_id": "first", "text": "start" },
+      "seq": 1.0,
+      "session_id": "s"
+    },
+    {
+      "at": 1796889263940.0,
+      "event": { "kind": "state", "message": null, "status": "running" },
+      "seq": 2.0,
+      "session_id": "s"
+    },
+    {
+      "at": 1796889263945.0,
+      "event": { "kind": "text", "text": "first main result" },
+      "seq": 3.0,
+      "session_id": "s"
+    },
+    {
+      "at": 1796889263951.0,
+      "event": { "kind": "state", "message": null, "status": "completed" },
+      "seq": 4.0,
+      "session_id": "s"
+    },
+    {
+      "at": 1796889263963.0,
+      "event": { "kind": "user", "request_id": "second", "text": "main only" },
+      "seq": 5.0,
+      "session_id": "s"
+    },
+    {
+      "at": 1796889263965.0,
+      "event": { "kind": "state", "message": null, "status": "running" },
+      "seq": 6.0,
+      "session_id": "s"
+    },
+    {
+      "at": 1796889263973.0,
+      "event": { "kind": "text", "text": "next main reply" },
+      "seq": 7.0,
+      "session_id": "s"
+    },
+    {
+      "at": 1796889263977.0,
+      "event": { "kind": "state", "message": null, "status": "completed" },
+      "seq": 8.0,
+      "session_id": "s"
+    }
+  ],
+  "last_row": {
+    "agent": "claude",
+    "archived": false,
+    "created_at": 1796889263935.0,
+    "custom_title": false,
+    "effort": null,
+    "id": "s",
+    "model": null,
+    "native_id": null,
+    "permission_mode": null,
+    "pinned_at": null,
+    "project_id": "p",
+    "status": "completed",
+    "title": "start",
+    "title_requested": false,
+    "unread": true
+  },
+  "latest": {
+    "kind": "session_states",
+    "patches": [],
+    "reset": false,
+    "runtime_seq": 0,
+    "server_id": "fixture-srv",
+    "state_seq": 16,
+    "upserts": [
+      {
+        "background_unread_seq": 9.0,
+        "last_event_seq": 8,
+        "session": {
+          "agent": "claude",
+          "archived": false,
+          "created_at": 1796889263935.0,
+          "custom_title": false,
+          "effort": null,
+          "id": "s",
+          "model": null,
+          "native_id": null,
+          "permission_mode": null,
+          "pinned_at": null,
+          "project_id": "p",
+          "status": "completed",
+          "title": "start",
+          "title_requested": false,
+          "unread": true
+        },
+        "unread_seq": 15.0,
+        "updated_at": 1796889263973.0
+      }
+    ]
+  },
+  "parent": "s",
+  "peer": {
+    "kind": "session_states",
+    "patches": [
+      {
+        "archived": false,
+        "background_unread_seq": 9.0,
+        "id": "s",
+        "last_event_seq": 4,
+        "project_id": "p",
+        "status": "completed",
+        "unread": false,
+        "unread_seq": 9.0,
+        "updated_at": 1796889263945.0
+      }
+    ],
+    "reset": false,
+    "runtime_seq": 0,
+    "server_id": "fixture-srv",
+    "state_seq": 10,
+    "upserts": []
+  },
+  "peer_row": {
+    "agent": "claude",
+    "archived": false,
+    "created_at": 1796889263935.0,
+    "custom_title": false,
+    "effort": null,
+    "id": "s",
+    "model": null,
+    "native_id": null,
+    "permission_mode": null,
+    "pinned_at": null,
+    "project_id": "p",
+    "status": "completed",
+    "title": "start",
+    "title_requested": false,
+    "unread": false
+  },
+  "project": "p",
+  "running": {
+    "kind": "session_states",
+    "patches": [],
+    "reset": false,
+    "runtime_seq": 0,
+    "server_id": "fixture-srv",
+    "state_seq": 13,
+    "upserts": [
+      {
+        "background_unread_seq": 9.0,
+        "last_event_seq": 6,
+        "session": {
+          "agent": "claude",
+          "archived": false,
+          "created_at": 1796889263935.0,
+          "custom_title": false,
+          "effort": null,
+          "id": "s",
+          "model": null,
+          "native_id": null,
+          "permission_mode": null,
+          "pinned_at": null,
+          "project_id": "p",
+          "status": "running",
+          "title": "start",
+          "title_requested": false,
+          "unread": false
+        },
+        "unread_seq": 9.0,
+        "updated_at": 1796889263963.0
+      }
+    ]
+  },
+  "lastGeneration": 15.0
+}

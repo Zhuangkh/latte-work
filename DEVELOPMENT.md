@@ -2458,7 +2458,29 @@ Histogram + Myers line diffing (zero snapshot writes, zero temporary diff direct
   `(state_seq, runtime_seq)` watermarks (`SessionStatePatch` for status/unread/runtime
   transitions, `SessionStateUpsert` for new, renamed, pinned, or unarchived sessions, and
   automatic `reset` fallback across `server_id` changes) while refreshing `active_session_id`
-  liveness. Long-poll waits do not hold the lifecycle draining read fence and wake
+  liveness. State patches and upserts optionally expose durable `unread_seq` and
+  `background_unread_seq` generations. The general generation advances with parent/side
+  unread transitions; the dedicated background generation advances only when a background
+  task settles on an already-unread main session, while ordinary main/side unread transitions
+  leave it unchanged. `MarkSessionUnread` read receipts optionally carry the client-observed
+  `expected_last_event_seq` and `expected_state_seq` frontiers; the event frontier is the
+  events actually delivered to the foreground transcript, not the larger metadata frontier,
+  and the server rejects a stale `unread: false` when newer main events or a newer
+  parent/side-chat unread generation has advanced past those frontiers. Automatic receipts
+  are deferred until the main conversation or the relevant side/background pane is actually
+  visible, so opening one side chat does not clear reminders for unseen siblings. Viewed side
+  generations stay dismissed until that side runs again or its unread generation advances,
+  and an independently settled background reminder is tracked for every owner, including
+  unselected sessions, and remains protected through coalesced main/side updates until the
+  task pane is viewed or an authoritative `unread: false` acknowledges that generation. A
+  refused receipt never marks its unread epoch complete; when the delivered cursor advanced
+  during the request or metadata still advertises undelivered events, the client retries once
+  the in-flight slot is released and the foreground has caught up. Recovery retries preserve
+  the original observed event frontier and stop when sync
+  discovers newer events, a newer parent/side generation, or another unseen pane; a newly
+  settled background task also advances an already-unread owner's generation. Long-poll waits
+  do not
+  hold the lifecycle draining read fence and wake
   immediately on `PrepareUpgrade` or daemon shutdown. `PollSync`, `ChangeSummary`, and
   `GitReview` accept revision/prediction acknowledgements (retaining active polling while a
   composer prediction remains `pending` even under `prediction_unchanged`, and waking on

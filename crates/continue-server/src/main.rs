@@ -3625,8 +3625,20 @@ async fn dispatch_admitted(
         Request::PinSession { session_id, pinned } => Response::Session {
             session: db(&s.database, |d| d.pin_session(&session_id, pinned))?,
         },
-        Request::MarkSessionUnread { session_id, unread } => Response::Session {
-            session: db(&s.database, |d| d.mark_session_unread(&session_id, unread))?,
+        Request::MarkSessionUnread {
+            session_id,
+            unread,
+            expected_last_event_seq,
+            expected_state_seq,
+        } => Response::Session {
+            session: db(&s.database, move |d| {
+                d.mark_session_unread_observed(
+                    &session_id,
+                    unread,
+                    expected_last_event_seq,
+                    expected_state_seq,
+                )
+            })?,
         },
         Request::ArchiveSession {
             session_id,
