@@ -351,6 +351,59 @@ it("opens the independent fixed-width Effort menu with 'auto' + '跟随 Agent' a
   expect(screen.queryByRole("menu", { name: "Reasoning effort" })).toBeNull();
 });
 
+it("shows the native default model on the closed trigger without changing its empty value", () => {
+  render(
+    <ModelSelector
+      value=""
+      options={[{ value: "", label: "default · GPT-6.1 Sol" }]}
+      onChange={vi.fn()}
+      effort={null}
+      levels={[]}
+      onEffortChange={vi.fn()}
+      disabled={false}
+    />,
+  );
+  const trigger = screen.getByRole("button", { name: "Model" });
+  expect(trigger.textContent).toContain("default · GPT-6.1 Sol");
+});
+
+it("marks only explicitly confirmed unavailable models and preserves unverified IDs", () => {
+  const view = render(
+    <ModelSelector
+      value="gemini-4-neon-high"
+      options={[]}
+      onChange={vi.fn()}
+      effort={null}
+      levels={[]}
+      onEffortChange={vi.fn()}
+      disabled={false}
+    />,
+  );
+  const trigger = screen.getByRole("button", { name: "Model" });
+  expect(trigger.textContent).toContain("gemini-4-neon-high");
+  expect(trigger.textContent).not.toContain("模型不可用");
+  view.rerender(
+    <ModelSelector
+      value="legacy-neon"
+      options={[
+        {
+          value: "legacy-neon",
+          label: "legacy-neon (unavailable)",
+          unavailable: true,
+        },
+      ]}
+      onChange={vi.fn()}
+      effort={null}
+      levels={[]}
+      onEffortChange={vi.fn()}
+      disabled={false}
+    />,
+  );
+  expect(trigger.textContent).toContain("模型不可用");
+  expect(trigger.textContent).not.toContain("legacy-neon");
+  expect(trigger.title).toContain("legacy-neon");
+});
+
 it("treats an empty variants list as a direct model choice", () => {
   const change = vi.fn();
   render(

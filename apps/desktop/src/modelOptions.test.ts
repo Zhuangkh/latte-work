@@ -24,6 +24,20 @@ describe("native model names", () => {
       },
     ]);
   });
+  it("shows the native default label without changing its empty selection value", () => {
+    expect(
+      modelOptions(
+        ["dev/gpt-6.1-sol"],
+        { "dev/gpt-6.1-sol": "GPT-6.1 Sol" },
+        true,
+        "dev/gpt-6.1-sol",
+      )[0],
+    ).toMatchObject({
+      value: "",
+      label: "default · GPT-6.1 Sol",
+      description: "dev/gpt-6.1-sol",
+    });
+  });
   it("keeps Traex display names without putting long native IDs beside them", () => {
     expect(
       modelOptions(

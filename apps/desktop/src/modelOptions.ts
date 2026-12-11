@@ -4,9 +4,18 @@ export function modelOptions(
   models: string[],
   labels?: Partial<Record<string, string>>,
   showAliases = true,
+  defaultModel?: string | null,
 ): SelectOption[] {
+  const nativeDefault =
+    defaultModel && models.includes(defaultModel)
+      ? labels?.[defaultModel]
+      : undefined;
   return [
-    { value: "", label: "default" },
+    {
+      value: "",
+      label: nativeDefault ? `default · ${nativeDefault}` : "default",
+      ...(nativeDefault && defaultModel ? { description: defaultModel } : {}),
+    },
     ...models.map((model) => ({
       value: model,
       label: labels?.[model] || model,

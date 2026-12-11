@@ -141,6 +141,20 @@ impl AppServer {
         }
     }
 
+    fn backend_variant<'a>(&self, config: &'a LaunchConfig) -> Option<&'a str> {
+        if !self.codex && config.provider.is_some() {
+            // App-managed Providers do not expose Traex Max metadata. Inherit
+            // the user's native variant only in CLI mode; otherwise a native
+            // `max` setting can reject every custom-provider model.
+            Some("standard")
+        } else {
+            config
+                .traex_model
+                .as_ref()
+                .map(|selection| selection.backend_variant.as_str())
+        }
+    }
+
     fn turn_params(&self, input: Value) -> Result<Value> {
         let config = self.config.as_ref().context("Agent 启动配置缺失")?;
         let mut params = json!({
@@ -156,8 +170,8 @@ impl AppServer {
                 .expect("object")
                 .remove("modelProvider");
         }
-        if let Some(selection) = &config.traex_model {
-            params["modelBackendVariant"] = json!(selection.backend_variant);
+        if let Some(variant) = self.backend_variant(config) {
+            params["modelBackendVariant"] = json!(variant);
         }
         Ok(params)
     }
@@ -490,8 +504,8 @@ impl AppServer {
         if self.side_read_only() {
             params["config"] = self.side_config.clone();
         }
-        if let Some(selection) = &config.traex_model {
-            params["config"]["model_backend_variant"] = json!(selection.backend_variant);
+        if let Some(variant) = self.backend_variant(config) {
+            params["config"]["model_backend_variant"] = json!(variant);
         }
         match config.permission_mode.as_deref() {
             Some("default") => {
@@ -3498,6 +3512,54 @@ mod tests {
                 "side-thread-1",
                 "核对侧聊分支配置\n\nAssistant reply:\n配置一致"
             ))
+        );
+    }
+
+    #[test]
+    fn managed_traex_provider_forces_standard_backend_variant() {
+        let provider = crate::providers::ResolvedProvider {
+            metadata: serde_json::from_value(json!({
+                "id": "p", "name": "Fixture", "protocol": "openai_chat",
+                "base_url": "http://127.0.0.1/v1", "model": "custom-model",
+                "auth": "none", "has_credential": false
+            }))
+            .unwrap(),
+            credential: String::new(),
+        };
+        for (codex, managed, native_variant, expected) in [
+            (false, true, None, Some("standard")),
+            (false, true, Some("max"), Some("standard")),
+            (false, false, None, None),
+            (false, false, Some("max"), Some("max")),
+            (true, true, None, None),
+        ] {
+            let mut config = config();
+            config.provider = managed.then(|| provider.clone());
+            config.traex_model = native_variant.map(|variant| ModelSelection {
+                model: "native-model".into(),
+                backend_variant: variant.into(),
+            });
+            let agent = AppServer {
+                codex,
+                config: Some(config),
+                thread: Some("thread-1".into()),
+                ..Default::default()
+            };
+            let params = agent.turn_params(json!([])).unwrap();
+            assert_eq!(params["modelBackendVariant"].as_str(), expected);
+        }
+
+        let mut config = config();
+        config.provider = Some(provider);
+        let mut agent = AppServer {
+            config: Some(config),
+            model_provider: Some("continue-fixture".into()),
+            ..Default::default()
+        };
+        let frames = encoded(&agent.open_thread().unwrap());
+        assert_eq!(
+            frames[0]["params"]["config"]["model_backend_variant"],
+            json!("standard")
         );
     }
 }

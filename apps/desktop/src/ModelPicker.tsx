@@ -12,6 +12,7 @@ import { modelOptions } from "./modelOptions";
 import { modelSelectionScope } from "./modelSelectionScope";
 import {
   ModelSelector,
+  type ModelOption,
   type ModelSelectorHandle,
   type ProviderMenuOption,
 } from "./ModelSelector";
@@ -148,6 +149,7 @@ export function ModelPicker({
   conversationKey,
   connected,
   settingsOpen,
+  isNewTask = false,
   preserveUnavailableModel = false,
   providerProtocols,
   providerLocked,
@@ -173,6 +175,7 @@ export function ModelPicker({
   conversationKey?: string;
   connected: boolean;
   settingsOpen: boolean;
+  isNewTask?: boolean;
   preserveUnavailableModel?: boolean;
   providerProtocols?: readonly ProviderProtocol[];
   providerLocked?: boolean;
@@ -915,9 +918,10 @@ export function ModelPicker({
     catalog?.models ?? [],
     catalog?.model_labels,
     agent === "claude" || catalog?.provider != null,
+    agent === "opencode" && isNewTask ? catalog?.default_model : null,
   ).filter((option) => catalog?.provider == null || option.value !== "");
 
-  const groupedOptions = options
+  const groupedOptions: ModelOption[] = options
     .filter(
       (option) =>
         !Object.values(catalog?.model_variants ?? {}).some((variants) =>
@@ -941,15 +945,16 @@ export function ModelPicker({
 
   if (
     value &&
-    catalog &&
+    freshCatalog &&
     providerFallback === undefined &&
-    !catalog.models.includes(value)
+    !freshCatalog.models.includes(value)
   ) {
     groupedOptions.push({
       value,
       label: `${value} (unavailable)`,
       contextWindow: undefined,
       variants: undefined,
+      unavailable: true,
     });
   }
 

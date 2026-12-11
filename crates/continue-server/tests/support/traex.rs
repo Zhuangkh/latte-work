@@ -129,8 +129,10 @@ async fn until_text(client: &mut Client, id: &str, text: &str) -> Vec<continue_p
             "expected text {text:?}, got {:?}: {events:?}",
             session.status
         );
+        // A queued successor can observe the preceding turn's Completed/Ready
+        // transition before it starts. The deadline still fails if no text arrives.
         assert!(
-            session.status.active(),
+            session.status.active() || matches!(session.status, Status::Ready | Status::Completed),
             "the session ended before text {text:?} arrived: {:?}",
             session.status
         );

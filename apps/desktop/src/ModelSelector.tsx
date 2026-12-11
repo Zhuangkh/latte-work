@@ -27,6 +27,7 @@ export interface ModelSelectorHandle {
 export type ModelOption = SelectOption & {
   contextWindow?: number | null;
   variants?: ModelOption[];
+  unavailable?: boolean;
 };
 
 export type ProviderMenuOption = {
@@ -98,22 +99,41 @@ function formatSupportedContexts(option: ModelOption): string {
 function closedModelTriggerLabel(
   options: ModelOption[],
   value: string,
-): string {
+): { label: string; title: string } {
+  if (!value) {
+    const defaultOption = options.find((option) => option.value === "");
+    return {
+      label: defaultOption?.label ?? "default",
+      title: defaultOption?.label ?? "default",
+    };
+  }
   for (const option of options) {
-    if (option.value === value) return option.label;
+    if (option.unavailable) {
+      if (option.value === value) {
+        return { label: "模型不可用", title: `模型不可用：${value}` };
+      }
+      continue;
+    }
+    if (option.value === value) {
+      return { label: option.label, title: option.label };
+    }
     if (option.variants?.length) {
       const matched = option.variants.find((v) => v.value === value);
       if (matched) {
         if (isContextTierOption(option) && is1MVariant(matched)) {
-          return option.label.endsWith("[1m]")
+          const label = option.label.endsWith("[1m]")
             ? option.label
             : `${option.label}[1m]`;
+          return { label, title: label };
         }
-        return `${option.label} / ${matched.label}`;
+        const label = `${option.label} / ${matched.label}`;
+        return { label, title: label };
       }
     }
   }
-  return value;
+  // Without a confirmed catalog (loading, refresh error, or provider auth),
+  // preserve the persisted ID rather than falsely declaring it unavailable.
+  return { label: value, title: value };
 }
 
 /**
@@ -300,7 +320,8 @@ export function ModelSelector({
     });
   }, [hint, submenuOpen]);
 
-  const selectedLabel = closedModelTriggerLabel(options, value);
+  const { label: selectedLabel, title: selectedTitle } =
+    closedModelTriggerLabel(options, value);
   const effortToken =
     effort && (levels.includes(effort) || canResetEffort) ? effort : "auto";
   const visibleOptions = status ? [] : options;
@@ -833,7 +854,7 @@ export function ModelSelector({
         type="button"
         className="select-trigger model-select-trigger"
         aria-label="Model"
-        title={selectedLabel}
+        title={selectedTitle}
         aria-haspopup="menu"
         aria-expanded={modelOpen}
         aria-controls={modelOpen ? id : undefined}

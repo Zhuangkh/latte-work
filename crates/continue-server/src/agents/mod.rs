@@ -11,6 +11,7 @@ mod codex_skills;
 pub use codex_skills::{CommandSkillCache, NativeSkillEntry};
 pub(crate) mod codex_title;
 mod opencode;
+mod process_io;
 mod titles;
 pub(crate) mod traex;
 pub use adapter::Sideband;

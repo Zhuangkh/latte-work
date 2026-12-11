@@ -1,18 +1,24 @@
-//! Prompt-free Cursor metadata; no status/login/empty-chat/model turns.
+//! Prompt-free Cursor metadata; no status/login requests or model turns.
+#[path = "model_catalog.rs"]
+mod model_catalog;
 #[cfg(test)]
 #[path = "metadata_permission_tests.rs"]
 mod permission_tests;
 use anyhow::{Context, Result, bail};
 use continue_protocol::{
-    AgentCommandKind, AgentEnvironment, AgentInfo, AgentPermissionMode, AgentSlashCommand, Effort,
-    Response, SkillInfo,
+    AgentCommandKind, AgentEnvironment, AgentInfo, AgentPermissionMode, AgentSlashCommand,
+    SkillInfo,
 };
-use std::{collections::BTreeMap, path::PathBuf, process::Stdio, time::Duration};
+use std::{path::PathBuf, process::Stdio, time::Duration};
 use tokio::io::AsyncReadExt;
+
+#[cfg(test)]
+use continue_protocol::{Effort, Response};
+#[cfg(test)]
+use std::collections::BTreeMap;
 
 const OUTPUT_LIMIT: u64 = 128 * 1024;
 const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
-const MAX_MODELS: usize = 256;
 
 #[derive(Debug)]
 struct CleanupUnconfirmed;
@@ -61,6 +67,7 @@ async fn spawn_output(
     path: Option<&str>,
     environment: &AgentEnvironment,
     deadline: Option<tokio::time::Instant>,
+    stdin_piped: bool,
 ) -> Result<(crate::runtime::Group, crate::redaction::Redactor)> {
     if deadline.is_some_and(|deadline| tokio::time::Instant::now() >= deadline) {
         bail!("Cursor 元数据读取超时");
@@ -79,7 +86,11 @@ async fn spawn_output(
         command
             .args(args)
             .envs(&environment.0)
-            .stdin(Stdio::null())
+            .stdin(if stdin_piped {
+                Stdio::piped()
+            } else {
+                Stdio::null()
+            })
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true)
@@ -110,7 +121,8 @@ async fn output_until(
     environment: &AgentEnvironment,
     deadline: Option<tokio::time::Instant>,
 ) -> Result<(String, tokio::time::Instant)> {
-    let (mut group, redactor) = spawn_output(binary, args, path, environment, deadline).await?;
+    let (mut group, redactor) =
+        spawn_output(binary, args, path, environment, deadline, false).await?;
     // Models/permissions retain their original five-second post-spawn read
     // window; discovery shares one deadline across every candidate and step.
     let deadline = deadline.unwrap_or_else(|| tokio::time::Instant::now() + PROBE_TIMEOUT);
@@ -485,87 +497,9 @@ pub(super) fn parse_permissions(help: &str) -> Result<Vec<AgentPermissionMode>> 
     }
     Ok(modes)
 }
-pub(crate) async fn models(
-    binary: &str,
-    path: Option<&str>,
-    selected: Option<&str>,
-    environment: &AgentEnvironment,
-) -> Result<Response> {
-    catalog(
-        &output(binary, &["models"], path, environment).await?,
-        selected,
-    )
-}
-pub(crate) async fn validate_selection(
-    binary: &str,
-    path: Option<&str>,
-    selected: Option<&str>,
-    effort: Option<Effort>,
-    environment: &AgentEnvironment,
-) -> Result<()> {
-    if effort.is_some() {
-        bail!("Cursor Agent 不支持独立 effort");
-    }
-    if let Some(selected) = selected {
-        let Response::Models { models, .. } = models(binary, path, None, environment).await? else {
-            unreachable!("Cursor catalog always returns Models")
-        };
-        if !models.iter().any(|model| model == selected) {
-            bail!("Cursor 原生模型不支持所选 ID");
-        }
-    }
-    Ok(())
-}
-pub(super) fn catalog(output: &str, _selected: Option<&str>) -> Result<Response> {
-    let mut lines = output
-        .lines()
-        .map(str::trim)
-        .filter(|line| !line.is_empty());
-    if lines.next() != Some("Available models") {
-        bail!("Cursor 未返回有效模型目录");
-    }
-    let mut models = Vec::new();
-    let mut labels = BTreeMap::new();
-    let mut default_model = None;
-    for line in lines {
-        if line.starts_with("Tip:") {
-            break;
-        }
-        let (id, label) = line.split_once(" - ").context("Cursor 模型目录行无效")?;
-        if id.is_empty()
-            || id.len() > 512
-            || id.chars().any(|c| c.is_control() || c.is_whitespace())
-            || label.is_empty()
-        {
-            bail!("Cursor 模型 ID/label 无效");
-        }
-        if labels.contains_key(id) || models.len() >= MAX_MODELS {
-            bail!("Cursor 模型目录重复或超出限制");
-        }
-        let label = if let Some(label) = label.strip_suffix(" (default)") {
-            if default_model.is_some() {
-                bail!("Cursor 模型目录包含多个 default");
-            }
-            default_model = Some(id.to_owned());
-            label
-        } else {
-            label
-        };
-        models.push(id.to_owned());
-        labels.insert(id.to_owned(), label.to_owned());
-    }
-    if models.is_empty() {
-        bail!("Cursor 模型目录为空");
-    }
-    Ok(Response::Models {
-        models,
-        provider: None,
-        default_model,
-        effort_levels: vec![],
-        model_labels: labels,
-        model_variants: None,
-    })
-}
+#[cfg(test)]
+pub(super) use model_catalog::{acp_catalog, catalog, include_legacy_selection};
+pub(crate) use model_catalog::{models, validate_selection};
 
 fn valid_cursor_slash_id(value: &str) -> bool {
     !value.is_empty()

@@ -1927,6 +1927,7 @@ export function Conversation({
                 conversationKey={effectiveConversationKey}
                 connected={connected}
                 settingsOpen={settingsOpen}
+                isNewTask={!session}
                 preserveUnavailableModel={!!session}
                 providerProtocols={agent?.provider_protocols}
                 providerLocked={!!session}
