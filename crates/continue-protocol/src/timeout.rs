@@ -139,6 +139,7 @@ pub fn rpc_tier(request: &Request) -> RpcTier {
         | Request::UpdateProject { .. }
         | Request::Models { .. }
         | Request::ModelsForProvider { .. }
+        | Request::ProjectAgentPermissions { .. }
         | Request::AgentPermissions { .. }
         | Request::AgentCommands { .. }
         | Request::SkillInfo { .. }

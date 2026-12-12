@@ -238,6 +238,7 @@ export class RealServerBridge {
       CONTINUE_TRAEX: path.join(fixtures, "traex.py"),
       CONTINUE_OPENCODE: path.join(fixtures, "opencode.py"),
       CONTINUE_CURSOR: path.join(fixtures, "cursor.py"),
+      CONTINUE_AGY: path.join(fixtures, "agy.py"),
     });
 
     const daemon = spawn(binary, ["serve", "--state-dir", stateDir], {

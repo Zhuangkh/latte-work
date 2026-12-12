@@ -4,11 +4,14 @@ import { Shield, ShieldAlert } from "lucide-react";
 import { request, message } from "./api";
 import { Select, type SelectOption } from "./Select";
 import type { AgentPermissionMode } from "./protocol";
+import { useModelConfigVersion } from "./modelConfigVersion";
 import { useStatusIssues } from "./statusNotices";
 
 export function PermissionPicker({
   hostId,
   agent,
+  projectId,
+  projectPath,
   connected,
   hidden,
   value,
@@ -19,6 +22,8 @@ export function PermissionPicker({
 }: {
   hostId: string;
   agent: string;
+  projectId?: string | null;
+  projectPath?: string | null;
   connected: boolean;
   hidden: boolean;
   value: string | null;
@@ -27,7 +32,15 @@ export function PermissionPicker({
   sideChat?: boolean;
   allowInherit?: boolean;
 }) {
-  const scope = JSON.stringify([hostId, agent]);
+  const configVersion = useModelConfigVersion(hostId, agent);
+  const scoped = agent === "agy";
+  const scope = JSON.stringify([
+    hostId,
+    agent,
+    scoped && projectId,
+    scoped && projectPath,
+    scoped && configVersion,
+  ]);
   const [loaded, setLoaded] = useState<{
     scope: string;
     modes: AgentPermissionMode[];
@@ -50,12 +63,20 @@ export function PermissionPicker({
   ]);
   const modes = loaded?.scope === scope ? loaded.modes : undefined;
   useEffect(() => {
-    if (!connected || hidden) return;
+    if (!connected || hidden || (scoped && !projectId)) {
+      setLoading(false);
+      return;
+    }
     let disposed = false;
     setLoaded(undefined);
     setFailure(undefined);
     setLoading(true);
-    void request(hostId, { method: "agent_permissions", agent })
+    void request(
+      hostId,
+      scoped && projectId
+        ? { method: "project_agent_permissions", agent, project_id: projectId }
+        : { method: "agent_permissions", agent },
+    )
       .then((result) => {
         if (result.kind !== "agent_permissions")
           throw new Error("此 Server 不支持权限设置，请更新后重试");
@@ -72,7 +93,7 @@ export function PermissionPicker({
     return () => {
       disposed = true;
     };
-  }, [hostId, agent, connected, hidden, retry]);
+  }, [hostId, agent, connected, hidden, retry, scope, scoped, projectId]);
   const current = modes?.find((mode) => mode.id === value);
   const known =
     Boolean(current) || (sideChat && allowInherit && value === "inherit");

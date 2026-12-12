@@ -107,6 +107,10 @@ pub enum Action {
         message: String,
     },
     Interrupted,
+    /// A terminal prompt response raced a cancel and explicitly did not confirm it.
+    InterruptUnconfirmed(String),
+    /// Invalidate the host token for a native request that is no longer actionable.
+    WithdrawApproval(String),
     Event(EventKind),
     /// Native background shell/task lifecycle; persisted separately from transcript events.
     BackgroundTask(continue_protocol::BackgroundTaskUpdate),

@@ -963,7 +963,7 @@ export function buildSessionPathIndex(
           toolOutputs.set(ev.id, { content: ev.content, seq: entry.seq });
         }
       }
-    } else if (ev.kind === "approval_resolved" && !ev.allow) {
+    } else if (ev.kind === "approval_resolved" && !ev.allow && !ev.expired) {
       if (!deniedApprovals.has(ev.request_id)) {
         deniedApprovals.set(ev.request_id, entry.seq);
       }

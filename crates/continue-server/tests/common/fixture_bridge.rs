@@ -17,6 +17,7 @@ pub fn prepare(directory: &Path, environment: &[(&str, &OsStr)], program: &Path)
         ("CONTINUE_CODEX", "codex.py"),
         ("CONTINUE_OPENCODE", "opencode.py"),
         ("CONTINUE_CURSOR", "cursor.py"),
+        ("CONTINUE_AGY", "agy.py"),
     ];
     let defaults = agents
         .into_iter()

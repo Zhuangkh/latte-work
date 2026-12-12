@@ -936,7 +936,8 @@ impl Client {
             bail!("连接已失效，请重新连接；任务不会自动重发");
         }
         let custom_environment = match request {
-            Request::ModelsForProvider { environment, .. } => !environment.is_empty(),
+            Request::ModelsForProvider { environment, .. }
+            | Request::ProjectAgentPermissions { environment, .. } => !environment.is_empty(),
             Request::Send { provider, .. }
             | Request::SendQueued { provider, .. }
             | Request::DeliverPeerSessionMessage { provider, .. }
@@ -1665,6 +1666,12 @@ where
 {
     let mut learned_session = None;
     let mut launch_target = match &request {
+        Request::ProjectAgentPermissions { agent, .. } => SessionLaunchTarget {
+            session_id: None,
+            agent: agent.clone(),
+            provider_selection: Some(continue_protocol::ProviderSelection::Cli),
+            provider_name: None,
+        },
         Request::Models {
             agent,
             provider_selection,
@@ -1839,6 +1846,7 @@ async fn request_with_launch_config(
         Request::ResumeMessageQueue { .. } | Request::DispatchQueuedMessage { .. }
     );
     let is_models = matches!(&request, Request::Models { .. });
+    let is_permissions = matches!(&request, Request::ProjectAgentPermissions { .. });
     let is_commands = matches!(&request, Request::AgentCommands { .. });
     let is_skill_info = matches!(&request, Request::SkillInfo { .. });
     let is_open = matches!(&request, Request::OpenAgentSession { .. });
@@ -1852,7 +1860,7 @@ async fn request_with_launch_config(
     {
         bail!("此 Server 不支持自定义 Agent 环境变量，请更新 Server 后重新连接；请求未发送");
     }
-    let config_digest = if is_models || is_skill_info {
+    let config_digest = if is_models || is_skill_info || is_permissions {
         None
     } else {
         turn_provider_digest(&config)
@@ -1867,6 +1875,16 @@ async fn request_with_launch_config(
     };
     let sent_full_provider = !matches!(wire_config, continue_protocol::TurnProvider::Cached { .. });
     let request = match request {
+        Request::ProjectAgentPermissions {
+            agent, project_id, ..
+        } => Request::ProjectAgentPermissions {
+            agent,
+            project_id,
+            environment: match config {
+                continue_protocol::TurnProvider::Configured { environment, .. } => environment,
+                _ => Default::default(),
+            },
+        },
         Request::AgentCommands {
             agent, project_id, ..
         } => Request::AgentCommands {
@@ -2008,6 +2026,7 @@ async fn request_with_launch_config(
     drop(client);
     match response {
         Response::Models { .. } if is_models => Ok(response),
+        Response::AgentPermissions { .. } if is_permissions => Ok(response),
         Response::AgentCommands { .. } if is_commands => Ok(response),
         Response::SkillInfo { .. } if is_skill_info => Ok(response),
         Response::Accepted { .. } | Response::MessageQueued { .. } if is_send => Ok(response),

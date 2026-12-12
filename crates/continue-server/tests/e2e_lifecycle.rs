@@ -202,7 +202,15 @@ async fn upgrade_local_coordinator_replaces_idle_build_once_for_concurrent_clien
     assert_eq!(hello_a["server_id"], hello_b["server_id"]);
     assert_eq!(hello_a["version"], 1);
     let agents = hello_a["agents"].as_array().unwrap();
-    assert_eq!(agents.len(), 5);
+    let mut ids: Vec<_> = agents
+        .iter()
+        .map(|agent| agent["id"].as_str().unwrap())
+        .collect();
+    ids.sort_unstable();
+    assert_eq!(
+        ids,
+        ["agy", "claude", "codex", "cursor", "opencode", "traex"]
+    );
     assert!(agents.iter().all(|agent| agent["available"] == true));
     assert_ne!(status["build_id"], "old-build");
 }

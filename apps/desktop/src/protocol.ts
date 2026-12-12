@@ -355,7 +355,15 @@ export type EventKind =
       tool: string;
       input: JsonValue;
     }
-  | { kind: "approval_resolved"; request_id: string; allow: boolean }
+  | {
+      kind: "approval_resolved";
+      request_id: string;
+      allow: boolean;
+      /**
+       * Native request withdrawn before the user answered.
+       */
+      expired?: boolean;
+    }
   | { kind: "state"; status: Status; message: string | null }
   | { kind: "notice"; text: string };
 export type QuestionOption = { label: string; description: string };
@@ -647,6 +655,7 @@ export type Request =
   | { method: "close_terminal"; terminal_id: string }
   | { method: "providers" }
   | { method: "agent_permissions"; agent: string }
+  | { method: "project_agent_permissions"; agent: string; project_id: string }
   | {
       method: "agent_commands";
       agent: string;

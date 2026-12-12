@@ -78,6 +78,10 @@ impl Host {
                 PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/opencode.py"),
             )
             .env(
+                "CONTINUE_AGY",
+                PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/agy.py"),
+            )
+            .env(
                 "CONTINUE_CURSOR",
                 PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/cursor.py"),
             )

@@ -565,6 +565,10 @@ pub enum EventKind {
     ApprovalResolved {
         request_id: String,
         allow: bool,
+        /// Native request withdrawn before the user answered.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        expired: Option<bool>,
     },
     State {
         status: Status,
@@ -903,6 +907,14 @@ pub enum Request {
     Providers,
     AgentPermissions {
         agent: String,
+    },
+    /// Project-dependent native modes. The native client supplies the host ENV snapshot.
+    ProjectAgentPermissions {
+        agent: String,
+        project_id: String,
+        #[serde(default, skip_serializing_if = "AgentEnvironment::is_empty")]
+        #[ts(skip)]
+        environment: AgentEnvironment,
     },
     AgentCommands {
         agent: String,

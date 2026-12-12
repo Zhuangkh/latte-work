@@ -3,6 +3,7 @@ import { act, cleanup, fireEvent, screen } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { HostConnectionError } from "./connectionErrors";
 import { renderWithStatus as render } from "./test/renderWithStatus";
+import { bumpAgentModelConfigVersion } from "./modelConfigVersion";
 import { PermissionPicker } from "./PermissionPicker";
 const mocks = vi.hoisted(() => ({ request: vi.fn() }));
 vi.mock("./api", () => ({ request: mocks.request, message: String }));
@@ -39,6 +40,71 @@ const catalog = {
     },
   ],
 };
+it("refreshes Antigravity modes for the active project and host environment", async () => {
+  mocks.request.mockResolvedValue(catalog);
+  const view = render(
+    <PermissionPicker {...props} agent="agy" projectId="first" />,
+  );
+  await act(async () => {});
+  expect(mocks.request).toHaveBeenLastCalledWith("local", {
+    method: "project_agent_permissions",
+    agent: "agy",
+    project_id: "first",
+  });
+  view.rerender(<PermissionPicker {...props} agent="agy" projectId="second" />);
+  await act(async () => {});
+  expect(mocks.request).toHaveBeenLastCalledWith("local", {
+    method: "project_agent_permissions",
+    agent: "agy",
+    project_id: "second",
+  });
+  const calls = mocks.request.mock.calls.length;
+  await act(async () => {
+    bumpAgentModelConfigVersion("local", "agy");
+  });
+  expect(mocks.request).toHaveBeenCalledTimes(calls + 1);
+});
+
+it("invalidates relocated Antigravity modes and ignores late replies for the same project ID", async () => {
+  const pending: ((result: unknown) => void)[] = [];
+  mocks.request.mockImplementation(
+    () => new Promise((resolve) => pending.push(resolve)),
+  );
+  const picker = (path: string, agent = "agy") => (
+    <PermissionPicker
+      {...props}
+      agent={agent}
+      projectId="same"
+      projectPath={path}
+      value="native-mode"
+    />
+  );
+  const view = render(picker("/first"));
+  await act(async () => pending[0](catalog));
+  expect(screen.getByRole("combobox").textContent).toContain(
+    "Agent 自定义权限",
+  );
+  view.rerender(picker("/second"));
+  expect(pending).toHaveLength(2);
+  expect(screen.getByRole("combobox").textContent).not.toContain(
+    "Agent 自定义权限",
+  );
+  view.rerender(picker("/third"));
+  await act(async () =>
+    pending[2]({
+      ...catalog,
+      modes: [{ ...catalog.modes[0], label: "迁移后权限" }],
+    }),
+  );
+  await act(async () => pending[1](catalog));
+  expect(screen.getByRole("combobox").textContent).toContain("迁移后权限");
+  expect(props.onChange).not.toHaveBeenCalled();
+  view.rerender(picker("/third", "claude"));
+  const calls = pending.length;
+  view.rerender(picker("/fourth", "claude"));
+  expect(pending).toHaveLength(calls);
+});
+
 it("renders native choices, supports keyboard selection and sends the original id", async () => {
   mocks.request.mockResolvedValue(catalog);
   const view = render(<PermissionPicker {...props} />);

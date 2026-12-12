@@ -192,7 +192,7 @@ machine. `agents/codex.rs` and `agents/traex.rs` own their native capabilities.
 Keep protocol order and wire messages in the implementation.
 Runtime consumes common actions and retains approval authorization, process
 supervision and persistence. Each opened conversation has a persistent actor;
-Claude, Codex, Traex and OpenCode also retain a native process. Cursor uses an
+Claude, Codex, Traex, OpenCode and Antigravity also retain a native process. Cursor uses an
 explicit per-turn transport: Open only prepares host context and does not claim a
 live native session. The additive `open_agent_session` and `close_agent_session`
 requests do not send prompts; they share the local/SSH implementation. Runtime
@@ -2156,6 +2156,18 @@ tool execution in the disposable project without a paid
 model API. `smoke-codex.py --live` optionally sends two small actual model turns;
 `--live-tools` also requests a file write in its disposable project. Fixture,
 localhost-upstream, actual model, native desktop and real SSH evidence are separate.
+
+## Antigravity CLI integration
+
+The `agy` adapter runs `agy acp --stdio` on the selected host. `CONTINUE_AGY` overrides the executable. It uses the host’s Antigravity login and native configuration. `agy acp --login` starts the CLI’s authentication flow. Restart the host server after installing the executable.
+
+ACP initialization negotiates protocol version 1. Continue keeps the process between compatible turns and persists the native session ID before writing the first prompt. Replacement processes prefer `session/resume` and use `session/load` when that is the advertised alternative. History updates during attachment are ignored. A failed attachment ends that attempt.
+
+Prompt-free catalog probes create an empty native session and close it. Model IDs come from the `model` config option. Select a model to query its `thought_level` choices. Permission modes and slash commands come from `availableModes` and `available_commands_update`. An explicit model is applied before the thinking level. Only user-selected modes trigger `session/set_mode`. The picker and admission probe use the project path and the host’s configured Agent environment. The cache key includes the executable stamp, project path and environment digest. Attachment verifies the mode against the live session. Each `session/request_permission` is tied to its session, outstanding prompt, tool call and JSON-RPC ID. The host expires its approval card when the tool finishes or the turn ends. A sparse request uses previously reported operation details for the same tool. Approval selects an advertised `allow_once`. Denial selects `reject_once` when available, otherwise it cancels the request.
+
+`e2e_agy` exercises the final server binary with the deterministic ACP fixture. It checks discovery alongside other agents, missing CLI and login errors, model and command catalogs, permission ownership, allow/deny, cancellation, process exit and resumption. Adapter unit tests cover the load fallback, stale grants, model confirmation and startup cancellation.
+
+A prompt-free smoke check with Antigravity CLI 1.5.27 confirmed ACP v1, model-specific thinking levels, four advertised modes, slash command updates and a second process attaching to the same empty session using `session/resume`. After closing the probe, the isolated profile listed zero saved sessions. A separate empty-profile probe with a loopback backend returned three modes and no model option. The fixture supplied the streamed replies and permission requests for the turn tests. Native desktop interaction and SSH execution still require separate smoke runs.
 
 ## OpenCode integration
 

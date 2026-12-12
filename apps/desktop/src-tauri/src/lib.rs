@@ -1066,7 +1066,9 @@ fn request_method_name(request: &Request) -> &'static str {
         Request::ProjectAgentSessions { .. } => "project_agent_sessions",
         Request::Sources { .. } => "sources",
         Request::AgentCommands { .. } => "agent_commands",
-        Request::AgentPermissions { .. } => "agent_permissions",
+        Request::AgentPermissions { .. } | Request::ProjectAgentPermissions { .. } => {
+            "agent_permissions"
+        }
         Request::Skills { .. } => "skills",
         Request::SkillDetail { .. } => "skill_detail",
         Request::SetSkillState { .. } => "set_skill_state",
@@ -1467,6 +1469,7 @@ async fn host_request(
     let response = if matches!(
         request,
         Request::AgentCommands { .. }
+            | Request::ProjectAgentPermissions { .. }
             | Request::SkillInfo { .. }
             | Request::Models { .. }
             | Request::Send { .. }

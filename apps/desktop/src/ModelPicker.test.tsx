@@ -378,50 +378,54 @@ it("uses Cursor native model metadata without guessing effort, context, aliases 
   );
 });
 
-it("shows the OpenCode native default only for a new task and preserves resumed-session default semantics", async () => {
-  mocks.request.mockResolvedValue({
-    kind: "models",
-    models: ["dev/gpt-6.1-sol"],
-    provider: null,
-    default_model: "dev/gpt-6.1-sol",
-    effort_levels: [],
-    model_labels: { "dev/gpt-6.1-sol": "GPT-6.1 Sol" },
-  });
-  const props = {
-    hostId: "local",
-    projectId: "p",
-    agent: "opencode",
-    connected: true,
-    settingsOpen: false,
-    isNewTask: true,
-    conversationKey: "new-task",
-    value: null,
-    onChange: vi.fn(),
-    effort: null,
-    onEffortChange: vi.fn(),
-    disabled: false,
-  };
-  const view = render(<ModelPicker {...props} />);
-  await act(async () => {});
-  const selectedOptions = () =>
-    (
-      mocks.selector.mock.calls.at(-1)![0] as {
-        options: { value: string; label: string }[];
-      }
-    ).options;
-  expect(selectedOptions()[0]).toMatchObject({
-    value: "",
-    label: "default · GPT-6.1 Sol",
-  });
-  view.rerender(
-    <ModelPicker {...props} isNewTask={false} conversationKey="session-1" />,
-  );
-  await act(async () => {});
-  expect(selectedOptions()[0]).toMatchObject({
-    value: "",
-    label: "default",
-  });
-});
+it.each(["opencode", "agy"])(
+  "shows the %s native default only for a new task and preserves resumed-session default semantics",
+  async (agent) => {
+    mocks.request.mockResolvedValue({
+      kind: "models",
+      models: ["dev/gpt-6.1-sol"],
+      provider: null,
+      default_model: "dev/gpt-6.1-sol",
+      effort_levels: [],
+      model_labels: { "dev/gpt-6.1-sol": "GPT-6.1 Sol" },
+    });
+    const props = {
+      hostId: "local",
+      projectId: "p",
+      agent,
+      connected: true,
+      settingsOpen: false,
+      isNewTask: true,
+      conversationKey: "new-task",
+      value: null,
+      onChange: vi.fn(),
+      effort: null,
+      onEffortChange: vi.fn(),
+      disabled: false,
+    };
+    const view = render(<ModelPicker {...props} />);
+    await act(async () => {});
+    const selectedOptions = () =>
+      (
+        mocks.selector.mock.calls.at(-1)![0] as {
+          options: { value: string; label: string }[];
+        }
+      ).options;
+    expect(selectedOptions()[0]).toMatchObject({
+      value: "",
+      label: "default · GPT-6.1 Sol",
+    });
+    expect(props.onChange).not.toHaveBeenCalled();
+    view.rerender(
+      <ModelPicker {...props} isNewTask={false} conversationKey="session-1" />,
+    );
+    await act(async () => {});
+    expect(selectedOptions()[0]).toMatchObject({
+      value: "",
+      label: "default",
+    });
+  },
+);
 
 it("presents Traex native names and sends the unchanged native ID when selected", async () => {
   mocks.request.mockResolvedValue({

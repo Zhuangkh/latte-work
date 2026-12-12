@@ -50,10 +50,17 @@ use agents::CommandSkillCache;
 
 type BinaryStamp = (u64, i64, i64, u64);
 
+#[derive(Hash, Eq, PartialEq)]
+struct PermissionProbeKey {
+    agent: String,
+    binary: BinaryStamp,
+    project_and_environment: Option<(String, String)>,
+}
+
 #[derive(Default)]
 struct ProbeCache {
     permissions: HashMap<
-        (String, BinaryStamp),
+        PermissionProbeKey,
         (
             std::time::Instant,
             Vec<continue_protocol::AgentPermissionMode>,
@@ -113,9 +120,19 @@ impl Service {
         &self,
         agent: &str,
         binary: &str,
+        context: Option<(&str, &providers::LaunchConfig)>,
         for_admission: bool,
     ) -> Result<Vec<continue_protocol::AgentPermissionMode>> {
-        let key = (agent.to_owned(), binary_stamp(binary));
+        let context = context.filter(|_| agent == "agy");
+        let scope = match context {
+            Some((path, config)) => Some((path.to_owned(), config.environment_fingerprint()?)),
+            None => None,
+        };
+        let key = PermissionProbeKey {
+            agent: agent.to_owned(),
+            binary: binary_stamp(binary),
+            project_and_environment: scope,
+        };
         if let Ok(mut cache) = self.probe_cache.lock() {
             if let Some((saved_at, modes)) = cache.permissions.get(&key)
                 && saved_at.elapsed() < Duration::from_secs(60)
@@ -136,7 +153,7 @@ impl Service {
         } else {
             "权限选项正在加载，请稍后重试"
         })?;
-        let modes = agents::permission_modes(agent, binary).await?;
+        let modes = agents::permission_modes(agent, binary, context).await?;
         if let Ok(mut cache) = self.probe_cache.lock()
             && cache.permissions.len() < 128
         {
@@ -169,9 +186,9 @@ impl Service {
         if !agents::has_native_models(agent) || config.provider.is_some() {
             return Ok(());
         }
-        // OpenCode validates its selection in the same ACP session that will
+        // These ACP adapters validate selections in the same session that will
         // run the prompt, before writing session/prompt. No second launch.
-        if agent == "opencode" {
+        if matches!(agent, "opencode" | "agy") {
             return Ok(());
         }
         let binary = self.agent_binary(agent).await?;
@@ -2215,7 +2232,9 @@ fn request_telemetry(request: &Request) -> (&'static str, Option<String>, Option
         }
         Request::Models { .. } => ("models", None, None),
         Request::ModelsForProvider { .. } => ("models_for_provider", None, None),
-        Request::AgentPermissions { .. } => ("agent_permissions", None, None),
+        Request::AgentPermissions { .. } | Request::ProjectAgentPermissions { .. } => {
+            ("agent_permissions", None, None)
+        }
         Request::AgentCommands { .. } => ("agent_commands", None, None),
         Request::Subagents { session_id, .. } => ("subagents", Some(session_id.clone()), None),
         Request::SubagentTranscript { session_id, .. } => {
@@ -2811,10 +2830,37 @@ async fn dispatch_admitted(
             .lock()
             .map_err(|_| anyhow::anyhow!("Provider 配置锁异常"))?
             .list(),
+        Request::ProjectAgentPermissions {
+            agent,
+            project_id,
+            environment,
+        } => {
+            let project = s.read_pool.read(move |d| d.project(&project_id)).await?;
+            let binary = s.agent_binary(&agent).await?;
+            let config = s
+                .providers
+                .lock()
+                .map_err(|_| anyhow::anyhow!("Provider 配置锁异常"))?
+                .turn_config(
+                    &agent,
+                    None,
+                    Some(continue_protocol::TurnProvider::Configured {
+                        provider: None,
+                        environment,
+                    }),
+                )?;
+            Response::AgentPermissions {
+                modes: s
+                    .cached_permission_modes(&agent, &binary, Some((&project.path, &config)), false)
+                    .await?,
+            }
+        }
         Request::AgentPermissions { agent } => {
             let binary = s.agent_binary(&agent).await?;
             Response::AgentPermissions {
-                modes: s.cached_permission_modes(&agent, &binary, false).await?,
+                modes: s
+                    .cached_permission_modes(&agent, &binary, None, false)
+                    .await?,
             }
         }
         Request::AgentCommands {
@@ -3957,13 +4003,19 @@ async fn dispatch_admitted(
                     "目标主机准入等待超时，消息未投递；请稍后重试".into(),
                 ));
             }
+            let (session, path) = db(&s.database, |d| {
+                let session = d.session(&session_id)?;
+                let path = d.project(&session.project_id)?.path;
+                Ok((session, path))
+            })?;
             if let Some(mode) = &permission_mode
                 && !(is_side_chat && mode == "inherit")
             {
+                let context = Some((path.as_str(), &launch_config));
                 let modes = match send_start_deadline {
                     Some(dl) => tokio::time::timeout_at(
                         dl,
-                        s.cached_permission_modes(&agent_id, &binary, true),
+                        s.cached_permission_modes(&agent_id, &binary, context, true),
                     )
                     .await
                     .map_err(|_| {
@@ -3973,7 +4025,10 @@ async fn dispatch_admitted(
                             "目标主机校验权限模式超时，消息未投递；请稍后重试".into(),
                         )
                     })??,
-                    None => s.cached_permission_modes(&agent_id, &binary, true).await?,
+                    None => {
+                        s.cached_permission_modes(&agent_id, &binary, context, true)
+                            .await?
+                    }
                 };
                 if !modes.iter().any(|item| &item.id == mode) {
                     return Err(runtime::reject_send(
@@ -3985,11 +4040,6 @@ async fn dispatch_admitted(
             }
             launch_config.permission_mode = permission_mode.clone();
             launch_config.effort = effort;
-            let (session, path) = db(&s.database, |d| {
-                let session = d.session(&session_id)?;
-                let path = d.project(&session.project_id)?.path;
-                Ok((session, path))
-            })?;
             if let Err(error) = validate_locked_session_provider(&session, &launch_config) {
                 return Err(runtime::reject_send(
                     &admission,

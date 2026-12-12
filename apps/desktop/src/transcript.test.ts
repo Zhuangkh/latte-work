@@ -214,6 +214,25 @@ describe("durable transcript projection", () => {
     ).toMatchObject({ resolved: true });
   });
 });
+it("marks a withdrawn tool approval expired while the turn stays active", () => {
+  expect(
+    transcript([
+      e(1, {
+        kind: "approval",
+        request_id: "a",
+        tool: "Read",
+        input: { path: "demo" },
+      }),
+      e(2, {
+        kind: "approval_resolved",
+        request_id: "a",
+        allow: false,
+        expired: true,
+      }),
+    ])[0],
+  ).toMatchObject({ resolved: true, decision: "expired" });
+});
+
 it("does not reactivate an interrupted approval when a later turn starts", () => {
   expect(
     transcript([

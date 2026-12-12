@@ -1900,6 +1900,8 @@ export function Conversation({
           toolbar={(submit, hasContent, localNavigation) => (
             <>
               <PermissionPicker
+                projectId={projectId}
+                projectPath={projectPath}
                 key={JSON.stringify([hostId, agentId])}
                 hostId={hostId}
                 agent={agentId}

@@ -918,7 +918,9 @@ export function ModelPicker({
     catalog?.models ?? [],
     catalog?.model_labels,
     agent === "claude" || catalog?.provider != null,
-    agent === "opencode" && isNewTask ? catalog?.default_model : null,
+    (agent === "opencode" || agent === "agy") && isNewTask
+      ? catalog?.default_model
+      : null,
   ).filter((option) => catalog?.provider == null || option.value !== "");
 
   const groupedOptions: ModelOption[] = options

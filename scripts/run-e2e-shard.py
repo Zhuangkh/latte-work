@@ -11,6 +11,7 @@ DEFAULT_TARGETS = (
     "e2e_codex",
     "e2e_traex",
     "e2e_opencode",
+    "e2e_agy",
     "e2e_cursor",
     "e2e_queue",
     "e2e_workspace",

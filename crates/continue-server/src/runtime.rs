@@ -1285,6 +1285,34 @@ impl TurnState {
                 }
                 Action::Ready => self.ready = true,
                 Action::Interrupted => {}
+                Action::InterruptUnconfirmed(_) => bail!("未处理的取消结果"),
+                Action::WithdrawApproval(native) => {
+                    let public = self
+                        .pending
+                        .iter()
+                        .find(|(_, (id, _, questions))| id == &native && questions.is_none())
+                        .map(|(public, _)| public.clone());
+                    if let Some(public) = public {
+                        self.pending.remove(&public);
+                        let last = self.pending.is_empty();
+                        let sid = session_id.to_owned();
+                        db_async(database, move |s| {
+                            s.event(
+                                &sid,
+                                EventKind::ApprovalResolved {
+                                    request_id: public,
+                                    allow: false,
+                                    expired: Some(true),
+                                },
+                            )?;
+                            if last && s.session(&sid)?.status == Status::Waiting {
+                                s.state(&sid, Status::Running, None)?;
+                            }
+                            Ok(())
+                        })
+                        .await?;
+                    }
+                }
                 Action::InputsConsumed(ids) => {
                     let sid = session_id.to_owned();
                     db_async(database, move |s| s.consume_forwarded(&sid, &ids)).await?
@@ -2088,6 +2116,12 @@ impl Process {
                 if let Some(reply) = self.rename_reply.take() {
                     let _ = reply.send(result);
                 }
+            } else if let Action::InterruptUnconfirmed(reason) = action {
+                self.interrupt_ack_pending = false;
+                self.stopping = false;
+                if let Some(reply) = self.stop_reply.take() {
+                    let _ = reply.send(Err(self.config.redact(&reason)));
+                }
             } else if let Action::ApprovalReply { id: native, result } = action {
                 let pending_reply = self.approval_replies.remove(&native);
                 match result {
@@ -2345,7 +2379,14 @@ impl Process {
     ) -> Result<()> {
         self.state.pending.remove(&request_id);
         db(database, |s| {
-            s.event(id, EventKind::ApprovalResolved { request_id, allow })?;
+            s.event(
+                id,
+                EventKind::ApprovalResolved {
+                    request_id,
+                    allow,
+                    expired: None,
+                },
+            )?;
             Ok(())
         })?;
         self.state_after_interaction(database, id)
@@ -4673,6 +4714,9 @@ pub async fn commands(
     Vec<continue_protocol::AgentSlashCommand>,
     Option<HashMap<String, agents::NativeSkillEntry>>,
 )> {
+    if agent == "agy" {
+        return Ok((agents::agy_commands(binary, path, config).await?, None));
+    }
     if agent == "opencode" {
         return Ok((agents::opencode_commands(binary, path, config).await?, None));
     }

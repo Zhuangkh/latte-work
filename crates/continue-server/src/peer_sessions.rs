@@ -6380,6 +6380,7 @@ mod tests {
                 EventKind::ApprovalResolved {
                     request_id: "apr-after-33k".into(),
                     allow: true,
+                    expired: None,
                 },
             )
             .unwrap();

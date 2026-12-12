@@ -1,5 +1,6 @@
 //! Protocol adapters translate native agent messages; they do not own storage or UI.
 mod adapter;
+mod agy;
 mod app_server;
 pub(crate) mod claude;
 mod claude_models;
@@ -17,7 +18,7 @@ pub(crate) mod traex;
 pub use adapter::Sideband;
 pub use adapter::{Action, AgentAdapter, AgentCommand, Input, TransportLifetime};
 pub(crate) mod cursor;
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 
 #[derive(Default)]
 struct ToolImages {
@@ -45,6 +46,7 @@ impl ToolImages {
         }
     }
 }
+pub(crate) use agy::commands as agy_commands;
 pub(crate) use cursor::commands as cursor_commands;
 pub(crate) use opencode::commands as opencode_commands;
 #[allow(clippy::too_many_arguments)]
@@ -217,6 +219,7 @@ pub async fn child_transcript(
 /// Concrete adapters are constructed only here; unsupported IDs never fall back.
 pub fn create(agent: &str) -> Result<Box<dyn AgentAdapter>> {
     match agent {
+        "agy" => Ok(Box::<agy::Agy>::default()),
         "cursor" => Ok(Box::<cursor::Cursor>::default()),
         "claude" => Ok(Box::<claude::Claude>::default()),
         "traex" => Ok(Box::<traex::Traex>::default()),
@@ -228,20 +231,21 @@ pub fn create(agent: &str) -> Result<Box<dyn AgentAdapter>> {
 
 /// Discovery and CLI identities stay implementation-owned.
 pub async fn discover() -> Vec<(String, continue_protocol::AgentInfo)> {
-    let (claude, traex, codex, opencode, cursor) = tokio::join!(
+    let (claude, traex, codex, opencode, cursor, agy) = tokio::join!(
         claude::discover(),
         traex::discover(),
         codex::discover(),
         opencode::discover(),
-        cursor::discover()
+        cursor::discover(),
+        agy::discover()
     );
-    vec![claude, traex, codex, opencode, cursor]
+    vec![claude, traex, codex, opencode, cursor, agy]
 }
 
 /// Protocol compatibility belongs to the adapter registry, never to presentation code.
 pub fn provider_protocols(agent: &str) -> Option<&'static [continue_protocol::ProviderProtocol]> {
     match agent {
-        "cursor" => Some(&[]),
+        "cursor" | "agy" => Some(&[]),
         "claude" => Some(&[continue_protocol::ProviderProtocol::AnthropicMessages]),
         "codex" => Some(&[continue_protocol::ProviderProtocol::OpenaiResponses]),
         "traex" | "opencode" => Some(&[
@@ -254,7 +258,7 @@ pub fn provider_protocols(agent: &str) -> Option<&'static [continue_protocol::Pr
 }
 
 pub fn has_native_models(agent: &str) -> bool {
-    matches!(agent, "codex" | "traex" | "opencode" | "cursor")
+    matches!(agent, "codex" | "traex" | "opencode" | "cursor" | "agy")
 }
 
 /// Prompt-free catalogs share probe bounds; each adapter owns its model semantics.
@@ -269,6 +273,7 @@ pub async fn native_models(
         "codex" => codex::models(binary, path, selected, environment).await,
         "traex" => traex::models(binary, path, selected, environment).await,
         "opencode" => opencode::models(binary, path, selected, environment).await,
+        "agy" => agy::models(binary, path, selected, environment).await,
         "cursor" => cursor::models(binary, path, selected, environment).await,
         _ => bail!("此 Agent 尚未实现原生模型目录：{agent}"),
     }
@@ -294,8 +299,13 @@ pub fn effort_levels(agent: &str, model: Option<&str>) -> &'static [continue_pro
 pub async fn permission_modes(
     agent: &str,
     binary: &str,
+    context: Option<(&str, &crate::providers::LaunchConfig)>,
 ) -> Result<Vec<continue_protocol::AgentPermissionMode>> {
     match agent {
+        "agy" => {
+            let (path, config) = context.context("请选择项目后读取 Antigravity 权限模式")?;
+            agy::permission_modes(binary, path, config).await
+        }
         "claude" => claude::permission_modes(binary).await,
         "traex" => traex::permission_modes(binary).await,
         "codex" => codex::permission_modes(binary).await,

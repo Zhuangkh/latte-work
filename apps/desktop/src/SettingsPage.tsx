@@ -58,6 +58,8 @@ export const SETTINGS_GROUPS: readonly SettingsTabGroup[] = [
           "claude",
           "codex",
           "opencode",
+          "agy",
+          "antigravity",
           "cursor",
           "traex",
           "环境变量",

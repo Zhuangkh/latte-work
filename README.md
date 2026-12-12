@@ -25,9 +25,12 @@ The React frontend never spawns processes or executes shell commands. Every host
 | **Codex** (`codex`) | Persistent app-server | OpenAI Responses | ✓ | ✓ | — |
 | **Traex** (`traex`) | Persistent app-server | Anthropic · OpenAI Chat & Responses | ✓ | ✓ | — |
 | **OpenCode 2.x** (`opencode`) | Persistent ACP | Anthropic · OpenAI Chat & Responses | — | ✓ | ✓ |
+| **Antigravity CLI** (`agy`) | Persistent ACP (`agy acp --stdio`) | Native CLI login only | — | ✓ | — |
 | **Cursor Agent** (`cursor-agent`) | Per-turn `--resume` | Native CLI login only | — | ✓ | — |
 
-When no App Provider is bound to an agent on a given host, Continue uses that host's native CLI login and configuration. Executable paths can be overridden on the host via `CONTINUE_{CLAUDE,CODEX,OPENCODE,CURSOR}`. Codex sessions also support isolated next-turn input suggestions (`Tab` to insert).
+When no App Provider is bound to an agent on a given host, Continue uses that host's native CLI login and configuration. Executable paths can be overridden on the host via `CONTINUE_{CLAUDE,CODEX,OPENCODE,CURSOR,AGY}`. Codex sessions also support isolated next-turn input suggestions (`Tab` to insert).
+
+To use Antigravity, install `agy` and complete its native login on the execution host (`agy acp --login`). Restart the host server, select **Antigravity CLI**, and choose a model, thinking level or mode if needed. The default selection follows the native session settings.
 
 ## Quick Start
 

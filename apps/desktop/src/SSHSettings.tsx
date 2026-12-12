@@ -422,8 +422,8 @@ export function SSHSettings({
           <li>
             在远端安装并登录所需 Agent，用 <code>claude --version</code> 或{" "}
             <code>traex --version</code>、<code>codex --version</code>、
-            <code>opencode --version</code> 检查。Server
-            与桌面端应从同一版本源码构建。
+            <code>opencode --version</code>、<code>agy --version</code>{" "}
+            检查。Server 与桌面端应从同一版本源码构建。
           </li>
           <li>
             在远端源码目录执行（需要 Rust 1.97 和 C 编译器）：

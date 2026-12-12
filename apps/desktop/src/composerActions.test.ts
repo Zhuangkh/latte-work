@@ -1,5 +1,22 @@
 import { expect, it } from "vitest";
-import { commandTitle, composerTrigger } from "./composerActions";
+import {
+  agentDisplayName,
+  commandTitle,
+  composerTrigger,
+  recognizedComposerCommands,
+} from "./composerActions";
+
+it("uses Antigravity’s advertised slash commands", () => {
+  expect(agentDisplayName("agy")).toBe("Antigravity CLI");
+  const entries = recognizedComposerCommands(
+    [{ name: "goal", description: "Set a goal", argument_hint: "objective" }],
+    "agy",
+    false,
+    false,
+  );
+  expect(entries.get("goal")?.argumentHint).toBe("objective");
+  expect(entries.has("compact")).toBe(false);
+});
 it.each(["", "前文 ", "前文   ", "前文\n", "前文\t", "前文　"])(
   "opens commands after the start or whitespace: %j",
   (prefix) => {

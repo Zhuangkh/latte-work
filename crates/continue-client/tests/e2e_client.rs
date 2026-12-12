@@ -67,6 +67,10 @@ for raw in sys.stdin:
             "side_chat_inherit_permission": True,
             "agents": [],
         }
+    elif method == "project_agent_permissions":
+        assert req["project_id"] == "p1" and req["agent"] == "agy"
+        assert req["environment"] == {"REGION": "sg"} and "provider" not in req
+        out = {"kind": "agent_permissions", "modes": []}
     elif method == "session":
         out = {
             "kind": "session",
@@ -100,6 +104,28 @@ for raw in sys.stdin:
                 .unwrap(),
         );
         assert_eq!(client.lock().await.server_id(), "srv-e2e");
+
+        let catalog = request_with_app_agent_config(
+            &client,
+            Request::ProjectAgentPermissions {
+                agent: "agy".into(),
+                project_id: "p1".into(),
+                environment: AgentEnvironment(BTreeMap::from([(
+                    "REGION".into(),
+                    "web-input".into(),
+                )])),
+            },
+            |agent| async move {
+                assert_eq!(agent, "agy");
+                Ok(TurnProvider::Configured {
+                    provider: None,
+                    environment: AgentEnvironment(BTreeMap::from([("REGION".into(), "sg".into())])),
+                })
+            },
+        )
+        .await
+        .unwrap();
+        assert!(matches!(catalog, Response::AgentPermissions { .. }));
 
         let resolve = |agent: String| async move {
             assert_eq!(agent, "claude");

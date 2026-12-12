@@ -12,7 +12,7 @@ DEVELOPMENT.md before changing build or runtime contracts.
 - React/TypeScript (`@continue/desktop`) owns presentation only. Never execute agents from the UI.
 - Local and SSH hosts use the same server protocol. Server has no GUI dependency.
 - Native agent wire details belong only in their respective `server/agents/*` adapters
-  (`claude`, `codex`, `traex`, `opencode`, `cursor`); Runtime consumes common actions only.
+  (`claude`, `codex`, `traex`, `opencode`, `cursor`, `agy`); Runtime consumes common actions only.
 - Unsupported agents/capabilities must fail explicitly; never simulate execution.
 - Run in an explicit feature worktree. Preserve unrelated files and local state.
 - No commit, push, release publication or destructive cleanup without authorization.
