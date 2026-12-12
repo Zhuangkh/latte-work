@@ -247,8 +247,8 @@ the subpixel:
      - Covers **95% of the interface**: sidebar navigation, topbars, welcome screen,
        assistant/SideChat Markdown headings & prose (`14.5px`, `line-height: 1.7`,
        with `strong` rendered at `600` in high-contrast `--color-text-strong`),
-       GFM data tables, composer controls, `ModelPicker` (`gemini-4-carbon / 1M`,
-       `跟随 Agent`), `AgentPicker` / `.agent-badge` (`Claude Code`), host labels
+       GFM data tables, composer controls, `ModelPicker` (`claude-opus[1m]`,
+       fixed-width `auto / high`), `AgentPicker` / `.agent-badge` (`Claude Code`), host labels
        (`Devbox`), status `<Badge>`s, turn elapsed summaries (`用时 53秒`), phase step
        counts (`· 71 步`), timestamps (`今天 16:43`), and usage readouts.
      - **"Dim the Ink, Keep the Weight" (`减色不减骨`)**: Navigation rows (`14px` top
@@ -326,19 +326,24 @@ To keep every page visually calm, dense, and cohesive:
      filter + `SettingsPane` content column) over the inert workbench
      (`Modal.tsx` focus/inert stack, opened via the Sidebar Settings action or `CmdOrCtrl+,`).
    - Grouped categories:
-     - **AI Capabilities**: `agents`, `providers`, `skills`
-     - **General**: `browser`, `ssh`, `archived`
+     - **AI Capabilities**: `environments`, `providers`, `skills`
+     - **General**: `browser`, `archived`
      - **Interface**: `appearance`, `shortcuts`
      - **About**: `about`
    - **Never stack a child form `<Dialog>` atop `SettingsPage`** (except transient
      system/SSH password prompts and skill detail/import dialogs). Entity-list
-     pages (`SSHSettings`, `ProviderSettings`, `AgentSettings`) start on a collapsed
-     `<CardList>` summary view and transition in-place into a **Drill-down Subview**
+     pages (`EnvironmentSettings`, `ProviderSettings`) start on a collapsed
+     `<CardList>` summary view and transition in-place into **Drill-down Subviews**
      (`52px` sticky breadcrumb header `< Parent / Edit Item` + scrollable
-     `.settings-subview-form` + `54px` sticky Save/Cancel footer).
-   - `AgentSettings` renders each detected CLI agent as a compact `<ItemRow>` with
-     an inline row-tail Provider `<Select size="sm">` and a collapsible `ENV`
-     drawer button (`环境变量` / `ENV · N`) inside the same `<CardList>`.
+     `.settings-subview-form` + optional `54px` sticky Save/Cancel footer, with
+     depth-stacked `Escape` focus restoration).
+   - `EnvironmentSettings` unifies execution machines (`本机` local machine and SSH
+     environments) and their installed Code Agents in one two-level hierarchy:
+     Level 1 lists all Environments (`+ 添加` SSH environment); Level 2 displays
+     the Environment's connection status/edit trigger alongside `<CardList>`
+     `<ItemRow>`s for installed Code Agents, each with an inline ghost Default
+     Provider `<Select size="sm">` (`CLI 默认` + protocol-compatible Providers)
+     and an `环境变量` (`ENV`) subview button.
 2. **Grouped `CardList` + `ItemRow` Over Per-Item Boulder Cards**:
    Never render a list of records (Agents, Archived Chats, SSH Hosts, Providers,
    Subagents) as separate `padding: 20px` cards or pre-expanded multi-footer
@@ -812,6 +817,37 @@ var(--color-border)`) `.activity-well` containers:
     - `Enter`: Immediately selects and attaches the highlighted file, directory
       chip, or slash command.
     - `Escape`: Dismisses the menu while preserving typed text.
+- **Composer Toolbar, Fixed-Size Model Popover, Independent Effort Picker & Compact Usage Card**:
+  - **Bottom Toolbar Topology (`.composer-toolbar`)**: Left side holds `+`
+    (`.composer-add`) + `PermissionPicker`; right side orders `UsageIndicator`
+    (`[◔]`, immediately left of the Model trigger) -> `Model` trigger ->
+    fixed-width `94px` `Reasoning effort` trigger (`SlidersHorizontal` +
+    `auto | low | medium | high | xhigh | max` + `ChevronDown`, preventing
+    horizontal layout jitter across effort switches) -> `ComposerAction`.
+  - **Model Trigger & Fixed `268 × 244px` Anchored Popover (`ModelSelector`)**:
+    - Closed trigger displays only the clean model display name or bracketed
+      `1M` context suffix (`claude-opus`, `claude-opus[1m]`), without Provider
+      prefixes.
+    - Opening anchors a fixed `268 × 244px` popover `6px` directly above the
+      Model trigger with hidden list scrollbars (`scrollbar-width: none`):
+      in New Chat (`!session`), the top header (`🔌 <Provider> ⌄`) toggles an
+      in-place searchable list of compatible Providers without resizing the
+      outer box; once Turn 1 locks the session's `ProviderSelection`, the top
+      header settles into a static non-interactive `.select-menu-title`.
+    - Model rows preserve dual `label` + muted raw-ID alias display when
+      different, reveal a side `.model-details-tooltip` (`支持的上下文：200K  1M` /
+      `200K` / `未提供`), and pair with a bottom `上下文` `<Segmented>` (`200K` /
+      `1M`) footer when `1M`-capable models are present.
+  - **Compact Context Usage Card (`UsageIndicator`)**: Displays only context
+    window utilization (`上下文` + `% 已用`, `4px` `.usage-track` when capacity is
+    known, `上下文用量`) and `缓存命中率`.
+  - **Scroll-Bounded Selection Toolbar & Main-Chat Default Focus**:
+    `AnnotatedMessage` anchors `.annotation-selection-menu` and
+    `AnnotationEditor` above short/upward selections and `8px` below the last
+    visible line of downward multi-line or top-clipped selections, clamped
+    strictly inside the enclosing scroll viewport; switching back to a
+    conversation via the Sidebar restores default focus to the Main Chat
+    composer rather than an open Side Chat pane.
 
 ### Interactive Diagram Whiteboard (`DiagramWhiteboard`, `asciiDiagram`, `mermaidDiagram`)
 

@@ -167,6 +167,8 @@ async fn cross_host_peer_bridge_cli_redaction_and_offline_snapshot_fallback() {
                 Request::CreateSession {
                     project_id: pid,
                     agent: "claude".into(),
+                    provider_selection: None,
+                    provider_name: None,
                 },
             )
             .await
@@ -703,6 +705,8 @@ async fn cross_host_peer_bridge_cli_redaction_and_offline_snapshot_fallback() {
         Request::CreateSession {
             project_id: visible_proj_id,
             agent: "claude".into(),
+            provider_selection: None,
+            provider_name: None,
         },
     )
     .await

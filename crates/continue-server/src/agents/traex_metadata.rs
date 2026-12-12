@@ -15,7 +15,7 @@ pub(in crate::agents) async fn output(binary: &str, args: &[&str]) -> Result<Str
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     let mut group = crate::runtime::Group::spawn(&mut command)?;
-    let result = tokio::time::timeout(Duration::from_secs(5), async {
+    let outcome = tokio::time::timeout(Duration::from_secs(5), async {
         let mut out = Vec::new();
         let mut err = Vec::new();
         let mut stdout = group
@@ -34,23 +34,22 @@ pub(in crate::agents) async fn output(binary: &str, args: &[&str]) -> Result<Str
         if out.len() + err.len() > 131072 {
             bail!("App-server 元数据超出限制");
         }
-        if !group.child.wait().await?.success() {
-            bail!("App-server 元数据读取失败，请检查 CLI 安装和登录状态");
-        }
+        #[cfg(unix)]
+        crate::agents::process_io::wait_for_exit_without_reaping(group.pid).await?;
+        // Waiting for the root leaves its descendants owned by the Windows Job.
+        #[cfg(windows)]
+        group.child.wait().await?;
         Ok(String::from_utf8(out)?)
     })
-    .await
-    .context("App-server 元数据读取超时")?;
-    if !crate::runtime::close_group(
-        &mut group,
-        tokio::time::Instant::now() + Duration::from_secs(4),
-        std::future::ready(true),
-    )
-    .await
-    {
-        bail!("App-server 探针清理未确认");
+    .await;
+    let status =
+        crate::agents::process_io::reap_child(&mut group, crate::agents::process_io::REAP_TIMEOUT)
+            .await?;
+    let output = outcome.context("App-server 元数据读取超时")??;
+    if !status.success() {
+        bail!("App-server 元数据读取失败，请检查 CLI 安装和登录状态");
     }
-    result
+    Ok(output)
 }
 
 pub(crate) async fn discover() -> (String, AgentInfo) {
@@ -186,10 +185,12 @@ pub(in crate::agents) async fn models_for_agent(
     if let Some(path) = path {
         command.current_dir(path);
     }
+    let redactor =
+        crate::redaction::for_command(&command, std::env::vars_os(), std::iter::empty::<String>());
     command
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null());
+        .stderr(Stdio::piped());
     let mut group = crate::runtime::Group::spawn(&mut command)?;
     let mut input = group
         .child
@@ -204,7 +205,16 @@ pub(in crate::agents) async fn models_for_agent(
             .context("App-server stdout missing")?,
         LinesCodec::new_with_max_length(1024 * 1024),
     );
-    let result = tokio::time::timeout(Duration::from_secs(12), async {
+    let mut stderr = group
+        .child
+        .stderr
+        .take()
+        .context("App-server stderr missing")?;
+    let stderr_task =
+        tokio::spawn(
+            async move { crate::agents::process_io::drain_bounded(&mut stderr, 131072).await },
+        );
+    let outcome = tokio::time::timeout(Duration::from_secs(12), async {
         rpc(
             &mut input,
             1,
@@ -272,19 +282,41 @@ pub(in crate::agents) async fn models_for_agent(
         }
         bail!("App-server 元数据消息超出限制")
     })
-    .await
-    .context("读取 App-server 模型超时")?;
-    if !crate::runtime::close_group(
+    .await;
+    let stderr_bytes = crate::agents::process_io::reap_probe(
         &mut group,
-        tokio::time::Instant::now() + Duration::from_secs(4),
-        std::future::ready(true),
+        stderr_task,
+        crate::agents::process_io::REAP_TIMEOUT,
     )
-    .await
-    {
-        bail!("App-server 探针清理未确认");
+    .await?;
+    let result = outcome.context("读取 App-server 模型超时")?;
+    let stderr = redactor.text(&String::from_utf8_lossy(&stderr_bytes));
+    diagnose_empty_catalog_auth(result, &stderr, codex)
+}
+
+fn diagnose_empty_catalog_auth(
+    result: Result<Response>,
+    stderr: &str,
+    codex: bool,
+) -> Result<Response> {
+    let empty_catalog = matches!(
+        &result,
+        Ok(Response::Models { models, .. }) if models.is_empty()
+    );
+    let auth_failure = [
+        "401 unauthorized",
+        "credential has expired",
+        "credentials have expired",
+        "token has expired",
+    ]
+    .iter()
+    .any(|marker| stderr.to_ascii_lowercase().contains(marker));
+    if !codex && empty_catalog && auth_failure {
+        bail!("Traex 登录凭证已过期或无效，请重新登录 Traex CLI 后刷新模型列表");
     }
     result
 }
+
 fn codex_catalog(mut entries: Vec<Value>, selected: Option<&str>) -> Result<Response> {
     // Catalog row IDs may differ from the model slug accepted by turn/start.
     // Hidden rows never reach the picker; an incomplete hidden row must not
@@ -533,5 +565,134 @@ mod tests {
             panic!()
         };
         assert_eq!(effort_levels, [Effort::High]);
+    }
+
+    #[test]
+    fn expired_traex_credentials_are_not_hidden_behind_an_empty_catalog() {
+        let empty = || catalog(&[], None);
+        let diagnosed = diagnose_empty_catalog_auth(
+            empty(),
+            "401 Unauthorized: The authentication credential has expired; sign in again.",
+            false,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(diagnosed.contains("登录凭证已过期或无效"));
+        assert!(!diagnosed.contains("sign in again"));
+
+        assert!(diagnose_empty_catalog_auth(empty(), "rate limit exceeded", false).is_ok());
+        assert!(diagnose_empty_catalog_auth(empty(), "HTTP 401 Unauthorized", false).is_err());
+        assert!(
+            diagnose_empty_catalog_auth(empty(), "401 Unauthorized: credential expired", true,)
+                .is_ok()
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn escaped_stderr_descendant_cannot_delay_traex_or_codex_cleanup() {
+        for codex in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let binary = dir.path().join("app-server-fixture");
+            let body = r#"#!/usr/bin/env python3
+import json
+import os
+import pathlib
+import subprocess
+import sys
+
+sys.stdin.readline()
+print(json.dumps({"jsonrpc": "2.0", "id": 1, "result": {}}), flush=True)
+for line in sys.stdin:
+    message = json.loads(line)
+    if message.get("id") != 2:
+        continue
+    child = subprocess.Popen(["sleep", "30"], start_new_session=True)
+    pathlib.Path(os.environ["CONTINUE_TEST_DESCENDANT_PID"]).write_text(str(child.pid), encoding="ascii")
+    print(json.dumps({"jsonrpc": "2.0", "id": 2, "result": {
+        "data": [{"id": "model", "model": "model", "displayName": "Model", "isDefault": True}],
+        "nextCursor": None,
+    }}), flush=True)
+    break
+"#;
+            std::fs::write(&binary, body).unwrap();
+            use std::os::unix::fs::PermissionsExt;
+            let mut permissions = std::fs::metadata(&binary).unwrap().permissions();
+            permissions.set_mode(0o755);
+            std::fs::set_permissions(&binary, permissions).unwrap();
+
+            let pid_file = dir.path().join("descendant.pid");
+            let environment = continue_protocol::AgentEnvironment(BTreeMap::from([(
+                "CONTINUE_TEST_DESCENDANT_PID".to_owned(),
+                pid_file.to_string_lossy().into_owned(),
+            )]));
+            let result = tokio::time::timeout(
+                Duration::from_secs(5),
+                models_for_agent(
+                    binary.to_str().unwrap(),
+                    Some(dir.path().to_str().unwrap()),
+                    None,
+                    codex,
+                    &environment,
+                ),
+            )
+            .await;
+            let descendant_pid: i32 = std::fs::read_to_string(&pid_file).unwrap().parse().unwrap();
+            let _ = nix::sys::signal::kill(
+                nix::unistd::Pid::from_raw(descendant_pid),
+                nix::sys::signal::Signal::SIGKILL,
+            );
+            let result = result.unwrap_or_else(|_| panic!("cleanup hung for codex={codex}"));
+            let error = result.unwrap_err().to_string();
+            assert!(error.contains("stderr 读取回收超时"), "{error}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn successful_version_probe_waits_for_shutdown_and_kills_group() {
+        let dir = tempfile::tempdir().unwrap();
+        let binary = dir.path().join("version-fixture");
+        let descendant_file = dir.path().join("descendant.pid");
+        let body = r#"#!/bin/sh
+printf 'fixture-version\n'
+sleep 30 >/dev/null 2>&1 &
+printf '%s\n' "$!" > "${0%/*}/descendant.pid"
+exec >/dev/null 2>&1
+sleep 0.2
+exit 0
+"#;
+        std::fs::write(&binary, body).unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        let mut permissions = std::fs::metadata(&binary).unwrap().permissions();
+        permissions.set_mode(0o755);
+        std::fs::set_permissions(&binary, permissions).unwrap();
+
+        let result = output(binary.to_str().unwrap(), &["--version"]).await;
+        let descendant_pid: i32 = std::fs::read_to_string(&descendant_file)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        let pid_alive = || {
+            !matches!(
+                nix::sys::signal::kill(nix::unistd::Pid::from_raw(descendant_pid), None,),
+                Err(nix::errno::Errno::ESRCH)
+            )
+        };
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while pid_alive() && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let alive = pid_alive();
+        if alive {
+            let _ = nix::sys::signal::kill(
+                nix::unistd::Pid::from_raw(descendant_pid),
+                nix::sys::signal::Signal::SIGKILL,
+            );
+        }
+        let output = result.expect("probe should allow normal delayed shutdown");
+        assert_eq!(output, "fixture-version\n");
+        assert!(!alive, "version probe left a same-group descendant alive");
     }
 }

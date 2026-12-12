@@ -1,0 +1,558 @@
+{
+  "side": {
+    "baseline": {
+      "kind": "session_states",
+      "patches": [],
+      "reset": true,
+      "runtime_seq": 0,
+      "server_id": "fixture-srv",
+      "state_seq": 11,
+      "upserts": [
+        {
+          "background_unread_seq": 0.0,
+          "last_event_seq": 3,
+          "session": {
+            "agent": "claude",
+            "archived": false,
+            "created_at": 1796885396949.0,
+            "custom_title": false,
+            "effort": null,
+            "id": "s",
+            "model": null,
+            "native_id": "review-fixture",
+            "permission_mode": null,
+            "pinned_at": null,
+            "project_id": "p",
+            "status": "completed",
+            "title": "main",
+            "title_requested": false,
+            "unread": false
+          },
+          "unread_seq": 7.0,
+          "updated_at": 1796885396956.0
+        }
+      ]
+    },
+    "first": {
+      "kind": "session_states",
+      "patches": [
+        {
+          "archived": false,
+          "background_unread_seq": 0.0,
+          "id": "s",
+          "last_event_seq": 3,
+          "native_id": "review-fixture",
+          "project_id": "p",
+          "status": "completed",
+          "unread": true,
+          "unread_seq": 17.0,
+          "updated_at": 1796885396956.0
+        }
+      ],
+      "reset": false,
+      "runtime_seq": 0,
+      "server_id": "fixture-srv",
+      "state_seq": 17,
+      "upserts": [
+        {
+          "background_unread_seq": 0.0,
+          "last_event_seq": 6,
+          "session": {
+            "agent": "claude",
+            "archived": false,
+            "created_at": 1796885396968.0,
+            "custom_title": false,
+            "effort": null,
+            "id": "side-B",
+            "model": null,
+            "native_id": null,
+            "parent_session_id": "s",
+            "permission_mode": null,
+            "pinned_at": null,
+            "project_id": "p",
+            "status": "completed",
+            "title": "first side",
+            "title_requested": false,
+            "unread": true
+          },
+          "unread_seq": 15.0,
+          "updated_at": 1796885396979.0
+        }
+      ]
+    },
+    "main_events": [
+      {
+        "at": 1796885396956.0,
+        "event": { "kind": "user", "request_id": "main-r", "text": "main" },
+        "seq": 1.0,
+        "session_id": "s"
+      },
+      {
+        "at": 1796885396957.0,
+        "event": { "kind": "state", "message": null, "status": "running" },
+        "seq": 2.0,
+        "session_id": "s"
+      },
+      {
+        "at": 1796885396966.0,
+        "event": { "kind": "state", "message": null, "status": "completed" },
+        "seq": 3.0,
+        "session_id": "s"
+      }
+    ],
+    "parent": "s",
+    "project": "p",
+    "running": {
+      "kind": "session_states",
+      "patches": [
+        {
+          "archived": false,
+          "background_unread_seq": 0.0,
+          "id": "s",
+          "last_event_seq": 3,
+          "native_id": "review-fixture",
+          "project_id": "p",
+          "side_chat_status": "running",
+          "status": "completed",
+          "unread": false,
+          "unread_seq": 7.0,
+          "updated_at": 1796885396956.0
+        }
+      ],
+      "reset": false,
+      "runtime_seq": 0,
+      "server_id": "fixture-srv",
+      "state_seq": 14,
+      "upserts": [
+        {
+          "background_unread_seq": 0.0,
+          "last_event_seq": 5,
+          "session": {
+            "agent": "claude",
+            "archived": false,
+            "created_at": 1796885396968.0,
+            "custom_title": false,
+            "effort": null,
+            "id": "side-B",
+            "model": null,
+            "native_id": null,
+            "parent_session_id": "s",
+            "permission_mode": null,
+            "pinned_at": null,
+            "project_id": "p",
+            "status": "running",
+            "title": "first side",
+            "title_requested": false,
+            "unread": false
+          },
+          "unread_seq": 0.0,
+          "updated_at": 1796885396979.0
+        }
+      ]
+    },
+    "second": {
+      "kind": "session_states",
+      "patches": [
+        {
+          "archived": false,
+          "background_unread_seq": 0.0,
+          "id": "s",
+          "last_event_seq": 3,
+          "native_id": "review-fixture",
+          "project_id": "p",
+          "status": "completed",
+          "unread": true,
+          "unread_seq": 17.0,
+          "updated_at": 1796885396956.0
+        }
+      ],
+      "reset": false,
+      "runtime_seq": 0,
+      "server_id": "fixture-srv",
+      "state_seq": 22,
+      "upserts": [
+        {
+          "background_unread_seq": 0.0,
+          "last_event_seq": 9,
+          "session": {
+            "agent": "claude",
+            "archived": false,
+            "created_at": 1796885396968.0,
+            "custom_title": false,
+            "effort": null,
+            "id": "side-B",
+            "model": null,
+            "native_id": null,
+            "parent_session_id": "s",
+            "permission_mode": null,
+            "pinned_at": null,
+            "project_id": "p",
+            "status": "completed",
+            "title": "first side",
+            "title_requested": false,
+            "unread": true
+          },
+          "unread_seq": 21.0,
+          "updated_at": 1796885396990.0
+        }
+      ]
+    },
+    "side": "side-B"
+  },
+  "coalesced": {
+    "after": [
+      {
+        "at": 1796885397188.0,
+        "event": { "kind": "user", "request_id": "main-turn", "text": "main" },
+        "seq": 1.0,
+        "session_id": "s"
+      },
+      {
+        "at": 1796885397188.0,
+        "event": { "kind": "state", "message": null, "status": "running" },
+        "seq": 2.0,
+        "session_id": "s"
+      },
+      {
+        "at": 1796885397202.0,
+        "event": { "kind": "text", "text": "main done" },
+        "seq": 3.0,
+        "session_id": "s"
+      },
+      {
+        "at": 1796885397205.0,
+        "event": { "kind": "state", "message": null, "status": "completed" },
+        "seq": 4.0,
+        "session_id": "s"
+      }
+    ],
+    "after_row": {
+      "agent": "claude",
+      "archived": false,
+      "created_at": 1796885397186.0,
+      "custom_title": false,
+      "effort": null,
+      "id": "s",
+      "model": null,
+      "native_id": null,
+      "permission_mode": null,
+      "pinned_at": null,
+      "project_id": "p",
+      "status": "completed",
+      "title": "main",
+      "title_requested": false,
+      "unread": true
+    },
+    "baseline": {
+      "kind": "session_states",
+      "patches": [],
+      "reset": true,
+      "runtime_seq": 0,
+      "server_id": "fixture-srv",
+      "state_seq": 5,
+      "upserts": [
+        {
+          "background_unread_seq": 0.0,
+          "last_event_seq": 2,
+          "session": {
+            "agent": "claude",
+            "archived": false,
+            "created_at": 1796885397186.0,
+            "custom_title": false,
+            "effort": null,
+            "id": "s",
+            "model": null,
+            "native_id": null,
+            "permission_mode": null,
+            "pinned_at": null,
+            "project_id": "p",
+            "status": "running",
+            "title": "main",
+            "title_requested": false,
+            "unread": false
+          },
+          "unread_seq": 0.0,
+          "updated_at": 1796885397188.0
+        }
+      ]
+    },
+    "before": [
+      {
+        "at": 1796885397188.0,
+        "event": { "kind": "user", "request_id": "main-turn", "text": "main" },
+        "seq": 1.0,
+        "session_id": "s"
+      },
+      {
+        "at": 1796885397188.0,
+        "event": { "kind": "state", "message": null, "status": "running" },
+        "seq": 2.0,
+        "session_id": "s"
+      }
+    ],
+    "before_row": {
+      "agent": "claude",
+      "archived": false,
+      "created_at": 1796885397186.0,
+      "custom_title": false,
+      "effort": null,
+      "id": "s",
+      "model": null,
+      "native_id": null,
+      "permission_mode": null,
+      "pinned_at": null,
+      "project_id": "p",
+      "status": "running",
+      "title": "main",
+      "title_requested": false,
+      "unread": false
+    },
+    "current": {
+      "agent": "claude",
+      "archived": false,
+      "created_at": 1796885397186.0,
+      "custom_title": false,
+      "effort": null,
+      "id": "s",
+      "model": null,
+      "native_id": null,
+      "permission_mode": null,
+      "pinned_at": null,
+      "project_id": "p",
+      "status": "completed",
+      "title": "main",
+      "title_requested": false,
+      "unread": false
+    },
+    "early": {
+      "agent": "claude",
+      "archived": false,
+      "created_at": 1796885397186.0,
+      "custom_title": false,
+      "effort": null,
+      "id": "s",
+      "model": null,
+      "native_id": null,
+      "permission_mode": null,
+      "pinned_at": null,
+      "project_id": "p",
+      "status": "completed",
+      "title": "main",
+      "title_requested": false,
+      "unread": true
+    },
+    "parent": "s",
+    "project": "p",
+    "update": {
+      "kind": "session_states",
+      "patches": [],
+      "reset": false,
+      "runtime_seq": 0,
+      "server_id": "fixture-srv",
+      "state_seq": 9,
+      "upserts": [
+        {
+          "background_unread_seq": 9.0,
+          "last_event_seq": 4,
+          "session": {
+            "agent": "claude",
+            "archived": false,
+            "created_at": 1796885397186.0,
+            "custom_title": false,
+            "effort": null,
+            "id": "s",
+            "model": null,
+            "native_id": null,
+            "permission_mode": null,
+            "pinned_at": null,
+            "project_id": "p",
+            "status": "completed",
+            "title": "main",
+            "title_requested": false,
+            "unread": true
+          },
+          "unread_seq": 9.0,
+          "updated_at": 1796885397202.0
+        }
+      ]
+    }
+  },
+  "main": {
+    "after": [
+      {
+        "at": 1796885396965.0,
+        "event": { "kind": "user", "request_id": "main-turn", "text": "main" },
+        "seq": 1.0,
+        "session_id": "s"
+      },
+      {
+        "at": 1796885396967.0,
+        "event": { "kind": "state", "message": null, "status": "running" },
+        "seq": 2.0,
+        "session_id": "s"
+      },
+      {
+        "at": 1796885396972.0,
+        "event": { "kind": "text", "text": "main done" },
+        "seq": 3.0,
+        "session_id": "s"
+      },
+      {
+        "at": 1796885396977.0,
+        "event": { "kind": "state", "message": null, "status": "completed" },
+        "seq": 4.0,
+        "session_id": "s"
+      }
+    ],
+    "after_row": {
+      "agent": "claude",
+      "archived": false,
+      "created_at": 1796885396956.0,
+      "custom_title": false,
+      "effort": null,
+      "id": "s",
+      "model": null,
+      "native_id": null,
+      "permission_mode": null,
+      "pinned_at": null,
+      "project_id": "p",
+      "status": "completed",
+      "title": "main",
+      "title_requested": false,
+      "unread": true
+    },
+    "baseline": {
+      "kind": "session_states",
+      "patches": [],
+      "reset": true,
+      "runtime_seq": 0,
+      "server_id": "fixture-srv",
+      "state_seq": 5,
+      "upserts": [
+        {
+          "background_unread_seq": 0.0,
+          "last_event_seq": 2,
+          "session": {
+            "agent": "claude",
+            "archived": false,
+            "created_at": 1796885396956.0,
+            "custom_title": false,
+            "effort": null,
+            "id": "s",
+            "model": null,
+            "native_id": null,
+            "permission_mode": null,
+            "pinned_at": null,
+            "project_id": "p",
+            "status": "running",
+            "title": "main",
+            "title_requested": false,
+            "unread": false
+          },
+          "unread_seq": 0.0,
+          "updated_at": 1796885396965.0
+        }
+      ]
+    },
+    "before": [
+      {
+        "at": 1796885396965.0,
+        "event": { "kind": "user", "request_id": "main-turn", "text": "main" },
+        "seq": 1.0,
+        "session_id": "s"
+      },
+      {
+        "at": 1796885396967.0,
+        "event": { "kind": "state", "message": null, "status": "running" },
+        "seq": 2.0,
+        "session_id": "s"
+      }
+    ],
+    "before_row": {
+      "agent": "claude",
+      "archived": false,
+      "created_at": 1796885396956.0,
+      "custom_title": false,
+      "effort": null,
+      "id": "s",
+      "model": null,
+      "native_id": null,
+      "permission_mode": null,
+      "pinned_at": null,
+      "project_id": "p",
+      "status": "running",
+      "title": "main",
+      "title_requested": false,
+      "unread": false
+    },
+    "current": {
+      "agent": "claude",
+      "archived": false,
+      "created_at": 1796885396956.0,
+      "custom_title": false,
+      "effort": null,
+      "id": "s",
+      "model": null,
+      "native_id": null,
+      "permission_mode": null,
+      "pinned_at": null,
+      "project_id": "p",
+      "status": "completed",
+      "title": "main",
+      "title_requested": false,
+      "unread": false
+    },
+    "early": {
+      "agent": "claude",
+      "archived": false,
+      "created_at": 1796885396956.0,
+      "custom_title": false,
+      "effort": null,
+      "id": "s",
+      "model": null,
+      "native_id": null,
+      "permission_mode": null,
+      "pinned_at": null,
+      "project_id": "p",
+      "status": "completed",
+      "title": "main",
+      "title_requested": false,
+      "unread": true
+    },
+    "parent": "s",
+    "project": "p",
+    "update": {
+      "kind": "session_states",
+      "patches": [],
+      "reset": false,
+      "runtime_seq": 0,
+      "server_id": "fixture-srv",
+      "state_seq": 8,
+      "upserts": [
+        {
+          "background_unread_seq": 0.0,
+          "last_event_seq": 4,
+          "session": {
+            "agent": "claude",
+            "archived": false,
+            "created_at": 1796885396956.0,
+            "custom_title": false,
+            "effort": null,
+            "id": "s",
+            "model": null,
+            "native_id": null,
+            "permission_mode": null,
+            "pinned_at": null,
+            "project_id": "p",
+            "status": "completed",
+            "title": "main",
+            "title_requested": false,
+            "unread": true
+          },
+          "unread_seq": 7.0,
+          "updated_at": 1796885396972.0
+        }
+      ]
+    }
+  }
+}

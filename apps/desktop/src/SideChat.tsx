@@ -36,10 +36,12 @@ import {
 } from "./sideWritePrompts";
 import { LIVE_POLL_MS } from "./usePollingSnapshot";
 import {
+  consumeSideChatFocusRequest,
   readWorkspace,
   setSideChatDraft,
   setSideChatTitle,
   sideChatId,
+  useWorkspaceState,
 } from "./workspaceState";
 import {
   publishSideChatSession,
@@ -625,13 +627,16 @@ function SideChatPane({
         (turnSubmitted ||
           effectiveSession?.status === "running" ||
           effectiveSession?.status === "waiting")));
+  const [workspace] = useWorkspaceState(workspaceId);
   const enabled = active && connected && supported;
   const shouldPoll =
     (active || unsettledFirstTurn) && connected && supported && !serverChanged;
   useEffect(() => {
     if (!enabled) return;
-    setFocus((v) => v + 1);
-  }, [enabled]);
+    if (consumeSideChatFocusRequest(workspaceId, sideId) > 0) {
+      setFocus((v) => v + 1);
+    }
+  }, [enabled, workspaceId, sideId, workspace]);
 
   useEffect(() => {
     if (!shouldPoll || busy || isDraft) return;
@@ -980,6 +985,10 @@ function SideChatPane({
     effectiveSession?.status === "running" ||
     effectiveSession?.status === "waiting";
   const disabled = !canInteract || busy || parent.archived;
+  const lockedProviderSelection =
+    effectiveSession?.provider_selection ?? parent.provider_selection ?? null;
+  const lockedProviderName =
+    effectiveSession?.provider_name ?? parent.provider_name ?? null;
   const modelReady =
     modelReadiness?.scope ===
       modelSelectionScope(
@@ -989,6 +998,7 @@ function SideChatPane({
         model,
         effort,
         projectPath,
+        lockedProviderSelection,
       ) && modelReadiness.ready;
   function submit(prompt: string) {
     if (
@@ -1407,6 +1417,7 @@ function SideChatPane({
           projectId={parent.project_id}
           projectPath={projectPath}
           sessionId={effectiveSession?.id}
+          providerSelection={lockedProviderSelection}
           connected={connected}
           hidden={!active || (!isDraft && !effectiveSession)}
           disabled={parent.archived}
@@ -1446,6 +1457,9 @@ function SideChatPane({
                 connected={connected}
                 settingsOpen={!active || (!isDraft && !effectiveSession)}
                 preserveUnavailableModel
+                providerLocked
+                providerSelection={lockedProviderSelection}
+                lockedProviderName={lockedProviderName}
                 value={model}
                 onChange={(model) =>
                   setSelection({ model, effort, permission })

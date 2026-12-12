@@ -575,3 +575,310 @@ fn provider_view_releases_os_lock_immediately_for_subsequent_opens_and_writes() 
     };
     assert!(providers.iter().any(|p| p.id == second_id));
 }
+
+#[test]
+fn launch_for_host_selection_decouples_explicit_provider_and_cli_from_default_binding() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut store = ProviderStore::open(directory.path(), None).unwrap();
+    let default_id = save(&mut store, draft("Default Relay"));
+    let alt_id = save(&mut store, draft("Alt Gateway"));
+    store
+        .bind("devbox", "claude", Some(default_id.clone()))
+        .unwrap();
+
+    // Omitted selection uses the Environment's Default Provider.
+    match store
+        .launch_for_host_selection("devbox", "claude", None, None)
+        .unwrap()
+    {
+        TurnProvider::Snapshot(s) => assert_eq!(s.provider.id, default_id),
+        other => panic!("expected default provider snapshot, got {other:?}"),
+    }
+
+    // Explicit CLI selection bypasses the Default Provider while keeping custom ENV.
+    assert!(matches!(
+        store
+            .launch_for_host_selection("devbox", "claude", Some(&ProviderSelection::Cli), None,)
+            .unwrap(),
+        TurnProvider::Cli
+    ));
+    store
+        .save_environment(
+            "devbox",
+            "claude",
+            AgentEnvironment(BTreeMap::from([(
+                "HTTP_PROXY".into(),
+                "http://127.0.0.1:7890".into(),
+            )])),
+        )
+        .unwrap();
+    match store
+        .launch_for_host_selection("devbox", "claude", Some(&ProviderSelection::Cli), None)
+        .unwrap()
+    {
+        TurnProvider::Configured {
+            provider,
+            environment,
+        } => {
+            assert!(provider.is_none());
+            assert_eq!(environment.0["HTTP_PROXY"], "http://127.0.0.1:7890");
+        }
+        other => panic!("expected configured CLI with env, got {other:?}"),
+    }
+
+    // Remote hosts cannot receive `alt_id`'s credentials until the user explicitly authorizes
+    // `alt_id` on that host (and per-session requests must also match the local session record).
+    let unauthorized_err = store
+        .launch_for_host_selection(
+            "devbox",
+            "claude",
+            Some(&ProviderSelection::Provider {
+                provider_id: alt_id.clone(),
+            }),
+            Some("Alt Gateway"),
+        )
+        .unwrap_err()
+        .to_string();
+    assert!(unauthorized_err.contains("未获授权"));
+
+    store.authorize_host_provider("devbox", &alt_id).unwrap();
+
+    // Explicit Provider selection chooses `alt_id` without mutating the Default Provider.
+    match store
+        .launch_for_host_selection(
+            "devbox",
+            "claude",
+            Some(&ProviderSelection::Provider {
+                provider_id: alt_id.clone(),
+            }),
+            Some("Alt Gateway"),
+        )
+        .unwrap()
+    {
+        TurnProvider::Configured {
+            provider: Some(s),
+            environment,
+        } => {
+            assert_eq!(s.provider.id, alt_id);
+            assert_eq!(environment.0["HTTP_PROXY"], "http://127.0.0.1:7890");
+        }
+        other => panic!("expected configured alt provider, got {other:?}"),
+    }
+
+    // Session-scoped resolution rejects unrecorded or mismatched remote sessions even when the
+    // Provider was authorized for another session on the same SSH host.
+    let unrecorded_session_err = store
+        .launch_for_host_session(
+            "devbox",
+            Some("s-unrecorded"),
+            "claude",
+            Some(&ProviderSelection::Provider {
+                provider_id: alt_id.clone(),
+            }),
+            Some("Alt Gateway"),
+        )
+        .unwrap_err()
+        .to_string();
+    assert!(unrecorded_session_err.contains("未在本地授权"));
+
+    store
+        .record_host_session_provider(
+            "devbox",
+            "s-alt",
+            ProviderSelection::Provider {
+                provider_id: alt_id.clone(),
+            },
+        )
+        .unwrap();
+    store
+        .record_host_session_provider("devbox", "s-cli", ProviderSelection::Cli)
+        .unwrap();
+
+    // Attempting to hijack a CLI-locked session by echoing `alt_id`, `default_id`, or `None` fails closed.
+    for spoofed in [
+        Some(ProviderSelection::Provider {
+            provider_id: alt_id.clone(),
+        }),
+        Some(ProviderSelection::Provider {
+            provider_id: default_id.clone(),
+        }),
+        None,
+    ] {
+        let spoof_err = store
+            .launch_for_host_session("devbox", Some("s-cli"), "claude", spoofed.as_ref(), None)
+            .unwrap_err()
+            .to_string();
+        assert!(spoof_err.contains("不一致"));
+    }
+
+    // Another SSH host that was never authorized for `default_id` or `alt_id` gets zero credentials.
+    assert!(
+        store
+            .launch_for_host_session(
+                "untrusted-ssh",
+                Some("s-alt"),
+                "claude",
+                Some(&ProviderSelection::Provider {
+                    provider_id: default_id.clone(),
+                }),
+                None,
+            )
+            .is_err()
+    );
+
+    // Deleting a session-locked Provider fails closed instead of silently falling back to default/CLI.
+    store.delete(&alt_id).unwrap();
+    drop(store);
+    let store = ProviderStore::open(directory.path(), None).unwrap();
+    let err = store
+        .launch_for_host_session(
+            "devbox",
+            Some("s-alt"),
+            "claude",
+            Some(&ProviderSelection::Provider {
+                provider_id: alt_id,
+            }),
+            Some("Alt Gateway"),
+        )
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("Alt Gateway"));
+}
+
+#[test]
+fn ssh_session_grants_persist_beyond_1024_sessions_without_eviction_and_migrate_legacy_inline_map()
+{
+    let directory = tempfile::tempdir().unwrap();
+    let mut store = ProviderStore::open(directory.path(), None).unwrap();
+    let relay_id = save(&mut store, draft("Relay Persistent"));
+    store
+        .authorize_host_provider("devbox", &relay_id)
+        .expect("authorize devbox for Relay Persistent");
+
+    // Record 1,100 SSH sessions on the same host (exceeding the former 1,024 cap) and verify
+    // neither the earliest session (`s-0`) nor later sessions are ever evicted.
+    for idx in 0..1_100 {
+        let selection = if idx % 5 == 1 {
+            ProviderSelection::Cli
+        } else {
+            ProviderSelection::Provider {
+                provider_id: relay_id.clone(),
+            }
+        };
+        store
+            .record_host_session_provider("devbox", &format!("s-{idx}"), selection)
+            .unwrap();
+    }
+    drop(store);
+
+    let providers_raw = std::fs::read_to_string(config_path(directory.path())).unwrap();
+    assert!(
+        !providers_raw.contains("host_session_providers"),
+        "session grants must live in dedicated host-session-providers.json rather than bloating providers.json"
+    );
+    let grants_path = config_path(directory.path()).with_file_name(SESSION_GRANTS_FILE);
+    assert!(grants_path.is_file());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            std::fs::metadata(&grants_path)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+    }
+
+    let reopened = ProviderStore::open(directory.path(), None).unwrap();
+    for idx in [0usize, 2, 512, 1_024, 1_099] {
+        let sid = format!("s-{idx}");
+        let resolved = reopened
+            .launch_for_host_session(
+                "devbox",
+                Some(&sid),
+                "claude",
+                Some(&ProviderSelection::Provider {
+                    provider_id: relay_id.clone(),
+                }),
+                Some("Relay Persistent"),
+            )
+            .unwrap_or_else(|e| panic!("expected session {sid} to retain grant, got {e}"));
+        match resolved {
+            TurnProvider::Snapshot(snap) => assert_eq!(snap.provider.id, relay_id),
+            other => panic!("expected Relay Persistent snapshot for {sid}, got {other:?}"),
+        }
+    }
+    // `s-1` (CLI-locked) also survived past 1,100 sessions and rejects spoofing `relay_id`.
+    let cli_spoof_err = reopened
+        .launch_for_host_session(
+            "devbox",
+            Some("s-1"),
+            "claude",
+            Some(&ProviderSelection::Provider {
+                provider_id: relay_id.clone(),
+            }),
+            None,
+        )
+        .unwrap_err()
+        .to_string();
+    assert!(cli_spoof_err.contains("不一致"));
+    drop(reopened);
+
+    // Verify legacy inline `host_session_providers` inside `providers.json` — even when exceeding
+    // the 128 KiB `MAX_CONFIG` limit from intermediate builds — migrates cleanly into
+    // `host-session-providers.json` and shrinks `providers.json` back within `MAX_CONFIG`.
+    std::fs::remove_file(&grants_path).unwrap();
+    let mut legacy_json: serde_json::Value = serde_json::from_str(&providers_raw).unwrap();
+    let legacy_entries: Vec<serde_json::Value> = (0..1_500)
+        .map(|idx| {
+            serde_json::json!({
+                "session_id": format!("s-legacy-oversized-session-{idx:04}"),
+                "selection": { "mode": "provider", "provider_id": relay_id }
+            })
+        })
+        .collect();
+    legacy_json["host_session_providers"] = serde_json::json!({
+        "devbox": legacy_entries
+    });
+    let oversized_legacy_bytes = serde_json::to_vec_pretty(&legacy_json).unwrap();
+    assert!(
+        oversized_legacy_bytes.len() as u64 > MAX_CONFIG,
+        "fixture must exceed 128 KiB MAX_CONFIG, got {} bytes",
+        oversized_legacy_bytes.len()
+    );
+    let providers_path = config_path(directory.path());
+    std::fs::write(&providers_path, &oversized_legacy_bytes).unwrap();
+
+    let migrated_view = ProviderView::open(directory.path(), None).unwrap();
+    assert!(grants_path.is_file());
+    assert!(
+        std::fs::metadata(&providers_path).unwrap().len() <= MAX_CONFIG,
+        "migrated providers.json must shrink back under MAX_CONFIG"
+    );
+    assert!(
+        !std::fs::read_to_string(&providers_path)
+            .unwrap()
+            .contains("host_session_providers")
+    );
+    for idx in [0usize, 750, 1_499] {
+        assert_eq!(
+            migrated_view
+                .session_provider("devbox", &format!("s-legacy-oversized-session-{idx:04}")),
+            Some(&ProviderSelection::Provider {
+                provider_id: relay_id.clone(),
+            })
+        );
+    }
+
+    // Plain `providers.json` > 128 KiB without legacy inline session grants must still fail closed.
+    let mut padded = std::fs::read(&providers_path).unwrap();
+    padded.resize(MAX_CONFIG as usize + 128, b' ');
+    std::fs::write(&providers_path, &padded).unwrap();
+    let oversized_err = ProviderStore::open(directory.path(), None)
+        .err()
+        .expect("oversized plain providers.json must be rejected")
+        .to_string();
+    assert!(oversized_err.contains("超出大小限制"));
+}

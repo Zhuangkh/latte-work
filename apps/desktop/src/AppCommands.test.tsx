@@ -117,9 +117,7 @@ it.each(["model", "effort"] as const)(
     const p = setup();
     await waitFor(() =>
       expect(
-        screen
-          .getByRole("button", { name: "Model and reasoning effort" })
-          .hasAttribute("disabled"),
+        screen.getByRole("button", { name: "Model" }).hasAttribute("disabled"),
       ).toBe(false),
     );
     mocks.request.mockClear();

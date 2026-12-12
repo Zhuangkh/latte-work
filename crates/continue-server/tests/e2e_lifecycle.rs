@@ -664,6 +664,8 @@ async fn rejected_send_at_64_session_cap_preserves_unconfirmed_close_record() {
             Request::CreateSession {
                 project_id: proj.id.clone(),
                 agent: "claude".into(),
+                provider_selection: None,
+                provider_name: None,
             },
         )
         .await
@@ -690,6 +692,8 @@ async fn rejected_send_at_64_session_cap_preserves_unconfirmed_close_record() {
         Request::CreateSession {
             project_id: proj.id,
             agent: "claude".into(),
+            provider_selection: None,
+            provider_name: None,
         },
     )
     .await
@@ -838,6 +842,8 @@ async fn sibling_session_turn_overlapping_unconfirmed_exit_stays_undo_fenced_aft
         Request::CreateSession {
             project_id: proj.id.clone(),
             agent: "claude".into(),
+            provider_selection: None,
+            provider_name: None,
         },
     )
     .await
@@ -849,6 +855,8 @@ async fn sibling_session_turn_overlapping_unconfirmed_exit_stays_undo_fenced_aft
         Request::CreateSession {
             project_id: proj.id,
             agent: "claude".into(),
+            provider_selection: None,
+            provider_name: None,
         },
     )
     .await

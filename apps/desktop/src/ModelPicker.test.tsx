@@ -10,9 +10,16 @@ import { ModelPicker } from "./ModelPicker";
 import type { Response } from "./protocol";
 const mocks = vi.hoisted(() => ({
   request: vi.fn(),
+  agentProviders: vi.fn(),
+  authorizeHostProvider: vi.fn().mockResolvedValue(undefined),
   selector: vi.fn((_props: unknown) => null),
 }));
-vi.mock("./api", () => ({ request: mocks.request, message: String }));
+vi.mock("./api", () => ({
+  request: mocks.request,
+  agentProviders: mocks.agentProviders,
+  authorizeHostProvider: mocks.authorizeHostProvider,
+  message: String,
+}));
 vi.mock("./ModelSelector", () => ({ ModelSelector: mocks.selector }));
 afterEach(() => {
   cleanup();
@@ -110,6 +117,55 @@ it("groups a declared Provider 1M mode as 默认 / 1M, restores it, and keeps th
   expect(ready).toHaveBeenLastCalledWith(
     expect.objectContaining({ ready: false }),
   );
+});
+
+it("does not mark a historical session model unavailable before its fresh catalog confirms delisting", async () => {
+  mocks.request.mockResolvedValueOnce({
+    kind: "models",
+    models: ["model-a"],
+    provider: null,
+    default_model: "model-a",
+    effort_levels: [],
+    model_labels: {},
+  });
+  const props = {
+    hostId: "local",
+    agent: "cursor",
+    connected: true,
+    settingsOpen: false,
+    preserveUnavailableModel: true,
+    conversationKey: "session-1",
+    value: "model-a",
+    onChange: vi.fn(),
+    effort: null,
+    onEffortChange: vi.fn(),
+    disabled: false,
+  };
+  const view = render(<ModelPicker {...props} />);
+  await act(async () => {});
+
+  let rejectRefresh: ((error: Error) => void) | undefined;
+  mocks.request.mockImplementationOnce(
+    () =>
+      new Promise<Response>((_resolve, reject) => {
+        rejectRefresh = reject;
+      }),
+  );
+  const selected = "canonical[context=300k,reasoning_effort=high]";
+  view.rerender(
+    <ModelPicker {...props} conversationKey="session-2" value={selected} />,
+  );
+  await act(async () => {});
+
+  const selectedOption = () => {
+    const latest = mocks.selector.mock.calls.at(-1)![0] as {
+      options: { value: string; unavailable?: boolean }[];
+    };
+    return latest.options.find((option) => option.value === selected);
+  };
+  expect(selectedOption()?.unavailable).not.toBe(true);
+  await act(async () => rejectRefresh?.(new Error("ACP unavailable")));
+  expect(selectedOption()?.unavailable).not.toBe(true);
 });
 
 it("keeps an already-open draft's model across a Provider update without flashing stale readiness", async () => {
@@ -320,6 +376,51 @@ it("uses Cursor native model metadata without guessing effort, context, aliases 
   expect(ready).toHaveBeenLastCalledWith(
     expect.objectContaining({ ready: true }),
   );
+});
+
+it("shows the OpenCode native default only for a new task and preserves resumed-session default semantics", async () => {
+  mocks.request.mockResolvedValue({
+    kind: "models",
+    models: ["dev/gpt-6.1-sol"],
+    provider: null,
+    default_model: "dev/gpt-6.1-sol",
+    effort_levels: [],
+    model_labels: { "dev/gpt-6.1-sol": "GPT-6.1 Sol" },
+  });
+  const props = {
+    hostId: "local",
+    projectId: "p",
+    agent: "opencode",
+    connected: true,
+    settingsOpen: false,
+    isNewTask: true,
+    conversationKey: "new-task",
+    value: null,
+    onChange: vi.fn(),
+    effort: null,
+    onEffortChange: vi.fn(),
+    disabled: false,
+  };
+  const view = render(<ModelPicker {...props} />);
+  await act(async () => {});
+  const selectedOptions = () =>
+    (
+      mocks.selector.mock.calls.at(-1)![0] as {
+        options: { value: string; label: string }[];
+      }
+    ).options;
+  expect(selectedOptions()[0]).toMatchObject({
+    value: "",
+    label: "default · GPT-6.1 Sol",
+  });
+  view.rerender(
+    <ModelPicker {...props} isNewTask={false} conversationKey="session-1" />,
+  );
+  await act(async () => {});
+  expect(selectedOptions()[0]).toMatchObject({
+    value: "",
+    label: "default",
+  });
 });
 
 it("presents Traex native names and sends the unchanged native ID when selected", async () => {
@@ -1343,7 +1444,7 @@ it("clears settled draft models after transitioning to a session without refetch
     expect.objectContaining({ ready: false }),
   );
 
-  // 5. On P2, user manually switches to "model-c" then "model-a"; returning to P1 treats "model-a" as a fresh cross-project choice and falls back to "model-b".
+  // 5. On P2, user manually switches to "model-c" then "model-a"; per-project preferences isolate P2 from P1's held unavailable "model-a" until P1 itself changes or opens a new draft.
   view.rerender(<Harness projectId="p2" conversationKey="new-task" />);
   await act(async () => {});
   await act(async () => {
@@ -1353,21 +1454,674 @@ it("clears settled draft models after transitioning to a session without refetch
     lastCall.onChange("model-c");
   });
   await act(async () => {});
+  expect(ready).toHaveBeenLastCalledWith(
+    expect.objectContaining({ ready: true }),
+  );
+  view.rerender(<Harness projectId="p1" conversationKey="new-task" />);
+  await act(async () => {});
+  expect(mocks.selector).toHaveBeenLastCalledWith(
+    expect.objectContaining({
+      value: "model-a",
+      options: expect.arrayContaining([
+        expect.objectContaining({
+          value: "model-a",
+          label: "model-a (unavailable)",
+        }),
+      ]),
+    }),
+    undefined,
+  );
+  expect(ready).toHaveBeenLastCalledWith(
+    expect.objectContaining({ ready: false }),
+  );
+  // Explicitly switching P1 to "model-b" saves P1's choice and unblocks P1 while leaving P2 on "model-c".
   await act(async () => {
     const lastCall = mocks.selector.mock.calls.at(-1)?.[0] as {
       onChange: (value: string) => void;
     };
-    lastCall.onChange("model-a");
+    lastCall.onChange("model-b");
   });
   await act(async () => {});
-  view.rerender(<Harness projectId="p1" conversationKey="new-task" />);
-  await act(async () => {});
+  expect(ready).toHaveBeenLastCalledWith(
+    expect.objectContaining({ ready: true }),
+  );
+  view.rerender(<Harness projectId="p2" conversationKey="new-task" />);
   await act(async () => {});
   expect(mocks.selector).toHaveBeenLastCalledWith(
-    expect.objectContaining({ value: "model-b" }),
+    expect.objectContaining({ value: "model-c" }),
     undefined,
   );
-  expect(ready).toHaveBeenLastCalledWith(
+});
+
+it("resolves Environment Default Provider, switches compatible Providers in New Chat, and locks Provider once a Session exists", async () => {
+  mocks.agentProviders.mockResolvedValue({
+    kind: "providers",
+    providers: [
+      {
+        id: "p-relay",
+        name: "Relay Gateway",
+        protocol: "anthropic_messages",
+        base_url: "https://relay.example.com",
+        auth: "auth_token",
+        model: "relay/opus",
+        models: [],
+        has_secret: true,
+      },
+      {
+        id: "p-anthropic",
+        name: "Anthropic Official",
+        protocol: "anthropic_messages",
+        base_url: "https://api.anthropic.com",
+        auth: "api_key",
+        model: "claude-opus-4-6",
+        models: [],
+        has_secret: true,
+      },
+      {
+        id: "p-openai",
+        name: "OpenAI Responses",
+        protocol: "responses",
+        base_url: "https://api.openai.com/v1",
+        auth: "auth_token",
+        model: "gpt-5",
+        models: [],
+        has_secret: true,
+      },
+    ],
+    bindings: [{ agent: "claude", provider_id: "p-relay", target: null }],
+  });
+  mocks.request.mockImplementation(
+    async (
+      _host: string,
+      req: { provider_selection?: { mode: string; provider_id?: string } },
+    ) => {
+      if (
+        req.provider_selection?.mode === "provider" &&
+        req.provider_selection.provider_id === "p-anthropic"
+      ) {
+        return {
+          kind: "models",
+          models: ["claude-opus-4-6"],
+          provider: "Anthropic Official",
+          default_model: "claude-opus-4-6",
+          effort_levels: ["high"],
+          model_labels: { "claude-opus-4-6": "claude-opus" },
+        };
+      }
+      return {
+        kind: "models",
+        models: ["relay/opus"],
+        provider: "Relay Gateway",
+        default_model: "relay/opus",
+        effort_levels: ["high"],
+        model_labels: {},
+      };
+    },
+  );
+
+  const onProviderSelectionChange = vi.fn();
+  const onResolvedProviderChange = vi.fn();
+  const onChange = vi.fn();
+  const view = render(
+    <ModelPicker
+      hostId="devbox"
+      projectId="proj-1"
+      agent="claude"
+      conversationKey="new-task"
+      connected
+      settingsOpen={false}
+      preserveUnavailableModel={false}
+      providerProtocols={["anthropic_messages"]}
+      providerLocked={false}
+      providerSelection={null}
+      onProviderSelectionChange={onProviderSelectionChange}
+      onResolvedProviderChange={onResolvedProviderChange}
+      value={null}
+      onChange={onChange}
+      effort={null}
+      onEffortChange={vi.fn()}
+      disabled={false}
+    />,
+  );
+  await act(async () => {});
+  await act(async () => {});
+
+  // Filters out incompatible `responses` provider and resolves Default Provider `p-relay`
+  expect(onResolvedProviderChange).toHaveBeenLastCalledWith({
+    selection: { mode: "provider", provider_id: "p-relay" },
+    name: "Relay Gateway",
+  });
+  const draftProps = mocks.selector.mock.calls.at(-1)?.[0] as {
+    allowProviderSwitch: boolean;
+    providerLabel: string;
+    providerOptions: { value: string; label: string }[];
+    onProviderChange: (id: string) => void;
+  };
+  expect(draftProps.allowProviderSwitch).toBe(true);
+  expect(draftProps.providerLabel).toBe("Relay Gateway");
+  expect(draftProps.providerOptions).toEqual([
+    { value: "cli", label: "沿用 Agent CLI 配置" },
+    { value: "p-relay", label: "Relay Gateway" },
+    { value: "p-anthropic", label: "Anthropic Official" },
+  ]);
+
+  // Switch Provider in New Chat on SSH host -> authorizes host first, then emits `{ mode: "provider", provider_id: "p-anthropic" }`
+  mocks.authorizeHostProvider.mockResolvedValueOnce(undefined);
+  await act(async () => {
+    draftProps.onProviderChange("p-anthropic");
+  });
+  expect(mocks.authorizeHostProvider).toHaveBeenCalledWith(
+    "devbox",
+    "claude",
+    "p-anthropic",
+  );
+  expect(onProviderSelectionChange).toHaveBeenCalledWith({
+    mode: "provider",
+    provider_id: "p-anthropic",
+  });
+
+  view.rerender(
+    <ModelPicker
+      hostId="devbox"
+      projectId="proj-1"
+      agent="claude"
+      conversationKey="new-task"
+      connected
+      settingsOpen={false}
+      preserveUnavailableModel={false}
+      providerProtocols={["anthropic_messages"]}
+      providerLocked={false}
+      providerSelection={{ mode: "provider", provider_id: "p-anthropic" }}
+      onProviderSelectionChange={onProviderSelectionChange}
+      onResolvedProviderChange={onResolvedProviderChange}
+      value={null}
+      onChange={onChange}
+      effort={null}
+      onEffortChange={vi.fn()}
+      disabled={false}
+    />,
+  );
+  await act(async () => {});
+  expect(mocks.request).toHaveBeenCalledWith("devbox", {
+    method: "models",
+    agent: "claude",
+    model: null,
+    project_id: "proj-1",
+    provider_selection: { mode: "provider", provider_id: "p-anthropic" },
+  });
+
+  // Once Session is created (`providerLocked: true`), Provider switching is disabled
+  view.rerender(
+    <ModelPicker
+      hostId="devbox"
+      projectId="proj-1"
+      agent="claude"
+      conversationKey="sess-1"
+      connected
+      settingsOpen={false}
+      preserveUnavailableModel
+      providerProtocols={["anthropic_messages"]}
+      providerLocked
+      providerSelection={{ mode: "provider", provider_id: "p-anthropic" }}
+      lockedProviderName="Anthropic Official"
+      onProviderSelectionChange={onProviderSelectionChange}
+      onResolvedProviderChange={onResolvedProviderChange}
+      value="claude-opus-4-6"
+      onChange={onChange}
+      effort={null}
+      onEffortChange={vi.fn()}
+      disabled={false}
+    />,
+  );
+  await act(async () => {});
+  const lockedProps = mocks.selector.mock.calls.at(-1)?.[0] as {
+    allowProviderSwitch: boolean;
+    providerLabel: string;
+  };
+  expect(lockedProps.allowProviderSwitch).toBe(false);
+  expect(lockedProps.providerLabel).toBe("Anthropic Official");
+});
+
+it("blocks readiness and never emits CLI while Default Provider bindings are still loading after models arrive", async () => {
+  let resolveProviders!: (res: Response) => void;
+  mocks.agentProviders.mockImplementation(
+    () =>
+      new Promise<Response>((resolve) => {
+        resolveProviders = resolve;
+      }),
+  );
+  mocks.request.mockResolvedValue({
+    kind: "models",
+    models: ["relay/opus"],
+    provider: "Relay Gateway",
+    default_model: "relay/opus",
+    effort_levels: ["high"],
+    model_labels: {},
+  });
+
+  const onReadyChange = vi.fn();
+  const onResolvedProviderChange = vi.fn();
+  render(
+    <ModelPicker
+      hostId="devbox"
+      projectId="proj-race"
+      agent="claude"
+      conversationKey="new-task"
+      connected
+      settingsOpen={false}
+      preserveUnavailableModel={false}
+      providerProtocols={["anthropic_messages"]}
+      providerLocked={false}
+      providerSelection={null}
+      onReadyChange={onReadyChange}
+      onResolvedProviderChange={onResolvedProviderChange}
+      value="relay/opus"
+      onChange={vi.fn()}
+      effort={null}
+      onEffortChange={vi.fn()}
+      disabled={false}
+    />,
+  );
+  await act(async () => {});
+
+  // `models` has already returned "Relay Gateway", while `agentProviders` is still in flight:
+  // `ready` must remain false and `onResolvedProviderChange` must never resolve `{ mode: "cli" }`.
+  expect(onReadyChange).toHaveBeenLastCalledWith(
+    expect.objectContaining({ ready: false }),
+  );
+  for (const [resolved] of onResolvedProviderChange.mock.calls) {
+    expect(resolved.selection).not.toEqual({ mode: "cli" });
+  }
+  expect(onResolvedProviderChange).toHaveBeenLastCalledWith({
+    selection: null,
+    name: "Relay Gateway",
+  });
+
+  // Once `agentProviders` finishes, Default Provider `p-relay` locks in and `ready` flips true.
+  await act(async () => {
+    resolveProviders({
+      kind: "providers",
+      providers: [
+        {
+          id: "p-relay",
+          name: "Relay Gateway",
+          protocol: "anthropic_messages",
+          base_url: "https://relay.example.com",
+          auth: "api_key",
+          model: "relay/opus",
+          models: [],
+          has_credential: true,
+          model_labels: {},
+          models_1m: [],
+          revision: "rev-1",
+        },
+      ],
+      bindings: [
+        {
+          host_id: "devbox",
+          agent: "claude",
+          provider_id: "p-relay",
+          provider_revision: "rev-1",
+        },
+      ],
+    });
+  });
+
+  expect(onResolvedProviderChange).toHaveBeenLastCalledWith({
+    selection: { mode: "provider", provider_id: "p-relay" },
+    name: "Relay Gateway",
+  });
+  expect(onReadyChange).toHaveBeenLastCalledWith(
+    expect.objectContaining({ ready: true }),
+  );
+});
+
+it("blocks readiness during in-flight or failed SSH Provider authorization and cancels superseded switches", async () => {
+  mocks.agentProviders.mockResolvedValue({
+    kind: "providers",
+    providers: [
+      {
+        id: "p-relay",
+        name: "Relay Gateway",
+        protocol: "anthropic_messages",
+        base_url: "https://relay.example.com",
+        auth: "api_key",
+        model: "relay/opus",
+        models: [],
+        has_credential: true,
+        model_labels: {},
+        models_1m: [],
+        revision: "rev-1",
+      },
+      {
+        id: "p-anthropic",
+        name: "Anthropic Official",
+        protocol: "anthropic_messages",
+        base_url: "https://api.anthropic.com",
+        auth: "api_key",
+        model: "claude-opus-4-6",
+        models: [],
+        has_credential: true,
+        model_labels: {},
+        models_1m: [],
+        revision: "rev-2",
+      },
+    ],
+    bindings: [
+      {
+        host_id: "devbox",
+        agent: "claude",
+        provider_id: "p-relay",
+        provider_revision: "rev-1",
+      },
+    ],
+  });
+  mocks.request.mockResolvedValue({
+    kind: "models",
+    models: ["relay/opus"],
+    provider: "Relay Gateway",
+    default_model: "relay/opus",
+    effort_levels: ["high"],
+    model_labels: {},
+  });
+
+  const onReadyChange = vi.fn();
+  const onProviderSelectionChange = vi.fn();
+  const onResolvedProviderChange = vi.fn();
+  render(
+    <ModelPicker
+      hostId="devbox"
+      projectId="proj-ssh-auth"
+      agent="claude"
+      conversationKey="new-task"
+      connected
+      settingsOpen={false}
+      preserveUnavailableModel={false}
+      providerProtocols={["anthropic_messages"]}
+      providerLocked={false}
+      providerSelection={null}
+      onProviderSelectionChange={onProviderSelectionChange}
+      onReadyChange={onReadyChange}
+      onResolvedProviderChange={onResolvedProviderChange}
+      value="relay/opus"
+      onChange={vi.fn()}
+      effort={null}
+      onEffortChange={vi.fn()}
+      disabled={false}
+    />,
+  );
+  await act(async () => {});
+
+  expect(onReadyChange).toHaveBeenLastCalledWith(
+    expect.objectContaining({ ready: true }),
+  );
+
+  // 1. Trigger a manual SSH Provider switch while `authorizeHostProvider` is pending:
+  //    `ready` must immediately drop to `false` and `resolvedProvider.selection` must become `null`
+  //    so the user can never submit under the previous `p-relay` selection.
+  let rejectFirstAuth!: (reason?: unknown) => void;
+  mocks.authorizeHostProvider.mockImplementationOnce(
+    () =>
+      new Promise<void>((_, reject) => {
+        rejectFirstAuth = reject;
+      }),
+  );
+
+  const initialSelectorProps = mocks.selector.mock.calls.at(-1)?.[0] as {
+    onProviderChange: (id: string) => void;
+  };
+  await act(async () => {
+    initialSelectorProps.onProviderChange("p-anthropic");
+  });
+
+  expect(onProviderSelectionChange).not.toHaveBeenCalled();
+  expect(onReadyChange).toHaveBeenLastCalledWith(
+    expect.objectContaining({ ready: false }),
+  );
+  expect(onResolvedProviderChange).toHaveBeenLastCalledWith({
+    selection: null,
+    name: "Anthropic Official",
+  });
+
+  // 2. Reject `authorizeHostProvider` -> `ready` must STAY `false` and never revert to `p-relay`.
+  await act(async () => {
+    rejectFirstAuth(new Error("SSH 主机授权失败"));
+  });
+
+  expect(onProviderSelectionChange).not.toHaveBeenCalled();
+  expect(onReadyChange).toHaveBeenLastCalledWith(
+    expect.objectContaining({ ready: false }),
+  );
+  expect(onResolvedProviderChange).toHaveBeenLastCalledWith({
+    selection: null,
+    name: "Anthropic Official",
+  });
+
+  // 3. Start another slow switch to `p-anthropic`, then immediately switch to `cli` before it settles:
+  //    `cli` takes effect immediately and the stale `p-anthropic` completion is ignored.
+  let resolveStaleAuth!: () => void;
+  mocks.authorizeHostProvider.mockImplementationOnce(
+    () =>
+      new Promise<void>((resolve) => {
+        resolveStaleAuth = resolve;
+      }),
+  );
+  const errorSelectorProps = mocks.selector.mock.calls.at(-1)?.[0] as {
+    onProviderChange: (id: string) => void;
+  };
+  await act(async () => {
+    errorSelectorProps.onProviderChange("p-anthropic");
+  });
+  const pendingSelectorProps = mocks.selector.mock.calls.at(-1)?.[0] as {
+    onProviderChange: (id: string) => void;
+  };
+  await act(async () => {
+    pendingSelectorProps.onProviderChange("cli");
+  });
+  expect(onProviderSelectionChange).toHaveBeenCalledTimes(1);
+  expect(onProviderSelectionChange).toHaveBeenLastCalledWith({ mode: "cli" });
+
+  await act(async () => {
+    resolveStaleAuth();
+  });
+  expect(onProviderSelectionChange).toHaveBeenCalledTimes(1);
+});
+
+it("clears pending SSH Provider authorization when switching Agent and restores readiness on return", async () => {
+  mocks.agentProviders.mockResolvedValue({
+    kind: "providers",
+    providers: [
+      {
+        id: "p-relay",
+        name: "Relay Gateway",
+        protocol: "anthropic_messages",
+        base_url: "https://relay.example.com",
+        auth: "api_key",
+        model: "relay/opus",
+        models: [],
+        has_credential: true,
+        model_labels: {},
+        models_1m: [],
+        revision: "rev-1",
+      },
+      {
+        id: "p-anthropic",
+        name: "Anthropic Official",
+        protocol: "anthropic_messages",
+        base_url: "https://api.anthropic.com",
+        auth: "api_key",
+        model: "claude-opus-4-6",
+        models: [],
+        has_credential: true,
+        model_labels: {},
+        models_1m: [],
+        revision: "rev-2",
+      },
+    ],
+    bindings: [
+      {
+        host_id: "devbox",
+        agent: "claude",
+        provider_id: "p-relay",
+        provider_revision: "rev-1",
+      },
+    ],
+  });
+  mocks.request.mockImplementation(async (_host, req) => {
+    if (req.method === "models" && req.agent === "codex") {
+      return {
+        kind: "models",
+        models: ["gpt-5.3-codex"],
+        provider: null,
+        default_model: "gpt-5.3-codex",
+        effort_levels: ["high"],
+        model_labels: {},
+      };
+    }
+    return {
+      kind: "models",
+      models: ["relay/opus"],
+      provider: "Relay Gateway",
+      default_model: "relay/opus",
+      effort_levels: ["high"],
+      model_labels: {},
+    };
+  });
+
+  const onReadyChange = vi.fn();
+  const onProviderSelectionChange = vi.fn();
+  const baseProps = {
+    hostId: "devbox",
+    projectId: "proj-agent-switch",
+    conversationKey: "new-task",
+    connected: true,
+    settingsOpen: false,
+    preserveUnavailableModel: false,
+    providerLocked: false,
+    providerSelection: null,
+    onProviderSelectionChange,
+    onReadyChange,
+    onChange: vi.fn(),
+    effort: null,
+    onEffortChange: vi.fn(),
+    disabled: false,
+  };
+
+  const view = render(
+    <ModelPicker
+      {...baseProps}
+      agent="claude"
+      providerProtocols={["anthropic_messages"]}
+      value="relay/opus"
+    />,
+  );
+  await act(async () => {});
+  expect(onReadyChange).toHaveBeenLastCalledWith(
+    expect.objectContaining({ ready: true }),
+  );
+
+  // 1. Start a slow SSH Provider authorization on `claude`, switch away to `codex`,
+  //    let the authorization settle while on `codex`, and switch back to `claude`.
+  let resolveFirstAuth!: () => void;
+  mocks.authorizeHostProvider.mockImplementationOnce(
+    () =>
+      new Promise<void>((resolve) => {
+        resolveFirstAuth = resolve;
+      }),
+  );
+  const claudeSelector = mocks.selector.mock.calls.at(-1)?.[0] as {
+    onProviderChange: (id: string) => void;
+  };
+  await act(async () => {
+    claudeSelector.onProviderChange("p-anthropic");
+  });
+  expect(onReadyChange).toHaveBeenLastCalledWith(
+    expect.objectContaining({ ready: false }),
+  );
+
+  view.rerender(
+    <ModelPicker
+      {...baseProps}
+      agent="codex"
+      providerProtocols={["openai_responses"]}
+      value="gpt-5.3-codex"
+    />,
+  );
+  await act(async () => {});
+  expect(onReadyChange).toHaveBeenLastCalledWith(
+    expect.objectContaining({ ready: true }),
+  );
+
+  await act(async () => {
+    resolveFirstAuth();
+  });
+  expect(onProviderSelectionChange).not.toHaveBeenCalled();
+
+  view.rerender(
+    <ModelPicker
+      {...baseProps}
+      agent="claude"
+      providerProtocols={["anthropic_messages"]}
+      value="relay/opus"
+    />,
+  );
+  await act(async () => {});
+  expect(onReadyChange).toHaveBeenLastCalledWith(
+    expect.objectContaining({ ready: true }),
+  );
+  const restoredProps = mocks.selector.mock.calls.at(-1)?.[0] as {
+    status?: string;
+    onProviderChange: (id: string) => void;
+  };
+  expect(restoredProps.status).toBeUndefined();
+
+  // 2. Also verify switching `claude -> codex -> claude` while authorization is STILL pending:
+  //    `claude` must immediately recover readiness without getting stuck on "正在刷新模型…".
+  let resolveSecondAuth!: () => void;
+  mocks.authorizeHostProvider.mockImplementationOnce(
+    () =>
+      new Promise<void>((resolve) => {
+        resolveSecondAuth = resolve;
+      }),
+  );
+  await act(async () => {
+    restoredProps.onProviderChange("p-anthropic");
+  });
+  expect(onReadyChange).toHaveBeenLastCalledWith(
+    expect.objectContaining({ ready: false }),
+  );
+
+  view.rerender(
+    <ModelPicker
+      {...baseProps}
+      agent="codex"
+      providerProtocols={["openai_responses"]}
+      value="gpt-5.3-codex"
+    />,
+  );
+  await act(async () => {});
+  view.rerender(
+    <ModelPicker
+      {...baseProps}
+      agent="claude"
+      providerProtocols={["anthropic_messages"]}
+      value="relay/opus"
+    />,
+  );
+  await act(async () => {});
+  expect(onReadyChange).toHaveBeenLastCalledWith(
+    expect.objectContaining({ ready: true }),
+  );
+  const secondRestoredProps = mocks.selector.mock.calls.at(-1)?.[0] as {
+    status?: string;
+  };
+  expect(secondRestoredProps.status).toBeUndefined();
+
+  await act(async () => {
+    resolveSecondAuth();
+  });
+  expect(onProviderSelectionChange).not.toHaveBeenCalled();
+  expect(onReadyChange).toHaveBeenLastCalledWith(
     expect.objectContaining({ ready: true }),
   );
 });

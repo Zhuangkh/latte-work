@@ -36,6 +36,8 @@ function AnnotationPopover({
   label,
   maxWidth = 440,
   gap = 10,
+  preferBelow = false,
+  bounds,
   className = "",
   close,
   children,
@@ -44,6 +46,8 @@ function AnnotationPopover({
   label: string;
   maxWidth?: number;
   gap?: number;
+  preferBelow?: boolean;
+  bounds?: Rect;
   className?: string;
   close: () => void;
   children: ReactNode;
@@ -57,22 +61,47 @@ function AnnotationPopover({
   });
   useLayoutEffect(() => {
     const place = () => {
-      const width = Math.max(0, Math.min(maxWidth, window.innerWidth - 16));
+      const minLeft = Math.max(8, bounds?.left ? bounds.left + 8 : 8);
+      const maxRight = Math.min(
+        window.innerWidth - 8,
+        bounds?.right && bounds.right > minLeft + 80
+          ? bounds.right - 8
+          : window.innerWidth - 8,
+      );
+      const minTop = Math.max(8, bounds?.top ? bounds.top + 8 : 8);
+      const maxBottom = Math.min(
+        window.innerHeight - 8,
+        bounds?.bottom && bounds.bottom > minTop + 60
+          ? bounds.bottom - 8
+          : window.innerHeight - 8,
+      );
+      const availableWidth = Math.max(0, maxRight - minLeft);
+      const width = Math.max(
+        0,
+        Math.min(maxWidth, availableWidth || window.innerWidth - 16),
+      );
       const height = Math.min(
         content.current?.offsetHeight ?? 56,
-        window.innerHeight - 24,
+        Math.max(48, maxBottom - minTop),
       );
+      const canPlaceAbove = anchor.top - height - gap >= minTop;
+      const canPlaceBelow = anchor.bottom + gap + height <= maxBottom;
+      const rawTop = preferBelow
+        ? canPlaceBelow || !canPlaceAbove
+          ? anchor.bottom + gap
+          : anchor.top - height - gap
+        : canPlaceAbove || !canPlaceBelow
+          ? anchor.top - height - gap
+          : anchor.bottom + gap;
       setPosition({
         width,
-        left: Math.max(8, Math.min(anchor.left, window.innerWidth - width - 8)),
+        left: Math.max(
+          minLeft,
+          Math.min(anchor.left, Math.max(minLeft, maxRight - width)),
+        ),
         top: Math.max(
-          8,
-          Math.min(
-            anchor.top >= height + gap + 8
-              ? anchor.top - height - gap
-              : anchor.bottom + gap,
-            window.innerHeight - height - 8,
-          ),
+          minTop,
+          Math.min(rawTop, Math.max(minTop, maxBottom - height)),
         ),
       });
     };
@@ -99,7 +128,7 @@ function AnnotationPopover({
       window.removeEventListener("resize", place);
       backdrop?.removeEventListener("wheel", stopBackgroundScroll);
     };
-  }, [anchor, gap, maxWidth]);
+  }, [anchor, bounds, gap, maxWidth, preferBelow]);
   return createPortal(
     <div
       className="annotation-backdrop"
@@ -131,6 +160,8 @@ export function AnnotationEditor({
   entry,
   anchor,
   gap = 10,
+  preferBelow = false,
+  bounds,
   onSave,
   onRemove,
   close,
@@ -138,6 +169,8 @@ export function AnnotationEditor({
   entry: Annotation;
   anchor: Rect;
   gap?: number;
+  preferBelow?: boolean;
+  bounds?: Rect;
   onSave: Change;
   onRemove?: () => void;
   close: () => void;
@@ -163,6 +196,8 @@ export function AnnotationEditor({
       label={entry.comment ? "编辑注释" : "添加注释"}
       maxWidth={400}
       gap={gap}
+      preferBelow={preferBelow}
+      bounds={bounds}
       className="annotation-editor-popover"
       close={close}
     >
@@ -763,6 +798,69 @@ function clipRectsForScope(
     .filter((r) => r.width > 0 && r.height > 0);
 }
 
+type SelectionPlacement = {
+  anchor: Rect;
+  preferBelow: boolean;
+  viewport: Rect;
+};
+
+const SELECTION_MENU_HEIGHT = 36;
+const SELECTION_MENU_GAP = 8;
+
+function findScrollViewport(root: HTMLElement | null): Rect {
+  const fallback: Rect = {
+    left: 0,
+    right: window.innerWidth,
+    top: 0,
+    bottom: window.innerHeight,
+  };
+  let cur: HTMLElement | null = root;
+  while (cur && cur !== document.body && cur !== document.documentElement) {
+    const isKnownScroller = cur.matches(
+      ".conversation-scroll, .side-chat-scroll, .side-chat-messages, .task-info-scroll",
+    );
+    const style = window.getComputedStyle(cur);
+    const scrollableY =
+      style.overflowY === "auto" ||
+      style.overflowY === "scroll" ||
+      isKnownScroller;
+    if (scrollableY) {
+      const box = cur.getBoundingClientRect();
+      if (box.width > 0 && box.height > 80) {
+        return {
+          left: Math.max(0, box.left),
+          right: Math.min(window.innerWidth, box.right),
+          top: Math.max(0, box.top),
+          bottom: Math.min(window.innerHeight, box.bottom),
+        };
+      }
+    }
+    cur = cur.parentElement;
+  }
+  return fallback;
+}
+
+function isBackwardSelection(
+  startPoint?: { x: number; y: number } | null,
+  releasePoint?: { x: number; y: number } | null,
+): boolean {
+  const sel = window.getSelection();
+  if (sel && sel.anchorNode && sel.focusNode) {
+    if (sel.anchorNode === sel.focusNode) {
+      if (sel.focusOffset !== sel.anchorOffset) {
+        return sel.focusOffset < sel.anchorOffset;
+      }
+    } else {
+      const pos = sel.anchorNode.compareDocumentPosition(sel.focusNode);
+      if (pos & Node.DOCUMENT_POSITION_PRECEDING) return true;
+      if (pos & Node.DOCUMENT_POSITION_FOLLOWING) return false;
+    }
+  }
+  return Boolean(
+    startPoint && releasePoint && releasePoint.y < startPoint.y - 6,
+  );
+}
+
 function rangeAnchorRect(range: Range): Rect {
   const box = range.getBoundingClientRect();
   if (box.width || box.height) return box;
@@ -771,6 +869,124 @@ function rangeAnchorRect(range: Range): Rect {
       ? range.getClientRects()[0]
       : undefined;
   return first ?? box;
+}
+
+function computeSelectionPlacement(
+  range: Range,
+  root: HTMLElement | null,
+  startPoint?: { x: number; y: number } | null,
+  releasePoint?: { x: number; y: number } | null,
+): SelectionPlacement {
+  const viewport = findScrollViewport(root);
+  const fullBox = rangeAnchorRect(range);
+  const rawRects =
+    typeof range.getClientRects === "function"
+      ? Array.from(range.getClientRects()).filter(
+          (r) => r.width > 0 || r.height > 0,
+        )
+      : [];
+  const allRects = rawRects.length > 0 ? rawRects : [fullBox];
+  const overallFirst = allRects[0];
+  const overallLast = allRects[allRects.length - 1];
+  const visibleRects = allRects.filter(
+    (r) => r.bottom > viewport.top + 4 && r.top < viewport.bottom - 4,
+  );
+  const activeRects = visibleRects.length > 0 ? visibleRects : allRects;
+  const firstRect = activeRects[0];
+  const lastRect = activeRects[activeRects.length - 1];
+
+  const backward = isBackwardSelection(startPoint, releasePoint);
+  const multiLine =
+    (allRects.length > 1 && overallLast.bottom - overallFirst.top > 34) ||
+    fullBox.bottom - fullBox.top > 40;
+  const hasRoomAboveFirst =
+    overallFirst.top - SELECTION_MENU_HEIGHT - SELECTION_MENU_GAP >=
+      viewport.top + 8 &&
+    firstRect.top - SELECTION_MENU_HEIGHT - SELECTION_MENU_GAP >=
+      viewport.top + 8;
+
+  // Short single-line or upward (backward) selections float above the first visible line
+  // when there is clearance below the scroll container's top edge; downward multi-line
+  // or top-clipped selections anchor below the active end of the selection.
+  const preferBelow = (!backward && multiLine) || !hasRoomAboveFirst;
+
+  if (!preferBelow) {
+    const left =
+      releasePoint &&
+      backward &&
+      releasePoint.x >= firstRect.left - 24 &&
+      releasePoint.x <= firstRect.right + 24
+        ? Math.max(firstRect.left, releasePoint.x - 40)
+        : firstRect.left;
+    return {
+      anchor: {
+        left,
+        right: firstRect.right,
+        top: firstRect.top,
+        bottom: firstRect.bottom,
+      },
+      preferBelow: false,
+      viewport,
+    };
+  }
+
+  const fitsBelowLast =
+    lastRect.bottom + SELECTION_MENU_GAP + SELECTION_MENU_HEIGHT <=
+    viewport.bottom - 8;
+
+  if (fitsBelowLast) {
+    const left =
+      releasePoint &&
+      releasePoint.x >= viewport.left &&
+      releasePoint.x <= viewport.right
+        ? Math.max(
+            viewport.left + 8,
+            Math.min(
+              lastRect.right - 24,
+              Math.max(lastRect.left, releasePoint.x - 64),
+            ),
+          )
+        : lastRect.left;
+    return {
+      anchor: {
+        left,
+        right: lastRect.right,
+        top: lastRect.top,
+        bottom: lastRect.bottom,
+      },
+      preferBelow: true,
+      viewport,
+    };
+  }
+
+  // Ultra-tall selection (e.g. Select All) clipping both top and bottom of the scroll viewport:
+  // anchor near the pointer release point (or bottom-inside of the scroll viewport), never at top: 8px.
+  const clampedY = releasePoint
+    ? Math.max(
+        viewport.top + 16,
+        Math.min(
+          releasePoint.y,
+          viewport.bottom - SELECTION_MENU_HEIGHT - SELECTION_MENU_GAP - 8,
+        ),
+      )
+    : viewport.bottom - SELECTION_MENU_HEIGHT - SELECTION_MENU_GAP - 12;
+  const clampedX = releasePoint
+    ? Math.max(
+        viewport.left + 8,
+        Math.min(releasePoint.x - 64, viewport.right - 120),
+      )
+    : Math.max(viewport.left + 12, lastRect.left);
+
+  return {
+    anchor: {
+      left: clampedX,
+      right: Math.max(clampedX + 40, lastRect.right),
+      top: clampedY,
+      bottom: clampedY,
+    },
+    preferBelow: true,
+    viewport,
+  };
 }
 
 export const AnnotatedMessage = memo(function AnnotatedMessage({
@@ -821,6 +1037,8 @@ export const AnnotatedMessage = memo(function AnnotatedMessage({
   const [selection, setSelection] = useState<{
     entry: Annotation;
     anchor: Rect;
+    preferBelow?: boolean;
+    viewport?: Rect;
   } | null>(null);
   const [editing, setEditing] = useState(false);
   const [notice, setNotice] = useState("");
@@ -909,9 +1127,12 @@ export const AnnotatedMessage = memo(function AnnotatedMessage({
           dismiss();
           return;
         }
+        const placement = computeSelectionPlacement(nextRange, body.current);
         setSelection({
           entry: selected,
-          anchor: rangeAnchorRect(nextRange),
+          anchor: placement.anchor,
+          preferBelow: placement.preferBelow,
+          viewport: placement.viewport,
         });
       }
     };
@@ -1087,12 +1308,18 @@ export const AnnotatedMessage = memo(function AnnotatedMessage({
       const nextRange = annotationRange(body.current, next);
       if (!nextRange) return;
       setNotice("");
+      const placement = computeSelectionPlacement(nextRange, body.current);
       setSelection((prev) =>
         prev &&
         prev.entry.source.start === next.source.start &&
         prev.entry.source.end === next.source.end
           ? prev
-          : { entry: next, anchor: rangeAnchorRect(nextRange) },
+          : {
+              entry: next,
+              anchor: placement.anchor,
+              preferBelow: placement.preferBelow,
+              viewport: placement.viewport,
+            },
       );
     };
     const cancel = () => stopSettling();
@@ -1179,7 +1406,18 @@ export const AnnotatedMessage = memo(function AnnotatedMessage({
         range.intersectsNode(control)
       )
         releaseClick.current = control;
-      setSelection({ entry, anchor: rangeAnchorRect(range) });
+      const placement = computeSelectionPlacement(
+        range,
+        body.current,
+        started ? { x: started.x, y: started.y } : null,
+        event ? { x: event.clientX, y: event.clientY } : null,
+      );
+      setSelection({
+        entry,
+        anchor: placement.anchor,
+        preferBelow: placement.preferBelow,
+        viewport: placement.viewport,
+      });
       if (event) startPostReleaseSettle();
     }
   }
@@ -1277,6 +1515,8 @@ export const AnnotatedMessage = memo(function AnnotatedMessage({
                       setSelection({
                         entry,
                         anchor: e.currentTarget.getBoundingClientRect(),
+                        preferBelow: false,
+                        viewport: findScrollViewport(body.current),
                       });
                       setEditing(true);
                     }}
@@ -1307,7 +1547,9 @@ export const AnnotatedMessage = memo(function AnnotatedMessage({
           <AnnotationEditor
             entry={selection.entry}
             anchor={selection.anchor}
-            gap={pendingEntry ? 18 : 8}
+            gap={pendingEntry && !selection.preferBelow ? 18 : 8}
+            preferBelow={selection.preferBelow}
+            bounds={selection.viewport}
             onSave={(entry) => {
               const error = onSave(entry);
               if (!error) clearSelection();
@@ -1326,21 +1568,52 @@ export const AnnotatedMessage = memo(function AnnotatedMessage({
               className="annotation-selection-menu"
               role="menu"
               aria-label="所选文本操作"
-              style={{
-                left: Math.max(
-                  8,
-                  Math.min(
-                    selection.anchor.left,
-                    window.innerWidth -
-                      (askInSideChat || addToMainChat ? 268 : 112),
+              style={(() => {
+                const bounds = selection.viewport ?? {
+                  left: 0,
+                  right: window.innerWidth,
+                  top: 0,
+                  bottom: window.innerHeight,
+                };
+                const minLeft = Math.max(8, bounds.left + 8);
+                const maxRight = Math.min(
+                  window.innerWidth - 8,
+                  bounds.right > minLeft + 120
+                    ? bounds.right - 8
+                    : window.innerWidth - 8,
+                );
+                const minTop = Math.max(8, bounds.top + 8);
+                const maxBottom = Math.min(
+                  window.innerHeight - 8,
+                  bounds.bottom > minTop + SELECTION_MENU_HEIGHT
+                    ? bounds.bottom - 8
+                    : window.innerHeight - 8,
+                );
+                const menuWidth = askInSideChat || addToMainChat ? 268 : 112;
+                const rawTop = selection.preferBelow
+                  ? selection.anchor.bottom + SELECTION_MENU_GAP
+                  : selection.anchor.top -
+                    SELECTION_MENU_HEIGHT -
+                    SELECTION_MENU_GAP +
+                    2;
+                return {
+                  left: Math.max(
+                    minLeft,
+                    Math.min(
+                      selection.anchor.left,
+                      Math.max(minLeft, maxRight - menuWidth),
+                    ),
                   ),
-                ),
-                top: Math.max(
-                  8,
-                  Math.min(selection.anchor.top - 42, window.innerHeight - 44),
-                ),
-                maxWidth: "calc(100vw - 16px)",
-              }}
+                  top: Math.max(
+                    minTop,
+                    Math.min(
+                      rawTop,
+                      Math.max(minTop, maxBottom - SELECTION_MENU_HEIGHT),
+                    ),
+                  ),
+                  maxWidth: "calc(100vw - 16px)",
+                };
+              })()}
               onMouseDown={(e) => e.preventDefault()}
               onKeyDown={(event) => {
                 if (event.key === "Escape") {

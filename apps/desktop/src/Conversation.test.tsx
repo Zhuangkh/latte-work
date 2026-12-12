@@ -20,7 +20,10 @@ import { renderWithStatus } from "./test/renderWithStatus";
 import { Conversation } from "./Conversation";
 import { DraftStore } from "./drafts";
 import type { Event, Session } from "./protocol";
-const mocks = vi.hoisted(() => ({ request: vi.fn() }));
+const mocks = vi.hoisted(() => ({
+  request: vi.fn(),
+  modelPicker: vi.fn(),
+}));
 vi.mock("./api", () => ({ request: mocks.request, message: String }));
 vi.mock("./useAgentPreferences", () => ({
   useAgentPreferences: () => ({
@@ -40,8 +43,10 @@ vi.mock("./ModelPicker", async () => {
       agent: string;
       value: null;
       effort: null;
+      providerSelection?: import("./protocol").ProviderSelection | null;
       onReadyChange: (value: { scope: string; ready: boolean }) => void;
     }) => {
+      mocks.modelPicker(props);
       useEffect(
         () =>
           props.onReadyChange({
@@ -52,6 +57,7 @@ vi.mock("./ModelPicker", async () => {
               props.value,
               props.effort,
               props.projectPath,
+              props.providerSelection ?? null,
             ),
             ready: true,
           }),
@@ -62,6 +68,7 @@ vi.mock("./ModelPicker", async () => {
           props.agent,
           props.value,
           props.effort,
+          props.providerSelection,
           props.onReadyChange,
         ],
       );
@@ -3545,4 +3552,86 @@ it("clears stale non-following reading positions on accepted send and return-to-
   expect(positions.get("a")).toEqual({ top: 150, follow: false });
   fireEvent.click(screen.getByRole("button", { name: "回到最新" }));
   expect(positions.has("a")).toBe(false);
+});
+
+it("keeps loading models and commands for the session's locked Provider after a failed first send even if Environment Default changes", async () => {
+  const { bumpAgentModelConfigVersion } = await import("./modelConfigVersion");
+  mocks.request.mockImplementation(async (_host: string, r) => {
+    if (r.method === "agent_commands") {
+      return { kind: "agent_commands", commands: [] };
+    }
+    if (r.method === "message_queue") {
+      return {
+        kind: "message_queue",
+        entries: [],
+        paused: false,
+        reason: null,
+      };
+    }
+    return { kind: "ok" };
+  });
+
+  const p = props();
+  let view!: ReturnType<typeof render>;
+  const lockedSession: Session = {
+    ...session("s-locked"),
+    model: null,
+    provider_selection: { mode: "provider", provider_id: "provider-a" },
+    provider_name: "Provider A",
+  };
+  p.send.mockImplementationOnce(async () => {
+    // Simulate `persistSession` succeeding (`create_session` locked `provider-a`)
+    // while `sending` is still true, followed by `send_queued` failing (`return false`).
+    view.rerender(<Conversation {...p} session={lockedSession} />);
+    return false;
+  });
+
+  mocks.modelPicker.mockClear();
+  view = render(<Conversation {...p} />);
+  fireEvent.change(input(), { target: { value: "/第一轮失败后重试" } });
+  fireEvent.click(screen.getByRole("button", { name: "发送任务" }));
+  await waitFor(() => expect(p.send).toHaveBeenCalledTimes(1));
+
+  // Even though `preferences.providerSelection` is unset (as in a draft following Environment Default),
+  // once `session` exists Conversation binds ModelPicker and Composer slash-command loading to `provider-a`.
+  expect(mocks.modelPicker).toHaveBeenLastCalledWith(
+    expect.objectContaining({
+      providerLocked: true,
+      providerSelection: { mode: "provider", provider_id: "provider-a" },
+      lockedProviderName: "Provider A",
+    }),
+  );
+
+  // Environment Default changes from Provider A to Provider B before retry; opening `/` commands still queries `provider-a`.
+  mocks.request.mockClear();
+  act(() => {
+    bumpAgentModelConfigVersion("local", "claude");
+  });
+  fireEvent.change(input(), { target: { value: "/help" } });
+
+  await waitFor(() =>
+    expect(
+      mocks.request.mock.calls.some(
+        ([, req]) => req.method === "agent_commands",
+      ),
+    ).toBe(true),
+  );
+  for (const [, req] of mocks.request.mock.calls) {
+    if (req.method === "agent_commands") {
+      expect(req.provider_selection).toEqual({
+        mode: "provider",
+        provider_id: "provider-a",
+      });
+    }
+  }
+
+  // Retrying submits under locked `provider-a`, never `provider-b`.
+  fireEvent.change(input(), { target: { value: "第一轮失败后重试" } });
+  p.send.mockResolvedValueOnce(true);
+  fireEvent.click(screen.getByRole("button", { name: "发送任务" }));
+  await waitFor(() => expect(p.send).toHaveBeenCalledTimes(2));
+  expect(p.send.mock.calls[1][4]).toEqual({
+    mode: "provider",
+    provider_id: "provider-a",
+  });
 });

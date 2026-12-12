@@ -931,3 +931,84 @@ it("anchors compact 5px-radius token-styled superscript keycap markers at the hi
     parseFloat(highlight.style.top) - 9,
   );
 });
+
+it("anchors downward multi-line and top-clipped selections below the visible selection end inside the scroll container instead of pinning to top: 8px", () => {
+  const firstLine = {
+    left: 120,
+    right: 680,
+    top: 10,
+    bottom: 30,
+    width: 560,
+    height: 20,
+    x: 120,
+    y: 10,
+    toJSON: () => ({}),
+  };
+  const lastLine = {
+    left: 120,
+    right: 420,
+    top: 320,
+    bottom: 342,
+    width: 300,
+    height: 22,
+    x: 120,
+    y: 320,
+    toJSON: () => ({}),
+  };
+  Range.prototype.getBoundingClientRect = () => ({
+    left: 120,
+    right: 680,
+    top: 10,
+    bottom: 342,
+    width: 560,
+    height: 332,
+    x: 120,
+    y: 10,
+    toJSON: () => ({}),
+  });
+  Range.prototype.getClientRects = () =>
+    [firstLine, lastLine] as unknown as DOMRectList;
+
+  const view = render(
+    <div className="conversation-scroll" style={{ overflowY: "auto" }}>
+      <AnnotatedMessage
+        text={"第一行长内容\n第二行结果内容"}
+        message={2}
+        entries={[]}
+        enabled
+        onSave={() => null}
+        onRemove={vi.fn()}
+        addToMainChat={vi.fn()}
+      />
+    </div>,
+  );
+  const scroller = view.container.querySelector(
+    ".conversation-scroll",
+  ) as HTMLElement;
+  vi.spyOn(scroller, "getBoundingClientRect").mockReturnValue({
+    left: 60,
+    right: 900,
+    top: 44,
+    bottom: 620,
+    width: 840,
+    height: 576,
+    x: 60,
+    y: 44,
+    toJSON: () => ({}),
+  } as DOMRect);
+
+  const target = screen.getByText(/第一行长内容/);
+  fireEvent.pointerDown(target);
+  fireEvent.mouseDown(target, { clientX: 140, clientY: 60 });
+  const range = document.createRange();
+  range.selectNodeContents(target);
+  window.getSelection()!.removeAllRanges();
+  window.getSelection()!.addRange(range);
+  fireEvent.mouseUp(target, { clientX: 390, clientY: 335 });
+
+  const menu = screen.getByRole("menu", { name: "所选文本操作" });
+  const topPx = parseFloat(menu.style.top);
+  // Placed 8px below lastLine.bottom (342 + 8 = 350), never pinned to top: 8px over the 44px tabbar!
+  expect(topPx).toBe(350);
+  expect(topPx).toBeGreaterThanOrEqual(52);
+});

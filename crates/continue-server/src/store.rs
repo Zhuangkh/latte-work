@@ -2,7 +2,8 @@
 use anyhow::{Context, Result, bail};
 use continue_protocol::{
     BackgroundTask, BackgroundTaskUpdate, ContentEncoding, Effort, Event, EventKind, Project,
-    RecentCursor, RecentSession, Session, Status, Subagent, SubagentStatus, SubagentUpdate,
+    ProviderSelection, RecentCursor, RecentSession, Session, Status, Subagent, SubagentStatus,
+    SubagentUpdate,
 };
 use rusqlite::{Connection, OptionalExtension, params};
 use std::{
@@ -780,7 +781,9 @@ impl Store {
                 has_activity INTEGER NOT NULL DEFAULT 0,
                 last_event_seq INTEGER NOT NULL DEFAULT 0,
                 state_seq INTEGER NOT NULL DEFAULT 0,
-                meta_seq INTEGER NOT NULL DEFAULT 0
+                meta_seq INTEGER NOT NULL DEFAULT 0,
+                unread_seq INTEGER NOT NULL DEFAULT 0,
+                background_unread_seq INTEGER NOT NULL DEFAULT 0
             );",
         )?;
         if !migration.query_row(
@@ -803,13 +806,33 @@ impl Store {
                 [],
             )?;
         }
+        if !migration.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('session_activity') WHERE name='unread_seq')",
+            [],
+            |row| row.get::<_, bool>(0),
+        )? {
+            migration.execute(
+                "ALTER TABLE session_activity ADD COLUMN unread_seq INTEGER NOT NULL DEFAULT 0",
+                [],
+            )?;
+        }
+        if !migration.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('session_activity') WHERE name='background_unread_seq')",
+            [],
+            |row| row.get::<_, bool>(0),
+        )? {
+            migration.execute(
+                "ALTER TABLE session_activity ADD COLUMN background_unread_seq INTEGER NOT NULL DEFAULT 0",
+                [],
+            )?;
+        }
         migration.execute_batch(
             "CREATE INDEX IF NOT EXISTS session_activity_recent
                 ON session_activity(updated_at DESC, session_id DESC);
             CREATE INDEX IF NOT EXISTS session_activity_state_seq
                 ON session_activity(state_seq);
             DELETE FROM session_activity WHERE session_id NOT IN (SELECT id FROM sessions);
-            INSERT INTO session_activity(session_id, updated_at, has_activity, last_event_seq, state_seq, meta_seq)
+            INSERT INTO session_activity(session_id, updated_at, has_activity, last_event_seq, state_seq, meta_seq, unread_seq)
                 SELECT
                     s.id,
                     COALESCE(
@@ -825,13 +848,23 @@ impl Store {
                     ) THEN 1 ELSE 0 END,
                     COALESCE((SELECT MAX(e2.seq) FROM events e2 WHERE e2.session_id = s.id), 0),
                     0,
-                    0
+                    0,
+                    CASE WHEN COALESCE(json_extract(s.data, '$.unread'), 0) = 1
+                         THEN (SELECT seq FROM state_seq_counter WHERE id = 1)
+                         ELSE 0 END
                 FROM sessions s
                 WHERE true
                 ON CONFLICT(session_id) DO UPDATE SET
                     updated_at = excluded.updated_at,
                     has_activity = excluded.has_activity,
                     last_event_seq = excluded.last_event_seq;
+            UPDATE session_activity
+            SET unread_seq = (SELECT seq FROM state_seq_counter WHERE id = 1)
+            WHERE unread_seq = 0
+              AND session_id IN (
+                  SELECT id FROM sessions
+                  WHERE COALESCE(json_extract(data, '$.unread'), 0) = 1
+              );
             DROP TRIGGER IF EXISTS trg_sessions_after_insert;
             DROP TRIGGER IF EXISTS trg_sessions_after_update;
             DROP TRIGGER IF EXISTS trg_sessions_after_delete;
@@ -847,19 +880,23 @@ impl Store {
             CREATE TRIGGER trg_sessions_after_insert AFTER INSERT ON sessions
             BEGIN
                 UPDATE state_seq_counter SET seq = seq + 1 WHERE id = 1;
-                INSERT INTO session_activity(session_id, updated_at, has_activity, last_event_seq, state_seq, meta_seq)
+                INSERT INTO session_activity(session_id, updated_at, has_activity, last_event_seq, state_seq, meta_seq, unread_seq)
                 VALUES (
                     NEW.id,
                     COALESCE(CAST(json_extract(NEW.data, '$.created_at') AS REAL), 0.0),
                     0,
                     0,
                     (SELECT seq FROM state_seq_counter WHERE id = 1),
-                    (SELECT seq FROM state_seq_counter WHERE id = 1)
+                    (SELECT seq FROM state_seq_counter WHERE id = 1),
+                    CASE WHEN COALESCE(json_extract(NEW.data, '$.unread'), 0) = 1
+                         THEN (SELECT seq FROM state_seq_counter WHERE id = 1)
+                         ELSE 0 END
                 )
                 ON CONFLICT(session_id) DO UPDATE SET
                     updated_at = CASE WHEN session_activity.has_activity = 0 THEN excluded.updated_at ELSE session_activity.updated_at END,
                     state_seq = excluded.state_seq,
-                    meta_seq = excluded.meta_seq;
+                    meta_seq = excluded.meta_seq,
+                    unread_seq = excluded.unread_seq;
             END;
             CREATE TRIGGER trg_sessions_after_update AFTER UPDATE ON sessions
             BEGIN
@@ -892,6 +929,18 @@ impl Store {
                           )
                         THEN excluded.state_seq
                         ELSE session_activity.meta_seq
+                    END,
+                    unread_seq = CASE
+                        WHEN COALESCE(json_extract(NEW.data, '$.unread'), 0) = 1
+                         AND (
+                             COALESCE(json_extract(OLD.data, '$.unread'), 0) = 0
+                             OR (
+                                 json_extract(OLD.data, '$.status') IN ('running', 'waiting')
+                                 AND json_extract(NEW.data, '$.status') IN ('completed', 'failed', 'stopped')
+                             )
+                         )
+                        THEN excluded.state_seq
+                        ELSE session_activity.unread_seq
                     END;
                 UPDATE session_activity
                 SET state_seq = (SELECT seq FROM state_seq_counter WHERE id = 1)
@@ -1151,7 +1200,7 @@ impl Store {
             }
             let after_i64 = i64::try_from(after_state_seq).unwrap_or(i64::MAX);
             let mut stmt = self.db.prepare_cached(
-                "SELECT s.data, a.updated_at, a.last_event_seq, a.meta_seq
+                "SELECT s.data, a.updated_at, a.last_event_seq, a.meta_seq, a.unread_seq, a.background_unread_seq
                  FROM session_activity a
                  JOIN sessions s ON s.id = a.session_id
                  WHERE a.state_seq > ?1
@@ -1166,15 +1215,25 @@ impl Store {
                         r.get::<_, f64>(1)?,
                         r.get::<_, i64>(2)?,
                         r.get::<_, i64>(3)?,
+                        r.get::<_, i64>(4)?,
+                        r.get::<_, i64>(5)?,
                     ))
                 })?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
 
             if rows.len() <= 256 {
                 let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
-                let mut parsed: Vec<(Session, f64, i64, u64)> =
+                let mut parsed: Vec<(Session, f64, i64, u64, i64, i64)> =
                     Vec::with_capacity(rows.len() + rt_ids.len());
-                for (data, updated_at, last_event_seq, meta_seq) in rows.drain(..) {
+                for (
+                    data,
+                    updated_at,
+                    last_event_seq,
+                    meta_seq,
+                    unread_seq,
+                    background_unread_seq,
+                ) in rows.drain(..)
+                {
                     let session: Session = serde_json::from_str(&data)?;
                     seen.insert(session.id.clone());
                     parsed.push((
@@ -1182,11 +1241,13 @@ impl Store {
                         updated_at,
                         last_event_seq,
                         u64::try_from(meta_seq.max(0)).unwrap_or(0),
+                        unread_seq,
+                        background_unread_seq,
                     ));
                 }
                 if !rt_ids.is_empty() {
                     let mut single_stmt = self.db.prepare_cached(
-                        "SELECT s.data, a.updated_at, a.last_event_seq, a.meta_seq
+                        "SELECT s.data, a.updated_at, a.last_event_seq, a.meta_seq, a.unread_seq, a.background_unread_seq
                          FROM session_activity a
                          JOIN sessions s ON s.id = a.session_id
                          WHERE a.session_id = ?1
@@ -1196,13 +1257,22 @@ impl Store {
                         if seen.contains(&sid) {
                             continue;
                         }
-                        if let Some((data, updated_at, last_event_seq, meta_seq)) = single_stmt
+                        if let Some((
+                            data,
+                            updated_at,
+                            last_event_seq,
+                            meta_seq,
+                            unread_seq,
+                            background_unread_seq,
+                        )) = single_stmt
                             .query_row([&sid], |r| {
                                 Ok((
                                     r.get::<_, String>(0)?,
                                     r.get::<_, f64>(1)?,
                                     r.get::<_, i64>(2)?,
                                     r.get::<_, i64>(3)?,
+                                    r.get::<_, i64>(4)?,
+                                    r.get::<_, i64>(5)?,
                                 ))
                             })
                             .optional()?
@@ -1214,6 +1284,8 @@ impl Store {
                                 updated_at,
                                 last_event_seq,
                                 u64::try_from(meta_seq.max(0)).unwrap_or(0),
+                                unread_seq,
+                                background_unread_seq,
                             ));
                         }
                     }
@@ -1223,14 +1295,18 @@ impl Store {
                 self.project_session_recovery_batch(&mut sessions_only)?;
                 let mut patches = Vec::new();
                 let mut upserts = Vec::new();
-                for (session, (_, updated_at, last_event_seq, meta_seq)) in
-                    sessions_only.into_iter().zip(parsed)
+                for (
+                    session,
+                    (_, updated_at, last_event_seq, meta_seq, unread_seq, background_unread_seq),
+                ) in sessions_only.into_iter().zip(parsed)
                 {
                     if meta_seq > after_state_seq {
                         upserts.push(SessionStateUpsert {
                             session,
                             updated_at,
                             last_event_seq,
+                            unread_seq: Some(unread_seq as f64),
+                            background_unread_seq: Some(background_unread_seq as f64),
                         });
                     } else {
                         patches.push(SessionStatePatch {
@@ -1242,6 +1318,8 @@ impl Store {
                             pinned_at: session.pinned_at,
                             updated_at,
                             last_event_seq,
+                            unread_seq: Some(unread_seq as f64),
+                            background_unread_seq: Some(background_unread_seq as f64),
                             native_id: session.native_id,
                             parent_session_id: session.parent_session_id,
                             side_chat_status: session.side_chat_status,
@@ -1267,7 +1345,7 @@ impl Store {
         // Initial connect, server restart, or burst > 256 rows: return bounded baseline.
         let (_, rt_seq) = self.state_hub.current_watermarks();
         let mut baseline_stmt = self.db.prepare_cached(
-            "SELECT s.data, a.updated_at, a.last_event_seq
+            "SELECT s.data, a.updated_at, a.last_event_seq, a.unread_seq, a.background_unread_seq
              FROM session_activity a
              JOIN sessions s ON s.id = a.session_id
              WHERE a.session_id NOT IN (SELECT session_id FROM side_chats)
@@ -1288,24 +1366,35 @@ impl Store {
                     r.get::<_, String>(0)?,
                     r.get::<_, f64>(1)?,
                     r.get::<_, i64>(2)?,
+                    r.get::<_, i64>(3)?,
+                    r.get::<_, i64>(4)?,
                 ))
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         let mut sessions_only = Vec::with_capacity(rows.len());
         let mut watermarks = Vec::with_capacity(rows.len());
-        for (data, updated_at, last_event_seq) in rows {
+        for (data, updated_at, last_event_seq, unread_seq, background_unread_seq) in rows {
             sessions_only.push(serde_json::from_str::<Session>(&data)?);
-            watermarks.push((updated_at, last_event_seq));
+            watermarks.push((
+                updated_at,
+                last_event_seq,
+                unread_seq,
+                background_unread_seq,
+            ));
         }
         self.project_session_recovery_batch(&mut sessions_only)?;
         let upserts = sessions_only
             .into_iter()
             .zip(watermarks)
             .map(
-                |(session, (updated_at, last_event_seq))| SessionStateUpsert {
-                    session,
-                    updated_at,
-                    last_event_seq,
+                |(session, (updated_at, last_event_seq, unread_seq, background_unread_seq))| {
+                    SessionStateUpsert {
+                        session,
+                        updated_at,
+                        last_event_seq,
+                        unread_seq: Some(unread_seq as f64),
+                        background_unread_seq: Some(background_unread_seq as f64),
+                    }
                 },
             )
             .collect();
@@ -1873,15 +1962,50 @@ impl Store {
             .optional()?;
         Ok(updated.unwrap_or(created_at))
     }
+    #[cfg(test)]
     pub fn create_session(&self, project_id: String, agent: String) -> Result<Session> {
-        self.create_session_with_id(project_id, agent, Uuid::new_v4())
+        self.create_session_with_provider(project_id, agent, None, None)
+    }
+    pub fn create_session_with_provider(
+        &self,
+        project_id: String,
+        agent: String,
+        provider_selection: Option<ProviderSelection>,
+        provider_name: Option<String>,
+    ) -> Result<Session> {
+        self.create_session_with_id(
+            project_id,
+            agent,
+            provider_selection,
+            provider_name,
+            Uuid::new_v4(),
+        )
     }
     fn create_session_with_id(
         &self,
         project_id: String,
         agent: String,
+        provider_selection: Option<ProviderSelection>,
+        provider_name: Option<String>,
         id: Uuid,
     ) -> Result<Session> {
+        if let Some(ProviderSelection::Provider { provider_id }) = &provider_selection
+            && (provider_id.trim().is_empty()
+                || provider_id.len() > 255
+                || provider_id.chars().any(char::is_control))
+        {
+            bail!("会话锁定的 Provider ID 无效");
+        }
+        let cleaned_provider_name = match (&provider_selection, provider_name) {
+            (Some(ProviderSelection::Provider { .. }), Some(name)) => {
+                let trimmed = name.trim();
+                if trimmed.chars().any(char::is_control) {
+                    bail!("会话锁定的 Provider 名称包含无效字符");
+                }
+                (!trimmed.is_empty()).then(|| trimmed.chars().take(128).collect())
+            }
+            _ => None,
+        };
         self.project(&project_id)?;
         let session = Session {
             id: id.to_string(),
@@ -1892,6 +2016,8 @@ impl Store {
             model: None,
             effort: None,
             permission_mode: None,
+            provider_selection,
+            provider_name: cleaned_provider_name,
             status: Status::Ready,
             created_at: now(),
             custom_title: false,
@@ -1999,7 +2125,13 @@ impl Store {
             .native_id
             .context("主会话尚未开始，请先发送一条消息")?;
         let tx = self.db.unchecked_transaction()?;
-        let mut side = self.create_session_with_id(parent.project_id, parent.agent, id)?;
+        let mut side = self.create_session_with_id(
+            parent.project_id,
+            parent.agent,
+            parent.provider_selection,
+            parent.provider_name,
+            id,
+        )?;
         side.title = "侧边聊天".into();
         side.model = parent.model;
         side.effort = parent.effort;
@@ -2164,11 +2296,109 @@ impl Store {
         Ok(session)
     }
     pub fn mark_session_unread(&self, id: &str, unread: bool) -> Result<Session> {
-        let mut session = self.session(id)?;
-        session.unread = unread;
-        self.save(&session)?;
+        self.mark_session_unread_inner(id, unread, None, None)
+    }
+
+    /// Apply a read receipt, optionally fenced by the event and session-state
+    /// frontiers the client had observed when it created the request. A receipt
+    /// superseded by newer main content or side-chat unread activity must not
+    /// erase the newer reminder.
+    pub fn mark_session_unread_observed(
+        &self,
+        id: &str,
+        unread: bool,
+        expected_last_event_seq: Option<f64>,
+        expected_state_seq: Option<f64>,
+    ) -> Result<Session> {
+        self.mark_session_unread_inner(id, unread, expected_last_event_seq, expected_state_seq)
+    }
+
+    fn mark_session_unread_inner(
+        &self,
+        id: &str,
+        unread: bool,
+        expected_last_event_seq: Option<f64>,
+        expected_state_seq: Option<f64>,
+    ) -> Result<Session> {
+        let tx = rusqlite::Transaction::new_unchecked(
+            &self.db,
+            rusqlite::TransactionBehavior::Immediate,
+        )?;
+        let raw: Option<String> = tx
+            .query_row("SELECT data FROM sessions WHERE id=?1", [id], |row| {
+                row.get::<_, String>(0)
+            })
+            .optional()?;
+        let Some(raw) = raw else {
+            bail!("会话不存在");
+        };
+        let mut session: Session = serde_json::from_str(&raw)?;
+        if !unread && session.unread {
+            let (current_event_seq, current_unread_seq): (i64, i64) = tx
+                .query_row(
+                    "SELECT last_event_seq, unread_seq FROM session_activity WHERE session_id=?1",
+                    [id],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .optional()?
+                .unwrap_or((0, 0));
+            let superseded_by_main =
+                expected_last_event_seq.is_some_and(|expected| current_event_seq as f64 > expected);
+            let superseded_by_unread = match expected_state_seq {
+                Some(expected) => {
+                    current_unread_seq as f64 > expected
+                        || Self::max_side_unread_seq_in_tx(&tx, id)? as f64 > expected
+                }
+                None => Self::has_newer_side_unread_in_tx(&tx, id)?,
+            };
+            if superseded_by_main || superseded_by_unread {
+                tx.commit()?;
+                return Ok(session);
+            }
+        }
+        if session.unread != unread {
+            session.unread = unread;
+            tx.execute(
+                "UPDATE sessions SET data=?2 WHERE id=?1",
+                params![id, serde_json::to_string(&session)?],
+            )?;
+        }
+        tx.commit()?;
         Ok(session)
     }
+
+    /// Compatibility guard for callers that do not send a state frontier.
+    /// Observed receipts use `unread_seq` instead, so viewing a side chat
+    /// does not require clearing the child's durable unread flag first.
+    fn has_newer_side_unread_in_tx(tx: &Connection, parent_id: &str) -> Result<bool> {
+        let parent_unread_seq: i64 = tx
+            .query_row(
+                "SELECT unread_seq FROM session_activity WHERE session_id=?1",
+                [parent_id],
+                |row| row.get::<_, i64>(0),
+            )
+            .optional()?
+            .unwrap_or(0);
+        Ok(Self::max_side_unread_seq_in_tx(tx, parent_id)? > parent_unread_seq)
+    }
+
+    fn max_side_unread_seq_in_tx(tx: &Connection, parent_id: &str) -> Result<i64> {
+        let max_seq: i64 = tx
+            .query_row(
+                "SELECT COALESCE(MAX(a.unread_seq), 0)
+                 FROM side_chats sc
+                 JOIN sessions s ON s.id = sc.session_id
+                 JOIN session_activity a ON a.session_id = sc.session_id
+                 WHERE sc.parent_id = ?1
+                   AND COALESCE(json_extract(s.data, '$.unread'), 0) = 1",
+                [parent_id],
+                |row| row.get(0),
+            )
+            .optional()?
+            .unwrap_or(0);
+        Ok(max_seq)
+    }
+
     /// Persist that the native title-generation request was sent, so a respawn
     /// never re-requests it for this session's lifetime.
     pub fn mark_title_requested(&self, id: &str) -> Result<Session> {
@@ -2229,9 +2459,29 @@ impl Store {
         let mut owner: Session = serde_json::from_str(&raw)?;
         if owner.status.active()
             || owner.archived
-            || owner.unread
             || (require_started && owner.status == Status::Ready && target_id == session_id)
         {
+            return Ok(false);
+        }
+        if owner.unread {
+            // A new background task or subagent on this session is a new
+            // reminder generation even though `unread` stays true. For a side
+            // chat, the child's own unread generation protects the parent;
+            // advancing the parent here would defeat legacy side fencing.
+            if target_id == session_id {
+                tx.execute(
+                    "UPDATE state_seq_counter SET seq = seq + 1 WHERE id = 1",
+                    [],
+                )?;
+                tx.execute(
+                    "UPDATE session_activity
+                     SET state_seq = (SELECT seq FROM state_seq_counter WHERE id = 1),
+                         unread_seq = (SELECT seq FROM state_seq_counter WHERE id = 1),
+                         background_unread_seq = (SELECT seq FROM state_seq_counter WHERE id = 1)
+                     WHERE session_id = ?1",
+                    [&target_id],
+                )?;
+            }
             return Ok(false);
         }
         owner.unread = true;
@@ -9336,5 +9586,240 @@ mod legacy_snapshot_compatibility {
             .end_subagents(&session.id, SubagentStatus::Stopped)
             .unwrap();
         assert!(!store.session(&session.id).unwrap().unread);
+    }
+}
+
+#[cfg(test)]
+mod read_receipt_races {
+    use super::*;
+
+    fn fixture() -> (tempfile::TempDir, Store, Session, Session) {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("state.sqlite");
+        let mut store = Store::open(&db).unwrap();
+        let project = store.add_project(dir.path()).unwrap();
+        let mut main = store.create_session(project.id, "claude".into()).unwrap();
+        main.native_id = Some("review-fixture".into());
+        store.save(&main).unwrap();
+        store
+            .begin(&main.id, "main-r", "main", None, None, None, None)
+            .unwrap();
+        store.state(&main.id, Status::Completed, None).unwrap();
+        let side = store.open_side_chat(&main.id, None).unwrap();
+        (dir, store, main, side)
+    }
+
+    fn state_seq(store: &Store) -> u64 {
+        let continue_protocol::Response::SessionStates { state_seq, .. } =
+            store.sync_session_states("srv", 0, 0).unwrap()
+        else {
+            panic!("expected session states");
+        };
+        state_seq
+    }
+
+    fn unread_seq(store: &Store, id: &str) -> i64 {
+        store
+            .db
+            .query_row(
+                "SELECT unread_seq FROM session_activity WHERE session_id=?1",
+                [id],
+                |row| row.get(0),
+            )
+            .unwrap()
+    }
+
+    fn background_unread_seq(store: &Store, id: &str) -> i64 {
+        store
+            .db
+            .query_row(
+                "SELECT background_unread_seq FROM session_activity WHERE session_id=?1",
+                [id],
+                |row| row.get(0),
+            )
+            .unwrap()
+    }
+
+    fn last_event_seq(store: &Store, id: &str) -> i64 {
+        store
+            .db
+            .query_row(
+                "SELECT last_event_seq FROM session_activity WHERE session_id=?1",
+                [id],
+                |row| row.get(0),
+            )
+            .unwrap()
+    }
+
+    fn synced_generations(
+        store: &Store,
+        after_state_seq: u64,
+        id: &str,
+    ) -> (Option<f64>, Option<f64>) {
+        let response = store
+            .sync_session_states("srv", after_state_seq, 0)
+            .unwrap();
+        let continue_protocol::Response::SessionStates {
+            patches, upserts, ..
+        } = response
+        else {
+            panic!("expected incremental session states");
+        };
+        if let Some(patch) = patches.iter().find(|patch| patch.id == id) {
+            (patch.unread_seq, patch.background_unread_seq)
+        } else if let Some(upsert) = upserts.iter().find(|upsert| upsert.session.id == id) {
+            (upsert.unread_seq, upsert.background_unread_seq)
+        } else {
+            panic!("session {id} missing from sync");
+        }
+    }
+
+    #[test]
+    fn stale_state_frontier_read_preserves_newer_side_unread_until_observed() {
+        let (_dir, mut store, main, side) = fixture();
+        let seen = state_seq(&store);
+        assert!(store.session(&main.id).unwrap().unread);
+        assert!(unread_seq(&store, &main.id) <= seen as i64);
+
+        store
+            .begin(&side.id, "side-r", "side", None, None, None, None)
+            .unwrap();
+        store.state(&side.id, Status::Completed, None).unwrap();
+        assert!(store.session(&main.id).unwrap().unread);
+        let latest = state_seq(&store);
+        assert!(latest > seen);
+        assert!(unread_seq(&store, &side.id) > seen as i64);
+        let (side_unread, side_background) = synced_generations(&store, seen, &side.id);
+        assert_eq!(side_unread, Some(unread_seq(&store, &side.id) as f64));
+        assert_eq!(side_background, Some(0.0));
+
+        let stale = store
+            .mark_session_unread_observed(&main.id, false, None, Some(seen as f64))
+            .unwrap();
+        assert!(stale.unread, "stale receipt erased the newer reminder");
+        drop(store);
+
+        let reopened = Store::open(&_dir.path().join("state.sqlite")).unwrap();
+        assert!(reopened.session(&main.id).unwrap().unread);
+        assert!(reopened.session(&side.id).unwrap().unread);
+
+        let legacy = reopened.mark_session_unread(&main.id, false).unwrap();
+        assert!(
+            legacy.unread,
+            "unfenced legacy receipt must stay conservative"
+        );
+
+        // Viewing the side chat produces a receipt with the newer frontier.
+        // The child can remain unread in storage; the parent reminder must no
+        // longer be blocked merely because that child is still unread.
+        let current = reopened
+            .mark_session_unread_observed(&main.id, false, None, Some(latest as f64))
+            .unwrap();
+        assert!(!current.unread);
+        assert!(reopened.session(&side.id).unwrap().unread);
+    }
+
+    #[test]
+    fn stale_event_frontier_read_preserves_newer_main_content() {
+        let (_dir, store, main, _side) = fixture();
+        let before = last_event_seq(&store, &main.id);
+        store
+            .event(
+                &main.id,
+                EventKind::Text {
+                    text: "late reply".into(),
+                },
+            )
+            .unwrap();
+        let after = last_event_seq(&store, &main.id);
+        assert!(after > before);
+
+        let stale = store
+            .mark_session_unread_observed(&main.id, false, Some(before as f64), None)
+            .unwrap();
+        assert!(stale.unread);
+
+        let zero_frontier = store
+            .mark_session_unread_observed(&main.id, false, Some(0.0), Some(f64::MAX))
+            .unwrap();
+        assert!(zero_frontier.unread);
+
+        let unknown_frontier = store
+            .mark_session_unread_observed(&main.id, false, None, Some(f64::MAX))
+            .unwrap();
+        assert!(!unknown_frontier.unread);
+
+        let current = store
+            .mark_session_unread_observed(&main.id, false, Some(after as f64), None)
+            .unwrap();
+        assert!(!current.unread);
+    }
+
+    #[test]
+    fn background_completion_advances_generation_while_owner_is_unread() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("state.sqlite");
+        let mut store = Store::open(&db).unwrap();
+        let project = store.add_project(dir.path()).unwrap();
+        let session = store.create_session(project.id, "claude".into()).unwrap();
+        store
+            .begin(&session.id, "main", "run", None, None, None, None)
+            .unwrap();
+        let task = |status| BackgroundTaskUpdate {
+            id: "bg".into(),
+            tool_use_id: None,
+            title: Some("build".into()),
+            command: None,
+            status: Some(status),
+            summary: None,
+        };
+        store
+            .update_background_task(&session.id, task(SubagentStatus::Running))
+            .unwrap();
+        store.state(&session.id, Status::Completed, None).unwrap();
+        assert!(store.session(&session.id).unwrap().unread);
+        assert_eq!(background_unread_seq(&store, &session.id), 0);
+
+        let before_event = last_event_seq(&store, &session.id);
+        let before_state: i64 = store
+            .db
+            .query_row(
+                "SELECT seq FROM state_seq_counter WHERE id = 1",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let before_unread = unread_seq(&store, &session.id);
+        let before_background = background_unread_seq(&store, &session.id);
+
+        store
+            .update_background_task(&session.id, task(SubagentStatus::Completed))
+            .unwrap();
+
+        assert!(store.session(&session.id).unwrap().unread);
+        assert!(unread_seq(&store, &session.id) > before_unread);
+        assert!(background_unread_seq(&store, &session.id) > before_background);
+
+        let (synced_unread, synced_background) =
+            synced_generations(&store, before_state as u64, &session.id);
+        assert_eq!(synced_unread, Some(unread_seq(&store, &session.id) as f64));
+        assert_eq!(
+            synced_background,
+            Some(background_unread_seq(&store, &session.id) as f64)
+        );
+
+        let stale = store
+            .mark_session_unread_observed(
+                &session.id,
+                false,
+                Some(before_event as f64),
+                Some(before_state as f64),
+            )
+            .unwrap();
+        assert!(stale.unread, "stale receipt erased the background reminder");
+
+        drop(store);
+        let reopened = Store::open(&db).unwrap();
+        assert!(reopened.session(&session.id).unwrap().unread);
     }
 }

@@ -1,11 +1,11 @@
-//! Redact external content before storage without changing protocol identities.
+//! Redact external content before storage and diagnostics.
 mod environment;
 use continue_protocol::EventKind;
 pub(crate) use environment::for_command;
 use serde_json::Value;
 use std::collections::BTreeSet;
 
-const MASK: &str = "[redacted]";
+pub(crate) const MASK: &str = "[redacted]";
 
 // Decode one ordinary JSON string layer, retaining source offsets so masking
 // never rewrites unrelated prose. This accepts mixed escapes and either hex case

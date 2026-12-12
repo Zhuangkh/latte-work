@@ -11,6 +11,7 @@ export type SessionSidebarActivity =
   | { kind: "running"; reason: "main" | "sideChat" }
   | { kind: "background"; reason: "tasks" }
   | { kind: "waiting"; reason: "main" | "sideChat" | "tasks" }
+  | { kind: "unknown"; reason: "main" }
   | { kind: "idle" };
 
 export function sessionSidebarActivity(
@@ -21,6 +22,14 @@ export function sessionSidebarActivity(
     activeTasks?: "running" | "waiting" | "idle";
   },
 ): SessionSidebarActivity {
+  if (
+    options?.hostConnected === false &&
+    (session.status === "running" || session.status === "waiting")
+  ) {
+    // The last durable status is not proof that the turn is still active after
+    // transport loss. Show unconfirmed instead of a stale running/waiting dot.
+    return { kind: "unknown", reason: "main" };
+  }
   if (session.status === "running") {
     return { kind: "running", reason: "main" };
   }

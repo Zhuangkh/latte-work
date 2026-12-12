@@ -78,6 +78,14 @@ pub struct Session {
     pub effort: Option<Effort>,
     #[serde(default)]
     pub permission_mode: Option<String>,
+    /// Session-locked Provider source selected when the conversation is created.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub provider_selection: Option<ProviderSelection>,
+    /// Display name of the locked App Provider captured for UI and offline diagnostics.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub provider_name: Option<String>,
     pub status: Status,
     pub created_at: f64,
     #[serde(default)]
@@ -358,6 +366,12 @@ pub struct SessionStatePatch {
     pub last_event_seq: i64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
+    pub unread_seq: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub background_unread_seq: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
     pub native_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
@@ -388,6 +402,12 @@ pub struct SessionStateUpsert {
     pub updated_at: f64,
     #[ts(type = "number")]
     pub last_event_seq: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub unread_seq: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub background_unread_seq: Option<f64>,
 }
 impl Effort {
     pub const fn as_str(self) -> &'static str {
@@ -603,6 +623,13 @@ pub struct AgentInfo {
     pub available: bool,
     pub provider_protocols: Vec<ProviderProtocol>,
     pub detail: String,
+}
+/// Explicit Provider source choice for pre-session catalog queries or session creation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(tag = "mode", rename_all = "snake_case")]
+pub enum ProviderSelection {
+    Cli,
+    Provider { provider_id: String },
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "snake_case")]
@@ -888,6 +915,9 @@ pub enum Request {
     AgentCommands {
         agent: String,
         project_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        provider_selection: Option<ProviderSelection>,
         /// Added by the App outside the WebView for Provider-backed discovery.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[ts(optional)]
@@ -899,6 +929,9 @@ pub enum Request {
         model: Option<String>,
         #[serde(default)]
         project_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        provider_selection: Option<ProviderSelection>,
     },
     SaveProvider {
         provider: ProviderDraft,
@@ -1114,6 +1147,18 @@ pub enum Request {
     MarkSessionUnread {
         session_id: String,
         unread: bool,
+        /// Event-sequence frontier the client had observed when it created a
+        /// read receipt. When present, the server rejects a stale
+        /// `unread: false` if the main conversation advanced before delivery.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        expected_last_event_seq: Option<f64>,
+        /// Global session-state frontier the client had observed when it
+        /// created the receipt. A newer unread transition on this session or
+        /// one of its side chats supersedes the stale receipt.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        expected_state_seq: Option<f64>,
     },
     ArchiveSession {
         session_id: String,
@@ -1122,6 +1167,12 @@ pub enum Request {
     CreateSession {
         project_id: String,
         agent: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        provider_selection: Option<ProviderSelection>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        provider_name: Option<String>,
     },
     /// Open the latest side chat, or idempotently create one with an explicit ID.
     OpenSideChat {

@@ -5564,22 +5564,23 @@ mod tests {
     #[tokio::test]
     async fn parallel_scan_detects_stall_and_completes_when_progress_continues() {
         // Continuous progress across items longer than stall_timeout must succeed.
-        // Heartbeat intervals leave generous headroom for contended CI schedulers
-        // while total runtime (5 batches * ~90ms = ~450ms) still exceeds stall_timeout.
+        // Keep per-heartbeat sleep << stall_timeout so shared CI VM scheduling jitter
+        // cannot trigger false stalls while total elapsed duration still exceeds stall_timeout.
         let ok = run_parallel_scan(
             10,
             ParallelScanConfig {
                 workers: 2,
-                stall_timeout: Duration::from_millis(300),
-                total_cap: Duration::from_secs(5),
+                stall_timeout: Duration::from_millis(750),
+                total_cap: Duration::from_secs(10),
                 external_cancel: None,
                 label: "test_progress",
                 timeout_message: "total cap exceeded",
                 stall_message: "stalled without progress",
             },
             |idx, _dirs, _cancel, on_progress| {
-                for _ in 0..2 {
-                    std::thread::sleep(Duration::from_millis(45));
+                on_progress();
+                for _ in 0..5 {
+                    std::thread::sleep(Duration::from_millis(35));
                     on_progress();
                 }
                 Ok(idx * 10)

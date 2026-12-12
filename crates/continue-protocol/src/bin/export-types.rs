@@ -11,6 +11,7 @@ fn main() {
         Status::decl(),
         Effort::decl(),
         ModelVariant::decl(),
+        ProviderSelection::decl(),
         Session::decl(),
         RecentCursor::decl(),
         RecentSession::decl(),

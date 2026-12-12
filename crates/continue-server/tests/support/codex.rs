@@ -96,6 +96,8 @@ async fn session(client: &mut Client, path: &Path) -> String {
         Request::CreateSession {
             project_id: project.id,
             agent: "codex".into(),
+            provider_selection: None,
+            provider_name: None,
         },
     )
     .await
@@ -165,7 +167,7 @@ async fn codex_catalog_prompt_free_open_stream_resume_and_reconnect_preserve_ide
         [continue_protocol::ProviderProtocol::OpenaiResponses]
     );
     assert!(
-        matches!(ask(&mut client, Request::Models { agent: "codex".into(), model: Some("codex-test".into()), project_id: None }).await,
+        matches!(ask(&mut client, Request::Models { agent: "codex".into(), model: Some("codex-test".into()), project_id: None, provider_selection: None }).await,
         Response::Models { models, effort_levels, model_labels, .. } if models == ["codex-test"] && effort_levels == [Effort::Low, Effort::High] && model_labels["codex-test"] == "Codex Test")
     );
     assert!(

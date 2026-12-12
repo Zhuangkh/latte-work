@@ -1,8 +1,6 @@
 import { useEffect, useId, useLayoutEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
-import { X } from "lucide-react";
 import type { ContextUsage, Event, TurnUsage } from "./protocol";
-import { IconButton } from "./ui";
 
 export function usageSnapshot(events: Event[], sessionId?: string) {
   let context: ContextUsage | null = null;
@@ -18,8 +16,10 @@ export function usageSnapshot(events: Event[], sessionId?: string) {
   }
   return { context, totals };
 }
+
 const number = (value: number | null | undefined) =>
   value == null ? "未提供" : value.toLocaleString("zh-CN");
+
 export function cacheRate(totals: TurnUsage | null) {
   if (
     !totals ||
@@ -47,55 +47,47 @@ export function UsageIndicator({
     ? (context.used_tokens / context.window_tokens) * 100
     : null;
   const hit = cacheRate(totals);
-  const tokenCounts = [
-    totals?.input_tokens,
-    totals?.cache_read_tokens,
-    totals?.cache_write_tokens,
-    totals?.output_tokens,
-  ];
-  const totalTokens = tokenCounts.every((v) => v != null)
-    ? tokenCounts.reduce<number>((sum, v) => sum + (v ?? 0), 0)
-    : null;
   const [open, setOpen] = useState(false);
   const [position, setPosition] = useState({
     left: 8,
     top: 8,
-    width: 320,
-    maxHeight: 480,
+    width: 256,
   });
   const button = useRef<HTMLButtonElement>(null);
   const panel = useRef<HTMLDivElement>(null);
-  const close = useRef<HTMLButtonElement>(null);
   const id = useId();
+
   useEffect(() => {
     setOpen(false);
   }, [sessionId, hidden]);
+
   useLayoutEffect(() => {
     if (!open || !button.current) return;
     const place = () => {
       if (!button.current) return;
       const box = button.current.getBoundingClientRect();
-      const width = Math.min(336, window.innerWidth - 16);
-      const maxHeight = window.innerHeight - 24;
-      const height = Math.min(
-        (panel.current?.scrollHeight ?? 480) + 2,
-        maxHeight,
-      );
+      const width = Math.min(256, window.innerWidth - 16);
+      const height = panel.current?.offsetHeight ?? 108;
+      const above = box.top - 14;
+      const below = window.innerHeight - box.bottom - 14;
+      const up = above >= height || above >= below;
       setPosition({
         width,
-        maxHeight,
         left: Math.max(
           8,
           Math.min(box.right - width, window.innerWidth - width - 8),
         ),
-        top: Math.max(8, box.top - height - 8),
+        top: up
+          ? Math.max(8, box.top - height - 6)
+          : Math.min(window.innerHeight - height - 8, box.bottom + 6),
       });
     };
     place();
     window.addEventListener("resize", place);
-    close.current?.focus();
+    panel.current?.focus({ preventScroll: true });
     return () => window.removeEventListener("resize", place);
-  }, [open]);
+  }, [open, percent, hit, context?.used_tokens, context?.window_tokens]);
+
   useEffect(() => {
     if (!open) return;
     const outside = (event: PointerEvent) => {
@@ -120,6 +112,7 @@ export function UsageIndicator({
       document.removeEventListener("keydown", key, true);
     };
   }, [open]);
+
   return (
     <div className="usage-indicator">
       <button
@@ -165,83 +158,43 @@ export function UsageIndicator({
             ref={panel}
             id={id}
             role="dialog"
+            tabIndex={-1}
             aria-label="上下文与用量统计"
             className="usage-panel"
             style={position}
           >
-            <header>
-              <strong>上下文与用量</strong>
-              <IconButton
-                ref={close}
-                size="xs"
-                label="关闭用量统计"
-                onClick={() => {
-                  setOpen(false);
-                  button.current?.focus();
-                }}
-              >
-                <X size={14} />
-              </IconButton>
-            </header>
-            <section>
-              <h3>
-                上下文{" "}
-                {percent != null && <span>{Math.round(percent)}% 已用</span>}
-              </h3>
-              <dl>
-                <dt>{percent == null ? "已用 Token" : "已用 / 总容量"}</dt>
-                <dd>
-                  {context ? number(context.used_tokens) : "暂无用量数据"}
-                  {percent != null && <> / {number(context?.window_tokens)}</>}
-                </dd>
-              </dl>
-              {percent != null && (
-                <div className="usage-track" aria-hidden="true">
-                  <i
-                    style={{
-                      width: `${Math.min(100, Math.max(0, percent))}%`,
-                    }}
-                  />
-                </div>
-              )}
-            </section>
-            <section>
-              <h3>
-                Token 用量{" "}
-                <span>
-                  {totalTokens == null
-                    ? "本轮"
-                    : `${number(totalTokens)} tok · 本轮`}
-                </span>
-              </h3>
-              <dl>
-                <dt>缓存命中</dt>
-                <dd>{hit == null ? "未提供" : `${Math.round(hit)}%`}</dd>
-                <dt>未缓存输入</dt>
-                <dd>{number(totals?.input_tokens)}</dd>
-                <dt>缓存读取</dt>
-                <dd>{number(totals?.cache_read_tokens)}</dd>
-                <dt>缓存写入</dt>
-                <dd>{number(totals?.cache_write_tokens)}</dd>
-                <dt>输出</dt>
-                <dd>{number(totals?.output_tokens)}</dd>
-              </dl>
-            </section>
-            <section>
-              <h3>
-                执行统计 <span>本轮</span>
-              </h3>
-              <dl>
-                <dt>模型用时</dt>
-                <dd>
-                  {totals?.model_time_ms == null
-                    ? "未提供"
-                    : `${(totals.model_time_ms / 1000).toFixed(1)} 秒`}
-                </dd>
-                <dt>模型调用步数</dt>
-                <dd>{number(totals?.steps)}</dd>
-              </dl>
-            </section>
+            <div className="usage-summary-head">
+              <strong>上下文</strong>
+              {percent != null && <span>{Math.round(percent)}% 已用</span>}
+            </div>
+            {percent != null && (
+              <div className="usage-track" aria-hidden="true">
+                <i
+                  style={{
+                    width: `${Math.min(100, Math.max(0, percent))}%`,
+                  }}
+                />
+              </div>
+            )}
+            <dl className="usage-summary-list">
+              <dt>上下文用量</dt>
+              <dd>
+                {context ? (
+                  percent != null ? (
+                    <>
+                      {number(context.used_tokens)} /{" "}
+                      {number(context.window_tokens)}
+                    </>
+                  ) : (
+                    number(context.used_tokens)
+                  )
+                ) : (
+                  "暂无用量数据"
+                )}
+              </dd>
+              <dt>缓存命中率</dt>
+              <dd>{hit == null ? "—" : `${Math.round(hit)}%`}</dd>
+            </dl>
           </div>,
           document.body,
         )}

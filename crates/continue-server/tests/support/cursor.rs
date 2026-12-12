@@ -23,6 +23,8 @@ async fn session(client: &mut Client, path: &Path) -> String {
         Request::CreateSession {
             project_id: project.id,
             agent: "cursor".into(),
+            provider_selection: None,
+            provider_name: None,
         },
     )
     .await;
@@ -424,6 +426,7 @@ async fn cursor_models_and_unsupported_overrides_are_host_owned() {
             agent: "cursor".into(),
             model: Some("cursor-test".into()),
             project_id: None,
+            provider_selection: None,
         },
     )
     .await;
@@ -473,6 +476,7 @@ async fn cursor_models_and_unsupported_overrides_are_host_owned() {
             agent: "cursor".into(),
             project_id: project_id.clone(),
             provider: Some(TurnProvider::Cli),
+            provider_selection: None,
         },
     )
     .await;
@@ -529,6 +533,7 @@ async fn cursor_models_and_unsupported_overrides_are_host_owned() {
                         credential: "secret".into(),
                     },
                 ))),
+                provider_selection: None,
             }
         )
         .await,

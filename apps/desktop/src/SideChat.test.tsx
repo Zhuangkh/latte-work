@@ -2553,3 +2553,80 @@ it("does not roll back a synced newer side-chat title when reopening from cache"
   );
   manualDefaultLabel.unmount();
 });
+
+it("does not steal focus from the main conversation when switching back to a session with an already-open Side Chat", async () => {
+  const drafts = new DraftStore();
+  const workspaceId = crypto.randomUUID();
+  request.mockImplementation(async (_host: string, action: Request) => {
+    if (action.method === "agent_permissions")
+      return { kind: "agent_permissions", modes: [] };
+    if (action.method === "models")
+      return {
+        kind: "models",
+        models: ["opus"],
+        provider: null,
+        default_model: "opus",
+        effort_levels: [],
+        model_labels: {},
+      };
+    return { kind: "ok" };
+  });
+
+  // Explicit initial openSideChatTab focuses the Side Chat input once.
+  openSideChatTab(workspaceId, child.id, true);
+  const view = render(
+    <div>
+      <textarea aria-label="主对话输入" />
+      <ChatTab
+        parent={parent}
+        workspaceId={workspaceId}
+        sideId={child.id}
+        hostId="local"
+        drafts={drafts}
+        active
+        connected
+        supported
+      />
+    </div>,
+  );
+  const mainInput = screen.getByRole("textbox", { name: "主对话输入" });
+  const sideInput = screen.getByRole("textbox", { name: "侧边聊天输入" });
+  expect(document.activeElement).toBe(sideInput);
+
+  // User switches away (`active: false`), focuses Main Chat, and switches back (`active: true`):
+  // SideChat must NOT steal focus away from Main Chat.
+  view.rerender(
+    <div>
+      <textarea aria-label="主对话输入" />
+      <ChatTab
+        parent={parent}
+        workspaceId={workspaceId}
+        sideId={child.id}
+        hostId="local"
+        drafts={drafts}
+        active={false}
+        connected
+        supported
+      />
+    </div>,
+  );
+  mainInput.focus();
+  expect(document.activeElement).toBe(mainInput);
+
+  view.rerender(
+    <div>
+      <textarea aria-label="主对话输入" />
+      <ChatTab
+        parent={parent}
+        workspaceId={workspaceId}
+        sideId={child.id}
+        hostId="local"
+        drafts={drafts}
+        active
+        connected
+        supported
+      />
+    </div>,
+  );
+  expect(document.activeElement).toBe(mainInput);
+});

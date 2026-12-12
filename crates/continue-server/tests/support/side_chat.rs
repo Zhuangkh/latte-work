@@ -27,6 +27,8 @@ async fn side_chat_forks_while_parent_waits_and_resumes_independently() {
             Request::CreateSession {
                 project_id: project.clone(),
                 agent: agent.into(),
+                provider_selection: None,
+                provider_name: None,
             },
         )
         .await
@@ -227,6 +229,8 @@ async fn claude_side_chat_resumes_its_own_native_session_and_denies_readonly_app
         Request::CreateSession {
             project_id,
             agent: "claude".into(),
+            provider_selection: None,
+            provider_name: None,
         },
     )
     .await
@@ -345,6 +349,8 @@ async fn create_session(client: &mut Client, project_id: String, agent: &str) ->
         Request::CreateSession {
             project_id,
             agent: agent.into(),
+            provider_selection: None,
+            provider_name: None,
         },
     )
     .await

@@ -22,6 +22,8 @@ async fn composer_prediction_reads_carry_source_when_history_window_has_no_user(
         Request::CreateSession {
             project_id: project.id,
             agent: "codex".into(),
+            provider_selection: None,
+            provider_name: None,
         },
     )
     .await

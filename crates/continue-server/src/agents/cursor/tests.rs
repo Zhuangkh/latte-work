@@ -1,4 +1,5 @@
 use super::*;
+use continue_protocol::Response;
 use serde_json::json;
 
 fn config() -> LaunchConfig {
@@ -377,7 +378,7 @@ fn cursor_successful_tools_remain_unconfirmed_until_valid_result_and_fence_misma
 
 #[test]
 fn cursor_model_parser_uses_native_ids_without_inventing_effort_or_context() {
-    let catalog = metadata::catalog("Available models\n\nauto - Auto (default)\nnative-high - Native High 1M\n\nTip: use --model <id>\n", Some("native-high")).unwrap();
+    let catalog = metadata::catalog("Available models\n\nauto - Auto (default)\nnative-high - Native High 1M (current)\n\nTip: use --model <id>\n", Some("native-high")).unwrap();
     let continue_protocol::Response::Models {
         models,
         default_model,
@@ -402,6 +403,89 @@ fn cursor_model_parser_uses_native_ids_without_inventing_effort_or_context() {
     ] {
         assert!(metadata::catalog(invalid, None).is_err());
     }
+}
+
+#[test]
+fn cursor_acp_catalog_uses_canonical_parameterized_model_ids() {
+    let result = json!({
+        "configOptions": [{
+            "id": "model",
+            "type": "select",
+            "currentValue": "gemini-4-neon[context=300k,reasoning_effort=high]",
+            "options": [
+                {"value": "auto-smart[optimize_for=balanced]", "name": "Auto Balance"},
+                {"value": "gemini-4-neon[context=300k,reasoning_effort=high]", "name": "Gemini 4 Neon High"}
+            ]
+        }]
+    });
+    let Response::Models {
+        models,
+        default_model,
+        model_labels,
+        ..
+    } = metadata::acp_catalog(&result).unwrap()
+    else {
+        panic!()
+    };
+    assert_eq!(
+        models,
+        [
+            "auto-smart[optimize_for=balanced]",
+            "gemini-4-neon[context=300k,reasoning_effort=high]"
+        ]
+    );
+    assert_eq!(
+        default_model.as_deref(),
+        Some("gemini-4-neon[context=300k,reasoning_effort=high]")
+    );
+    assert_eq!(
+        model_labels["gemini-4-neon[context=300k,reasoning_effort=high]"],
+        "Gemini 4 Neon High"
+    );
+}
+
+#[test]
+fn cursor_legacy_display_selection_is_kept_only_when_text_catalog_still_lists_it() {
+    let canonical = metadata::acp_catalog(&json!({
+        "configOptions": [{"id": "model", "type": "select", "options": [
+            {"value": "gemini-4-neon[reasoning_effort=high]", "name": "Gemini 4 Neon High"}
+        ]}]
+    }))
+    .unwrap();
+    let legacy = metadata::catalog(
+        "Available models\ngemini-4-neon-high - Gemini 4 Neon High\n",
+        None,
+    )
+    .unwrap();
+    let merged = metadata::include_legacy_selection(canonical, Some("gemini-4-neon-high"), legacy);
+    let Response::Models {
+        models,
+        model_labels,
+        ..
+    } = merged
+    else {
+        panic!()
+    };
+    assert_eq!(models.len(), 2);
+    assert_eq!(models[1], "gemini-4-neon-high");
+    assert_eq!(model_labels["gemini-4-neon-high"], "Gemini 4 Neon High");
+
+    let canonical = metadata::acp_catalog(&json!({
+        "configOptions": [{"id": "model", "type": "select", "options": [
+            {"value": "canonical", "name": "Canonical"}
+        ]}]
+    }))
+    .unwrap();
+    let legacy = metadata::catalog(
+        "Available models\nremoved-neon-high - Removed Model\n",
+        None,
+    )
+    .unwrap();
+    let merged = metadata::include_legacy_selection(canonical, Some("gemini-4-neon-high"), legacy);
+    let Response::Models { models, .. } = merged else {
+        panic!()
+    };
+    assert_eq!(models, ["canonical"]);
 }
 
 #[test]

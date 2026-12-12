@@ -1,4 +1,5 @@
-import type { Effort } from "./protocol";
+import type { Effort, ProviderSelection } from "./protocol";
+
 export const modelSelectionScope = (
   host: string,
   project: string | undefined,
@@ -6,9 +7,13 @@ export const modelSelectionScope = (
   model: string | null,
   effort: Effort | null,
   projectPath?: string,
-) =>
-  JSON.stringify(
+  providerSelection?: ProviderSelection | null,
+) => {
+  const base =
     projectPath === undefined
       ? [host, project, agent, model, effort]
-      : [host, project, projectPath, agent, model, effort],
+      : [host, project, projectPath, agent, model, effort];
+  return JSON.stringify(
+    providerSelection ? [...base, providerSelection] : base,
   );
+};

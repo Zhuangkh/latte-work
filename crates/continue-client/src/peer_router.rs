@@ -8,8 +8,11 @@ use futures_util::future::{BoxFuture, join_all};
 use std::{sync::Arc, time::Duration};
 use tokio::sync::Mutex;
 
-pub type LaunchConfigResolver =
-    Arc<dyn Fn(String) -> BoxFuture<'static, Result<TurnProvider, String>> + Send + Sync>;
+pub type LaunchConfigResolver = Arc<
+    dyn Fn(crate::SessionLaunchTarget) -> BoxFuture<'static, Result<TurnProvider, String>>
+        + Send
+        + Sync,
+>;
 
 /// One known host in the peer hub (connected when `client` is `Some`).
 #[derive(Clone)]
@@ -630,7 +633,7 @@ pub async fn execute_query_with_deadline(
                 };
             };
             let provider = if let Some(resolver) = &desc.launch_config {
-                let agent = match host_rpc_before_deadline(
+                let target_session = match host_rpc_before_deadline(
                     client,
                     start_deadline,
                     Request::Session {
@@ -639,7 +642,15 @@ pub async fn execute_query_with_deadline(
                 )
                 .await
                 {
-                    Ok(Response::Session { session }) => session.agent,
+                    Ok(Response::Session { session }) => {
+                        if session.id != session_id {
+                            return QueryResult::Error {
+                                code: "protocol_mismatch".into(),
+                                message: "目标主机返回的会话 ID 与请求不一致".into(),
+                            };
+                        }
+                        crate::SessionLaunchTarget::from_session(&session)
+                    }
                     Ok(Response::Error { code, message }) => {
                         return QueryResult::Error { code, message };
                     }
@@ -657,7 +668,7 @@ pub async fn execute_query_with_deadline(
                         message: "目标主机准备超时，消息未发送；请稍后重试".into(),
                     };
                 }
-                match tokio::time::timeout_at(start_deadline, resolver(agent)).await {
+                match tokio::time::timeout_at(start_deadline, resolver(target_session)).await {
                     Ok(Ok(cfg)) => Some(cfg),
                     Ok(Err(message)) => {
                         return QueryResult::Error {
